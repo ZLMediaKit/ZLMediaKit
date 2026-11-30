@@ -225,14 +225,12 @@ void WebRtcPlayer::onStartWebRTC() {
                 return;
             }
 
-            if (strong_self->_send_config_frames_once && !pkt->empty()) {
-                const auto &first_rtp = pkt->front();
-                strong_self->sendConfigFrames(first_rtp);
-                strong_self->_send_config_frames_once = false;
-            }
-
             size_t i = 0;
             pkt->for_each([&](const RtpPacket::Ptr &rtp) {
+                if (strong_self->_send_config_frames_once && rtp->type == TrackVideo) {
+                    strong_self->sendConfigFrames(rtp);
+                    strong_self->_send_config_frames_once = false;
+                }
                 if (strong_self->_bfliter_flag) {
                     if (TrackVideo == rtp->type && strong_self->_is_h264) {
                         auto rtp_filter = strong_self->_bfilter->processPacket(rtp);
