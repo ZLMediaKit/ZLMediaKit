@@ -1824,6 +1824,11 @@ void RtcConfigure::createMediaOfferEach(const std::shared_ptr<RtcSession> &ret, 
             for (const auto& pair : fmtp) {
                 plan.fmtp.emplace(pair);
             }
+            if (type == TrackAudio && _rtsp_audio_plan && codec == getCodecId(_rtsp_audio_plan->codec)) {
+                plan.sample_rate = _rtsp_audio_plan->sample_rate;
+                plan.channel = _rtsp_audio_plan->channel;
+                plan.fmtp = _rtsp_audio_plan->fmtp;
+            }
             media.plan.push_back(plan);
             // add video rtx plan
             if (rtpmap->getType() == TrackVideo) {
