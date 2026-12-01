@@ -7,6 +7,10 @@ on:
 jobs:
   issue_lint:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # comments on, labels and closes an issue that skips the template
+      issues: write
 
     steps:
       - uses: actions/checkout@v3

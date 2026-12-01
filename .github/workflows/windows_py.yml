@@ -5,6 +5,10 @@ on: [push, pull_request]
 jobs:
   build:
     runs-on: windows-2022
+    permissions:
+      contents: read
+      # the last step posts the download link as an issue comment
+      issues: write
 
     steps:
       - uses: actions/checkout@v1

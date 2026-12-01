@@ -3,6 +3,10 @@ on: [push, pull_request]
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # the last step posts the download link as an issue comment
+      issues: write
     steps:
 
     - name: 下载源码
