@@ -12,6 +12,7 @@ jobs:
         with:
           # with all history
           fetch-depth: 0
+          persist-credentials: false
       - name: Validate BOM
         run: |
           ret=0

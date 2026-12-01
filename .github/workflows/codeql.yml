@@ -45,6 +45,7 @@ jobs:
         fetch-depth: 1
         ref: v2.7.0
         path: 3rdpart/libsrtp
+        persist-credentials: false
 
     - name: 编译 SRTP
       run: cd 3rdpart/libsrtp && ./configure --enable-openssl && make -j4 && sudo make install

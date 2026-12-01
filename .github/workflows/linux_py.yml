@@ -24,6 +24,7 @@ jobs:
           fetch-depth: 1
           ref: v2.3.0
           path: 3rdpart/libsrtp
+          persist-credentials: false
 
       - name: 下载 openssl
         uses: actions/checkout@v2
@@ -32,6 +33,7 @@ jobs:
           fetch-depth: 1
           ref: OpenSSL_1_1_1
           path: 3rdpart/openssl
+          persist-credentials: false
 
       - name: 下载 usrsctp
         uses: actions/checkout@v2
@@ -40,6 +42,7 @@ jobs:
           fetch-depth: 1
           ref: 0.9.5.0
           path: 3rdpart/usrsctp
+          persist-credentials: false
 
       - name: 启动 Docker 容器, 在Docker 容器中执行脚本
         run: |

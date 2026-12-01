@@ -13,6 +13,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
 
     - name: 下载submodule源码
       run: mv -f .gitmodules_github .gitmodules && git submodule sync && git submodule update --init
@@ -24,6 +26,7 @@ jobs:
         fetch-depth: 1
         ref: v2.3.0
         path: 3rdpart/libsrtp
+        persist-credentials: false
 
     - name: 下载 openssl
       uses: actions/checkout@v4
@@ -32,6 +35,7 @@ jobs:
         fetch-depth: 1
         ref: OpenSSL_1_1_1
         path: 3rdpart/openssl
+        persist-credentials: false
 
     - name: 下载 usrsctp
       uses: actions/checkout@v4
@@ -40,6 +44,7 @@ jobs:
         fetch-depth: 1
         ref: 0.9.5.0
         path: 3rdpart/usrsctp
+        persist-credentials: false
 
     # Use Debian 11 (glibc 2.31) for broader binary compatibility.
     # ubuntu:20.04 is EOL and apt mirrors often fail in 2026.
