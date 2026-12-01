@@ -961,7 +961,7 @@ void WebRtcTransportImp::onStartWebRTC() {
                 _ssrc_to_track_send[track->answer_ssrc_rtp] = track;
                 InfoL << "register outgoing rtp stream: " << track->answer_ssrc_rtp << ", pt: " << (int)track->plan_rtp->pt << ", mid: " << track->media->mid << ", codec: " << track->plan_rtp->codec;
             }
-            if (track->answer_ssrc_rtx) {
+            if (track->plan_rtx && track->answer_ssrc_rtx) {
                 _ssrc_to_track_send[track->answer_ssrc_rtx] = track;
                 InfoL << "register outgoing rtp stream: " << track->answer_ssrc_rtx << ", pt: " << (int)track->plan_rtx->pt << ", mid: " << track->media->mid << ", codec: " << track->plan_rtx->codec;
             }
@@ -985,7 +985,7 @@ void WebRtcTransportImp::onStartWebRTC() {
                 _ssrc_to_track_recv[track->offer_ssrc_rtp] = track;
                 InfoL << "register incoming rtp stream: " << track->offer_ssrc_rtp << ", pt: " << (int)track->plan_rtp->pt << ", mid: " << track->media->mid << ", codec: " << track->plan_rtp->codec;
             }
-            if (track->offer_ssrc_rtx) {
+            if (track->plan_rtx && track->offer_ssrc_rtx) {
                 _ssrc_to_track_recv[track->offer_ssrc_rtx] = track;
                 InfoL << "register incoming rtp stream: " << track->offer_ssrc_rtx << ", pt: " << (int)track->plan_rtx->pt << ", mid: " << track->media->mid << ", codec: " << track->plan_rtx->codec;
             }
