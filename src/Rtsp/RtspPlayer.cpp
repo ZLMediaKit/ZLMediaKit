@@ -778,6 +778,14 @@ void RtspPlayer::sendRtspRequest(const string &cmd, const string &url, const Str
         }
     }
 
+    // Some RTSP servers require CSeq before Authorization.
+    // StrCaseMap sorts by header name, so serialize CSeq separately first.
+    auto cseq = header.find("CSeq");
+    if (cseq != header.end()) {
+        printer << cseq->first << ": " << cseq->second << "\r\n";
+        header.erase(cseq);
+    }
+
     for (auto &pr : header) {
         printer << pr.first << ": " << pr.second << "\r\n";
     }
