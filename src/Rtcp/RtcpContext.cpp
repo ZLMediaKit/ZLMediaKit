@@ -242,14 +242,25 @@ size_t RtcpContextForRecv::getExpectedPacketsInterval() {
 }
 
 size_t RtcpContextForRecv::getLost() {
-    return getExpectedPackets() - _packets;
+    const auto expectedPackets = getExpectedPackets();
+    return expectedPackets >= _packets ? expectedPackets - _packets : 0;
 }
 
 size_t RtcpContextForRecv::getLostInterval() {
     auto lost = getLost();
-    auto ret = lost - _last_lost;
+    // Late or duplicated packets can lower the lost count within an interval;
+    // the unsigned difference would wrap to a huge value.
+    auto ret = lost >= _last_lost ? lost - _last_lost : 0;
     _last_lost = lost;
     return ret;
+}
+
+uint8_t RtcpContextForRecv::getLossFraction(int64_t lost_interval, int64_t expected_interval) {
+    if (expected_interval <= 0 || lost_interval <= 0) {
+        return 0;
+    }
+    const auto fraction = (lost_interval << 8) / expected_interval;
+    return static_cast<uint8_t>(fraction > 255 ? 255 : fraction);
 }
 
 Buffer::Ptr RtcpContextForRecv::createRtcpRR(uint32_t rtcp_ssrc, uint32_t rtp_ssrc) {
@@ -259,13 +270,13 @@ Buffer::Ptr RtcpContextForRecv::createRtcpRR(uint32_t rtcp_ssrc, uint32_t rtp_ss
     ReportItem *item = (ReportItem *)&rtcp->items;
     item->ssrc = htonl(rtp_ssrc);
 
-    uint8_t fraction = 0;
-    auto expected_interval = getExpectedPacketsInterval();
-    if (expected_interval) {
-        fraction = uint8_t(getLostInterval() << 8 / expected_interval);
-    }
-
-    item->fraction = fraction;
+    // Interval since the previous RR, on the RR's own baseline.
+    const int64_t expected = static_cast<int64_t>(getExpectedPackets());
+    // Lost packets so far, signed: duplicates can make it negative.
+    const int64_t lost = static_cast<int64_t>(getExpectedPackets()) - static_cast<int64_t>(_packets);
+    item->fraction = getLossFraction(lost - _rr_last_lost, expected - _rr_last_expected);
+    _rr_last_expected = expected;
+    _rr_last_lost = lost;
     item->cumulative = htonl(uint32_t(getLost())) >> 8;
     item->seq_cycles = htons(_seq_cycles);
     item->seq_max = htons(_seq_max);

@@ -171,6 +171,11 @@ public:
     size_t getLostInterval() override;
     void onRtcp(RtcpHeader *rtcp) override;
 
+    // RFC 3550 6.4.1 fraction lost: lost * 256 / expected of one interval,
+    // 0 when nothing was expected or the interval lost count is negative
+    // (late or duplicated packets), at most 255.
+    static uint8_t getLossFraction(int64_t lost_interval, int64_t expected_interval);
+
 private:
     // 时间戳抖动值  [AUTO-TRANSLATED:8100680c]
     // Timestamp jitter value
@@ -199,6 +204,11 @@ private:
     // 上次统计应收rtp包总数  [AUTO-TRANSLATED:eb2d5f4d]
     // Last total number of rtp packets that should be received counted
     size_t _last_expected = 0;
+    // Baseline of the RR fraction-lost interval. Kept apart from
+    // _last_lost/_last_expected so loss-rate queries (getLossRate via the
+    // HTTP API) do not shorten the RR reporting interval.
+    int64_t _rr_last_lost = 0;
+    int64_t _rr_last_expected = 0;
     // 上次收到sr包时计算出的Last SR timestamp  [AUTO-TRANSLATED:fdec069e]
     // Last SR timestamp calculated when the last SR packet was received
     uint32_t _last_sr_lsr = 0;
