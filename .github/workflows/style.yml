@@ -5,11 +5,14 @@ on: [pull_request]
 jobs:
   check:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v2.8.0
         with:
           # with all history
           fetch-depth: 0
+          persist-credentials: false
       - name: Validate BOM
         run: |
           ret=0
