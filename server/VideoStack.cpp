@@ -289,7 +289,9 @@ void StackPlayer::rePlay(const std::string& url) {
     std::weak_ptr<StackPlayer> weakSelf = shared_from_this();
     _timer = std::make_shared<toolkit::Timer>(delay / 1000.0f, [weakSelf, url]() {
         auto self = weakSelf.lock();
-        if (!self) {}
+        if (!self) {
+            return false;
+        }
         WarnL << "replay [" << self->_failedCount << "]:" << url;
         self->_player->play(url);
         return false;
@@ -384,11 +386,19 @@ void VideoStack::initBgColor() {
     fill_yuv_func(_buffer, Y, U, V);
 }
 
+namespace {
+std::string makeChannelKey(const std::string &id, int width, int height, AVPixelFormat pixfmt) {
+    // 使用分隔符，避免 width/height 直接拼接后产生歧义（例如 1x23 与 12x3）
+    return id + "/" + std::to_string(width) + "x" + std::to_string(height) + "/" +
+           std::to_string(static_cast<int>(pixfmt));
+}
+} // namespace
+
 Channel::Ptr VideoStackManager::getChannel(const std::string& id, int width, int height,
                                            AVPixelFormat pixfmt) {
 
     std::lock_guard<std::recursive_mutex> lock(_mx);
-    auto key = id + std::to_string(width) + std::to_string(height) + std::to_string(pixfmt);
+    auto key = makeChannelKey(id, width, height, pixfmt);
     auto it = _channelMap.find(key);
     if (it != _channelMap.end()) { return it->second->acquire(); }
 
@@ -399,7 +409,7 @@ void VideoStackManager::unrefChannel(const std::string& id, int width, int heigh
                                      AVPixelFormat pixfmt) {
 
     std::lock_guard<std::recursive_mutex> lock(_mx);
-    auto key = id + std::to_string(width) + std::to_string(height) + std::to_string(pixfmt);
+    auto key = makeChannelKey(id, width, height, pixfmt);
     auto chn_it = _channelMap.find(key);
     if (chn_it != _channelMap.end() && chn_it->second->dispose()) {
         _channelMap.erase(chn_it);
@@ -492,6 +502,9 @@ Params VideoStackManager::parseParams(const Json::Value& json, std::string& id, 
     height = getJsonValue<int>(json, "height");
     int rows = getJsonValue<int>(json, "row");// 行数
     int cols = getJsonValue<int>(json, "col");// 列数
+    if (rows <= 0 || cols <= 0) {
+        throw Json::LogicError("Invalid 'row' or 'col' in JSON");
+    }
 
     float gapv = json["gapv"].asFloat();// 垂直间距
     float gaph = json["gaph"].asFloat();// 水平间距
@@ -542,17 +555,30 @@ Params VideoStackManager::parseParams(const Json::Value& json, std::string& id, 
                 }
             }
 
-            for (int i = mergePos[0]; i <= mergePos[2]; i++) {
-                for (int j = mergePos[1]; j <= mergePos[3]; j++) {
-                    if (i == mergePos[0] && j == mergePos[1]) {
-                        (*params)[i * cols + j]->width =
-                            (mergePos[3] - mergePos[1] + 1) * gridWidth +
-                            (mergePos[3] - mergePos[1]) * gapvPix;
-                        (*params)[i * cols + j]->height =
-                            (mergePos[2] - mergePos[0] + 1) * gridHeight +
-                            (mergePos[2] - mergePos[0]) * gaphPix;
+            int row_begin = mergePos[0];
+            int col_begin = mergePos[1];
+            int row_end = mergePos[2];
+            int col_end = mergePos[3];
+            if (row_begin < 0 || col_begin < 0 || row_end < 0 || col_end < 0 ||
+                row_begin > row_end || col_begin > col_end ||
+                row_end >= rows || col_end >= cols) {
+                throw Json::LogicError("Invalid 'span' range in JSON");
+            }
+
+            for (int i = row_begin; i <= row_end; i++) {
+                for (int j = col_begin; j <= col_end; j++) {
+                    auto &param = (*params)[i * cols + j];
+                    if (i == row_begin && j == col_begin) {
+                        if (!param) {
+                            throw Json::LogicError("Overlapping 'span' ranges in JSON");
+                        }
+                        // width 使用水平间距，height 使用垂直间距
+                        param->width = (col_end - col_begin + 1) * gridWidth +
+                                       (col_end - col_begin) * gaphPix;
+                        param->height = (row_end - row_begin + 1) * gridHeight +
+                                        (row_end - row_begin) * gapvPix;
                     } else {
-                        (*params)[i * cols + j] = nullptr;
+                        param = nullptr;
                     }
                 }
             }
@@ -601,8 +627,7 @@ Channel::Ptr VideoStackManager::createChannel(const std::string& id, int width, 
     auto chn = refChn->acquire();
     player->addChannel(chn);
 
-    _channelMap[id + std::to_string(width) + std::to_string(height) + std::to_string(pixfmt)] =
-        refChn;
+    _channelMap[makeChannelKey(id, width, height, pixfmt)] = refChn;
     return chn;
 }
 
