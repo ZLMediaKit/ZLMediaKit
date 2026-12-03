@@ -10,6 +10,7 @@
 #include <libavutil/pixfmt.h>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 // ITU-R BT.601
 // #define  RGB_TO_Y(R, G, B) ((( 66 * (R) + 129 * (G) +  25 * (B)+128) >> 8)+16)
@@ -536,6 +537,9 @@ Params VideoStackManager::parseParams(const Json::Value& json, std::string& id, 
         }
     }
 
+    // 记录已被 span 占用的格子，用于检测任意重叠（包括部分交叉/共享 anchor）
+    std::vector<bool> merged(static_cast<size_t>(rows) * cols, false);
+
     // 判断是否需要合并格子 （焦点屏）  [AUTO-TRANSLATED:bfa14430]
     // Determine whether to merge grids (focus screen)
     if (json.isMember("span") && json["span"].isArray() && json["span"].size() > 0) {
@@ -565,13 +569,20 @@ Params VideoStackManager::parseParams(const Json::Value& json, std::string& id, 
                 throw Json::LogicError("Invalid 'span' range in JSON");
             }
 
+            // 先检查整个矩形，避免只检查左上角时漏掉部分交叉/共享 anchor 的重叠
             for (int i = row_begin; i <= row_end; i++) {
                 for (int j = col_begin; j <= col_end; j++) {
-                    auto &param = (*params)[i * cols + j];
+                    if (merged[static_cast<size_t>(i) * cols + j]) {
+                        throw Json::LogicError("Overlapping 'span' ranges in JSON");
+                    }
+                }
+            }
+
+            for (int i = row_begin; i <= row_end; i++) {
+                for (int j = col_begin; j <= col_end; j++) {
+                    auto index = static_cast<size_t>(i) * cols + j;
+                    auto &param = (*params)[index];
                     if (i == row_begin && j == col_begin) {
-                        if (!param) {
-                            throw Json::LogicError("Overlapping 'span' ranges in JSON");
-                        }
                         // width 使用水平间距，height 使用垂直间距
                         param->width = (col_end - col_begin + 1) * gridWidth +
                                        (col_end - col_begin) * gaphPix;
@@ -580,6 +591,7 @@ Params VideoStackManager::parseParams(const Json::Value& json, std::string& id, 
                     } else {
                         param = nullptr;
                     }
+                    merged[index] = true;
                 }
             }
         }
