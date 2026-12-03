@@ -150,16 +150,21 @@ Frame::Ptr MP4Demuxer::makeFrame(uint32_t track_id, Buffer::Ptr buf, int64_t pts
         case CodecH265: {
             auto bytes = buf->size();
             auto data = buf->data();
-            auto offset = 0u;
+            size_t offset = 0;
             while (offset < bytes) {
+                if (bytes - offset < 4) {
+                    // 剩余数据不足一个 NAL 长度字段，拒绝畸形样本
+                    return nullptr;
+                }
                 uint32_t frame_len;
                 memcpy(&frame_len, data + offset, 4);
                 frame_len = ntohl(frame_len);
-                if (frame_len + offset + 4 > bytes) {
+                if (frame_len > bytes - offset - 4) {
+                    // 使用减法校验，避免 frame_len + offset + 4 在 32 位上溢出
                     return nullptr;
                 }
                 memcpy(data + offset, "\x00\x00\x00\x01", 4);
-                offset += (frame_len + 4);
+                offset += (static_cast<size_t>(frame_len) + 4);
             }
             ret = Factory::getFrameFromBuffer(codec, std::move(buf), dts, pts);
             break;
