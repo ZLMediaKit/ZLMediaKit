@@ -171,6 +171,10 @@ public:
     size_t getLostInterval() override;
     void onRtcp(RtcpHeader *rtcp) override;
 
+    private:
+    // Signed cumulative loss; duplicates or late packets may make it negative.
+    int64_t getLostSigned() const;
+
     // RFC 3550 6.4.1 fraction lost: lost * 256 / expected of one interval,
     // 0 when nothing was expected or the interval lost count is negative
     // (late or duplicated packets), at most 255.
@@ -200,7 +204,8 @@ private:
     uint64_t _last_rtp_sys_stamp = 0;
     // 上次统计的丢包总数  [AUTO-TRANSLATED:242e75ed]
     // Last total number of lost packets counted
-    size_t _last_lost = 0;
+    // Signed so duplicates can be represented without wrapping.
+    int64_t _last_lost = 0;
     // 上次统计应收rtp包总数  [AUTO-TRANSLATED:eb2d5f4d]
     // Last total number of rtp packets that should be received counted
     size_t _last_expected = 0;
