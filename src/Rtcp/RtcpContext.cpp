@@ -262,7 +262,9 @@ Buffer::Ptr RtcpContextForRecv::createRtcpRR(uint32_t rtcp_ssrc, uint32_t rtp_ss
     uint8_t fraction = 0;
     auto expected_interval = getExpectedPacketsInterval();
     if (expected_interval) {
-        fraction = uint8_t(getLostInterval() << 8 / expected_interval);
+        // RFC 3550: fraction lost = lost_interval * 256 / expected_interval
+        // 注意先左移再除，等价于 (lost << 8) / expected
+        fraction = uint8_t((getLostInterval() << 8) / expected_interval);
     }
 
     item->fraction = fraction;
