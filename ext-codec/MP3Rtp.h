@@ -43,14 +43,10 @@ public:
     bool inputRtp(const RtpPacket::Ptr &rtp, bool key_pos = false) override;
 
 private:
-    void obtainFrame();
-
-    void flushData();
-
-
-private:
     uint16_t _last_seq = 0;
-    FrameImp::Ptr _frame;
+    uint32_t _current_stamp = 0;
+    uint32_t _current_samples = 0;
+    toolkit::BufferLikeString _buffer;
 };
 
 }//namespace mediakit

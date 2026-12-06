@@ -220,6 +220,7 @@ public:
     static int getClockRateByCodec(CodecId codec);
     static TrackType getTrackType(int pt);
     static int getAudioChannel(int pt);
+    static int getAudioSampleRate(int pt);
     static const char *getName(int pt);
     static CodecId getCodecId(int pt);
     static int getPayloadType(const Track &track);

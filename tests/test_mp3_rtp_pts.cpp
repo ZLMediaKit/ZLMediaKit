@@ -3,20 +3,34 @@
  *
  * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
  *
- * Use of this source code is governed by MIT-like license that can be found in
- * the LICENSE file in the root of the source tree. All contributing project authors
+ * Use of this source code is governed by MIT-like license that can be found in the
+ * LICENSE file in the root of the source tree. All contributing project authors
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <cstring>
 #include <iostream>
+#include <memory>
+#include <string>
 #include <vector>
 
+#include "Extension/Factory.h"
 #include "Rtsp/RtpCodec.h"
+#include "Rtsp/Rtsp.h"
+#include "Rtsp/RtspMuxer.h"
+#include "ext-codec/MP3.h"
 #include "ext-codec/MP3Rtp.h"
+
+#if defined(ENABLE_RTPPROXY)
+#include "Common/MediaSink.h"
+#include "Rtp/GB28181Process.h"
+#endif
 
 using namespace mediakit;
 
 namespace {
+
+const size_t kMP3FrameSize = 417;
 
 bool check(bool ok, const char *msg) {
     if (!ok) {
@@ -25,103 +39,274 @@ bool check(bool ok, const char *msg) {
     return ok;
 }
 
-bool testSinglePacket() {
-    MP3RtpDecoder decoder;
-    std::vector<Frame::Ptr> frames;
+uint16_t bswap16(uint16_t value) {
+    return (uint16_t)((value >> 8) | (value << 8));
+}
+
+std::vector<unsigned char> makeMP3Frame() {
+    // MPEG1 Layer III, 128kbps, 44100Hz, stereo, no padding: 144 * 128000 / 44100 = 417 bytes.
+    std::vector<unsigned char> frame(kMP3FrameSize, 0x55);
+    frame[0] = 0xFF;
+    frame[1] = 0xFB;
+    frame[2] = 0x90;
+    frame[3] = 0x00;
+    return frame;
+}
+
+RtpPacket::Ptr makeRtp(const unsigned char *data, size_t len, uint16_t frag_offset, bool mark, uint64_t stamp, uint16_t seq, size_t mtu = 1500) {
+    std::vector<unsigned char> payload(4 + len);
+    payload[0] = 0;
+    payload[1] = 0;
+    payload[2] = (unsigned char)(frag_offset >> 8);
+    payload[3] = (unsigned char)(frag_offset & 0xFF);
+    if (len) {
+        memcpy(payload.data() + 4, data, len);
+    }
+    RtpInfo info(1, mtu, 90000, 14, 0, 0);
+    auto rtp = info.makeRtp(TrackAudio, payload.data(), payload.size(), mark, stamp);
+    rtp->getHeader()->seq = bswap16(seq);
+    return rtp;
+}
+
+void attach(MP3RtpDecoder &decoder, std::vector<Frame::Ptr> &frames) {
     decoder.addDelegate([&](const Frame::Ptr &frame) {
         frames.push_back(frame);
         return true;
     });
+}
 
-    unsigned char payload[4 + 32] = { 0 };
-    RtpInfo info(1, 1500, 90000, 14, 0, 0);
-    decoder.inputRtp(info.makeRtp(TrackAudio, payload, sizeof(payload), true, 100));
+bool testSinglePacket() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    auto es = makeMP3Frame();
+    decoder.inputRtp(makeRtp(es.data(), es.size(), 0, true, 100, 1));
 
     if (!check(frames.size() == 1, "single packet should produce one frame") ||
         !check(frames[0]->dts() == 100, "single packet dts should be 100") ||
         !check(frames[0]->pts() == 100, "single packet pts should be 100") ||
-        !check(frames[0]->size() == 32, "single packet frame size should be 32")) {
+        !check(frames[0]->size() == kMP3FrameSize, "single packet frame size should be 417")) {
         return false;
     }
     return true;
+}
+
+bool testMultipleFramesPerPacket() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    auto es = makeMP3Frame();
+    std::vector<unsigned char> payload = es;
+    payload.insert(payload.end(), es.begin(), es.end());
+    decoder.inputRtp(makeRtp(payload.data(), payload.size(), 0, true, 100, 1));
+
+    if (!check(frames.size() == 2, "one RTP packet may contain multiple MP3 frames") ||
+        !check(frames[0]->dts() == 100, "first frame dts should be 100") ||
+        !check(frames[1]->dts() == 126, "second frame dts should be 100 + 26ms") ||
+        !check(frames[0]->size() == kMP3FrameSize && frames[1]->size() == kMP3FrameSize,
+               "both frames should keep their MP3 frame size")) {
+        return false;
+    }
+    return true;
+}
+
+bool testOversizedPacket() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    std::vector<unsigned char> payload(4097, 0x55);
+    payload[0] = 0xFF;
+    payload[1] = 0xFB;
+    payload[2] = 0x90;
+    payload[3] = 0x00;
+    decoder.inputRtp(makeRtp(payload.data(), payload.size(), 0, true, 100, 1, 5000));
+
+    return check(frames.empty(), "oversized RTP payload should be dropped");
 }
 
 bool testFragmentedPacket() {
     MP3RtpDecoder decoder;
     std::vector<Frame::Ptr> frames;
-    decoder.addDelegate([&](const Frame::Ptr &frame) {
-        frames.push_back(frame);
-        return true;
-    });
+    attach(decoder, frames);
 
-    unsigned char payload1[4 + 10] = { 0 };
-    unsigned char payload2[4 + 22] = { 0 };
-    payload2[2] = 0;
-    payload2[3] = 10;
-
-    RtpInfo info(1, 1500, 90000, 14, 0, 0);
-    decoder.inputRtp(info.makeRtp(TrackAudio, payload1, sizeof(payload1), false, 100));
-    decoder.inputRtp(info.makeRtp(TrackAudio, payload2, sizeof(payload2), true, 100));
+    auto es = makeMP3Frame();
+    decoder.inputRtp(makeRtp(es.data(), 100, 0, false, 100, 1));
+    decoder.inputRtp(makeRtp(es.data() + 100, es.size() - 100, 100, true, 100, 2));
 
     if (!check(frames.size() == 1, "fragmented packet should produce one frame") ||
         !check(frames[0]->dts() == 100, "fragmented packet dts should be 100") ||
         !check(frames[0]->pts() == 100, "fragmented packet pts should be 100") ||
-        !check(frames[0]->size() == 32, "fragmented packet frame size should be 32")) {
+        !check(frames[0]->size() == kMP3FrameSize, "fragmented packet frame size should be 417")) {
         return false;
     }
     return true;
 }
 
-bool testFragmentLoss() {
+bool testMarkerOnFirstFragment() {
     MP3RtpDecoder decoder;
     std::vector<Frame::Ptr> frames;
-    decoder.addDelegate([&](const Frame::Ptr &frame) {
-        frames.push_back(frame);
-        return true;
-    });
+    attach(decoder, frames);
 
-    unsigned char payload1[4 + 10] = { 0 };
-    unsigned char payload2[4 + 22] = { 0 };
-    payload2[2] = 0;
-    payload2[3] = 10;
+    auto es = makeMP3Frame();
+    // A marker on the first fragment must not flush a partial frame.
+    decoder.inputRtp(makeRtp(es.data(), 100, 0, true, 100, 1));
+    decoder.inputRtp(makeRtp(es.data() + 100, es.size() - 100, 100, true, 100, 2));
 
-    RtpInfo info(1, 1500, 90000, 14, 0, 0);
-    auto first = info.makeRtp(TrackAudio, payload1, sizeof(payload1), false, 100);
-    auto dropped = info.makeRtp(TrackAudio, payload1, sizeof(payload1), false, 100);
-    auto third = info.makeRtp(TrackAudio, payload2, sizeof(payload2), true, 100);
-    (void)dropped;
-    decoder.inputRtp(first);
-    decoder.inputRtp(third);
+    if (!check(frames.size() == 1, "marker on first fragment should not split the frame") ||
+        !check(frames[0]->size() == kMP3FrameSize, "marker on first fragment should still produce 417 bytes")) {
+        return false;
+    }
+    return true;
+}
 
-    return check(frames.empty(), "fragment loss should not produce a frame");
+bool testSequenceGapDropsPartialFrame() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    auto es = makeMP3Frame();
+    decoder.inputRtp(makeRtp(es.data(), 100, 0, false, 100, 1));
+    // seq 3 skips seq 2: the partial frame must be dropped, not flushed.
+    decoder.inputRtp(makeRtp(es.data() + 100, es.size() - 100, 100, true, 100, 3));
+    // A following complete frame must still be decoded.
+    decoder.inputRtp(makeRtp(es.data(), es.size(), 0, true, 200, 4));
+
+    if (!check(frames.size() == 1, "sequence gap should drop the partial frame") ||
+        !check(frames[0]->dts() == 200, "sequence gap recovery frame dts should be 200") ||
+        !check(frames[0]->size() == kMP3FrameSize, "sequence gap recovery frame size should be 417")) {
+        return false;
+    }
+    return true;
+}
+
+bool testFragmentOffsetMismatch() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    auto es = makeMP3Frame();
+    decoder.inputRtp(makeRtp(es.data(), 100, 0, false, 100, 1));
+    decoder.inputRtp(makeRtp(es.data() + 50, es.size() - 50, 50, true, 100, 2));
+
+    return check(frames.empty(), "fragment offset mismatch should not produce a frame");
 }
 
 bool testShortPayload() {
     MP3RtpDecoder decoder;
     std::vector<Frame::Ptr> frames;
-    decoder.addDelegate([&](const Frame::Ptr &frame) {
-        frames.push_back(frame);
-        return true;
-    });
+    attach(decoder, frames);
 
     unsigned char payload[4] = { 0 };
-    RtpInfo info(1, 1500, 90000, 14, 0, 0);
-    decoder.inputRtp(info.makeRtp(TrackAudio, payload, sizeof(payload), true, 100));
+    decoder.inputRtp(makeRtp(payload, 0, 0, true, 100, 1));
 
     return check(frames.empty(), "short payload should not produce a frame");
 }
 
-bool testClockRate() {
-    return check(RtpPayload::getClockRate(14) == 90000, "PT 14 clock rate should be 90000");
+bool testInvalidFrameHeader() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    unsigned char payload[8] = { 0 };
+    decoder.inputRtp(makeRtp(payload, sizeof(payload), 0, true, 100, 1));
+
+    return check(frames.empty(), "invalid frame header should not produce a frame");
 }
+
+bool testSdpAndPayloadType() {
+    Track::Ptr track = std::make_shared<MP3Track>(44100, 2);
+    if (!check(RtpPayload::getPayloadType(*track) == 14, "stereo MP3 track should use PT 14") ||
+        !check(RtpPayload::getClockRate(14) == 90000, "PT 14 clock rate should be 90000")) {
+        return false;
+    }
+
+    auto sdp = track->getSdp(14);
+    if (!check(!!sdp, "MP3 track should provide SDP") ||
+        !check(sdp->getSampleRate() == 90000, "MP3 SDP clock rate should be 90000") ||
+        !check(sdp->getPayloadType() == 14, "MP3 SDP payload type should be 14") ||
+        !check(sdp->getSdp().find("m=audio 0 RTP/AVP 14") != std::string::npos, "MP3 SDP should use static PT 14")) {
+        return false;
+    }
+
+    RtspMuxer muxer;
+    if (!check(muxer.addTrack(track), "RtspMuxer should accept an MP3 track")) {
+        return false;
+    }
+    auto full_sdp = muxer.getSdp();
+    return check(full_sdp.find("m=audio 0 RTP/AVP 14") != std::string::npos, "RtspMuxer should keep static PT 14");
+}
+
+bool testDynamicPayloadType() {
+    Track::Ptr track = std::make_shared<MP3Track>(44100, 1);
+    if (!check(RtpPayload::getPayloadType(*track) == -1, "mono MP3 track should use a dynamic PT")) {
+        return false;
+    }
+    auto sdp = track->getSdp(96);
+    return check(!!sdp, "dynamic MP3 SDP should exist") &&
+           check(sdp->getSampleRate() == 90000, "dynamic MP3 SDP clock rate should be 90000") &&
+           check(sdp->getSdp().find("MP3/90000/1") != std::string::npos, "dynamic MP3 SDP should advertise 90000 Hz");
+}
+
+bool testGB28181Pt14() {
+    // GB28181Process uses getClockRate() for the RTP receiver and
+    // getAudioSampleRate() for the track; PT 14 must keep the RTP clock at 90000
+    // while creating a 44100 Hz MP3 track.
+    if (!check(RtpPayload::getClockRate(14) == 90000, "GB28181 PT 14 RTP clock should be 90000") ||
+        !check(RtpPayload::getAudioSampleRate(14) == 44100, "GB28181 PT 14 media sample rate should be 44100")) {
+        return false;
+    }
+    auto track = Factory::getTrackByCodecId(CodecMP3, RtpPayload::getAudioSampleRate(14), 2);
+    auto audio = std::dynamic_pointer_cast<AudioTrack>(track);
+    return check(!!audio, "GB28181 PT 14 should create an audio track") &&
+           check(audio->getAudioSampleRate() == 44100, "GB28181 PT 14 track sample rate should be 44100");
+}
+
+#if defined(ENABLE_RTPPROXY)
+class FakeMediaSink : public MediaSinkInterface {
+public:
+    bool addTrack(const Track::Ptr &track) override {
+        _track = track;
+        return true;
+    }
+
+    bool inputFrame(const Frame::Ptr &) override {
+        return true;
+    }
+
+    Track::Ptr _track;
+};
+
+bool testGB28181ProcessPt14() {
+    FakeMediaSink sink;
+    GB28181Process process(MediaInfo(), &sink);
+
+    auto es = makeMP3Frame();
+    auto rtp = makeRtp(es.data(), es.size(), 0, true, 0, 1);
+    process.inputRtp(false, rtp->data() + RtpPacket::kRtpTcpHeaderSize, rtp->size() - RtpPacket::kRtpTcpHeaderSize);
+
+    auto audio = std::dynamic_pointer_cast<AudioTrack>(sink._track);
+    return check(!!audio, "GB28181Process should add an audio track for PT 14") &&
+           check(audio->getAudioSampleRate() == 44100, "GB28181Process PT 14 track sample rate should be 44100");
+}
+#else
+bool testGB28181ProcessPt14() {
+    return true;
+}
+#endif
 
 } // namespace
 
 int main() {
-    if (!testSinglePacket() || !testFragmentedPacket() || !testFragmentLoss() ||
-        !testShortPayload() || !testClockRate()) {
+    if (!testSinglePacket() || !testMultipleFramesPerPacket() || !testOversizedPacket() ||
+        !testFragmentedPacket() || !testMarkerOnFirstFragment() || !testSequenceGapDropsPartialFrame() ||
+        !testFragmentOffsetMismatch() || !testShortPayload() || !testInvalidFrameHeader() ||
+        !testSdpAndPayloadType() || !testDynamicPayloadType() || !testGB28181Pt14() ||
+        !testGB28181ProcessPt14()) {
         return 1;
     }
-    std::cout << "[PASS] MP3 RTP timestamp and fragmentation" << std::endl;
+    std::cout << "[PASS] MP3 RTP timestamp, fragmentation and clock rate" << std::endl;
     return 0;
 }
