@@ -44,6 +44,7 @@ set(GATING_TESTS
   test_amf
   test_hls_cookie_data
   test_media_source_tracks
+  test_mp3_rtp_pts
   test_sortor
   test_webrtc_regression)
 

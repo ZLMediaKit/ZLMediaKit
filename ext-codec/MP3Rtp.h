@@ -49,7 +49,7 @@ private:
 
 
 private:
-    uint64_t _last_dts = 0;
+    uint16_t _last_seq = 0;
     FrameImp::Ptr _frame;
 };
 

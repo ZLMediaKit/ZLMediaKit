@@ -31,6 +31,7 @@ typedef enum {
     RTP_MULTICAST = 2,
 } eRtpType;
 
+/* RFC 2250/3551: PT 14 (MPA) RTP clock is 90000, not sample rate. */
 #define RTP_PT_MAP(XX)                                                                                                                                         \
     XX(PCMU, TrackAudio, 0, 8000, 1, CodecG711U)                                                                                                               \
     XX(GSM, TrackAudio, 3, 8000, 1, CodecInvalid)                                                                                                              \
@@ -44,7 +45,7 @@ typedef enum {
     XX(L16_Mono, TrackAudio, 11, 44100, 1, CodecInvalid)                                                                                                       \
     XX(QCELP, TrackAudio, 12, 8000, 1, CodecInvalid)                                                                                                           \
     XX(CN, TrackAudio, 13, 8000, 1, CodecInvalid)                                                                                                              \
-    XX(MP3, TrackAudio, 14, 44100, 2, CodecMP3)                                                                                                            \
+    XX(MP3, TrackAudio, 14, 90000, 2, CodecMP3)                                                                                                                \
     XX(G728, TrackAudio, 15, 8000, 1, CodecG728)                                                                                                            \
     XX(DVI4_11025, TrackAudio, 16, 11025, 1, CodecInvalid)                                                                                                     \
     XX(DVI4_22050, TrackAudio, 17, 22050, 1, CodecInvalid)                                                                                                     \
