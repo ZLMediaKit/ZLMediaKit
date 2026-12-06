@@ -9,6 +9,7 @@
  */
 
 #include "MP3.h"
+#include "MP3Frame.h"
 #include "MP3Rtp.h"
 #include "Extension/Factory.h"
 #include "Extension/CommonRtp.h"
@@ -44,6 +45,24 @@ Sdp::Ptr MP3Track::getSdp(uint8_t payload_type) const {
 
 Track::Ptr MP3Track::clone() const {
     return std::make_shared<MP3Track>(*this);
+}
+
+bool MP3Track::inputFrame(const Frame::Ptr &frame) {
+    if (!_header_parsed && frame->size() > frame->prefixSize()) {
+        auto data = (const uint8_t *)frame->data() + frame->prefixSize();
+        auto size = frame->size() - frame->prefixSize();
+        MP3FrameInfo info;
+        if (parseMP3FrameInfo(data, size, info)) {
+            // 静态 PT 14 的 SDP 只携带 90000 时钟，无法得知真实媒体采样率；
+            // 在首帧到达、onTrackReady 之前从 MPEG 帧头更新 track 信息。
+            // A static PT 14 SDP only carries the 90000 clock; derive the media
+            // sample rate from the first MPEG frame before onTrackReady is fired.
+            _sample_rate = info.sample_rate;
+            _channels = info.channels;
+            _header_parsed = true;
+        }
+    }
+    return FrameDispatcher::inputFrame(frame);
 }
 
 namespace {

@@ -1,4 +1,5 @@
-﻿#include "MP3Rtp.h"
+﻿#include "MP3Frame.h"
+#include "MP3Rtp.h"
 #define MPEG12_HEADER_LEN 4
 
 namespace mediakit {
@@ -50,87 +51,6 @@ bool MP3RtpEncoder::inputFrame(const Frame::Ptr &frame) {
 }
 
 /////////////////////////////////////////////////////////////////////////////////////
-
-namespace {
-
-// MP3 单帧最大长度约为 1441 字节，这里留出余量并防止恶意分片无限增长。
-// The maximum size of an MP3 frame is about 1441 bytes; allow some headroom and
-// prevent malicious fragments from growing the buffer without bound.
-const size_t kMaxMP3FrameSize = 4096;
-
-struct MP3FrameInfo {
-    size_t frame_size;
-    uint32_t sample_rate;
-    uint32_t samples;
-};
-
-bool parseMP3FrameInfo(const uint8_t *data, size_t size, MP3FrameInfo &info) {
-    if (size < 4 || data[0] != 0xFF || (data[1] & 0xE0) != 0xE0) {
-        return false;
-    }
-
-    auto version = (data[1] >> 3) & 0x03;
-    auto layer = (data[1] >> 1) & 0x03;
-    auto bitrate_index = (data[2] >> 4) & 0x0F;
-    auto sample_index = (data[2] >> 2) & 0x03;
-    auto padding = (data[2] >> 1) & 0x01;
-    if (version == 1 || layer == 0 || bitrate_index == 0 || bitrate_index == 15 || sample_index == 3) {
-        return false;
-    }
-
-    static const int s_bitrate_v1_l1[] = {0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0};
-    static const int s_bitrate_v1_l2[] = {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0};
-    static const int s_bitrate_v1_l3[] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
-    static const int s_bitrate_v2_l1[] = {0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0};
-    static const int s_bitrate_v2_l23[] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0};
-    static const int s_sample_rate_v1[] = {44100, 48000, 32000, 0};
-    static const int s_sample_rate_v2[] = {22050, 24000, 16000, 0};
-    static const int s_sample_rate_v25[] = {11025, 12000, 8000, 0};
-
-    int sample_rate;
-    if (version == 3) {
-        sample_rate = s_sample_rate_v1[sample_index];
-    } else if (version == 2) {
-        sample_rate = s_sample_rate_v2[sample_index];
-    } else {
-        sample_rate = s_sample_rate_v25[sample_index];
-    }
-
-    int bitrate;
-    if (version == 3) {
-        bitrate = layer == 3 ? s_bitrate_v1_l1[bitrate_index] : (layer == 2 ? s_bitrate_v1_l2[bitrate_index] : s_bitrate_v1_l3[bitrate_index]);
-    } else {
-        bitrate = layer == 3 ? s_bitrate_v2_l1[bitrate_index] : s_bitrate_v2_l23[bitrate_index];
-    }
-
-    size_t frame_size;
-    if (layer == 3) {
-        frame_size = (12 * bitrate * 1000 / sample_rate + padding) * 4;
-    } else if (layer == 2) {
-        frame_size = 144 * bitrate * 1000 / sample_rate + padding;
-    } else {
-        frame_size = (version == 3 ? 144 : 72) * bitrate * 1000 / sample_rate + padding;
-    }
-
-    uint32_t samples;
-    if (layer == 3) {
-        samples = 384;
-    } else if (layer == 2) {
-        samples = 1152;
-    } else {
-        samples = version == 3 ? 1152 : 576;
-    }
-
-    if (frame_size < 4 || frame_size > kMaxMP3FrameSize) {
-        return false;
-    }
-    info.frame_size = frame_size;
-    info.sample_rate = sample_rate;
-    info.samples = samples;
-    return true;
-}
-
-} // namespace
 
 MP3RtpDecoder::MP3RtpDecoder() = default;
 
@@ -189,12 +109,6 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
 
     // 追加 ES 数据
     _buffer.append((char *)payload + MPEG12_HEADER_LEN, payload_size - MPEG12_HEADER_LEN);
-    if (_buffer.size() > kMaxMP3FrameSize) {
-        WarnL << "mp3 rtp frame too large:" << _buffer.size();
-        _buffer.clear();
-        _current_samples = 0;
-        return false;
-    }
 
     // 一个 RTP 包可能包含多个完整 MP3 帧，逐帧解析并按帧长输出。
     // An RTP packet may contain multiple complete MP3 frames; parse them one by one.
@@ -223,6 +137,15 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
 
     if (offset > 0) {
         _buffer.erase(0, offset);
+    }
+
+    // 只限制未完成重组尾部，避免聚合包中的完整帧被整包丢弃。
+    // Only cap the unfinished reassembly tail so complete frames in an aggregate packet are not dropped.
+    if (_buffer.size() > kMaxMP3FrameSize) {
+        WarnL << "mp3 rtp frame too large:" << _buffer.size();
+        _buffer.clear();
+        _current_samples = 0;
+        return false;
     }
     return false;
 }

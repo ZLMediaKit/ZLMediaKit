@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "Extension/Factory.h"
+#include "Common/MediaSink.h"
 #include "Rtsp/RtpCodec.h"
 #include "Rtsp/Rtsp.h"
 #include "Rtsp/RtspMuxer.h"
@@ -22,7 +23,6 @@
 #include "ext-codec/MP3Rtp.h"
 
 #if defined(ENABLE_RTPPROXY)
-#include "Common/MediaSink.h"
 #include "Rtp/GB28181Process.h"
 #endif
 
@@ -53,6 +53,15 @@ std::vector<unsigned char> makeMP3Frame() {
     return frame;
 }
 
+std::vector<unsigned char> makeMP3FrameWithHeader(uint8_t byte2, uint8_t byte3, size_t size) {
+    std::vector<unsigned char> frame(size, 0x55);
+    frame[0] = 0xFF;
+    frame[1] = 0xFB;
+    frame[2] = byte2;
+    frame[3] = byte3;
+    return frame;
+}
+
 RtpPacket::Ptr makeRtp(const unsigned char *data, size_t len, uint16_t frag_offset, bool mark, uint64_t stamp, uint16_t seq, size_t mtu = 1500) {
     std::vector<unsigned char> payload(4 + len);
     payload[0] = 0;
@@ -74,6 +83,16 @@ void attach(MP3RtpDecoder &decoder, std::vector<Frame::Ptr> &frames) {
         return true;
     });
 }
+
+class TestSink : public MediaSink {
+public:
+    bool onTrackReady(const Track::Ptr &track) override {
+        _ready_track = track;
+        return true;
+    }
+
+    Track::Ptr _ready_track;
+};
 
 bool testSinglePacket() {
     MP3RtpDecoder decoder;
@@ -146,19 +165,60 @@ bool testZeroRateMp3Fallback() {
            check(audio->getAudioSampleRate() == 44100, "zero-rate MP3 media sample rate should default to 44100");
 }
 
-bool testOversizedPacket() {
+bool testTrackDerivesSampleRateFromFrame() {
+    auto frame = FrameImp::create();
+    frame->_codec_id = CodecMP3;
+
+    auto es48 = makeMP3FrameWithHeader(0x94, 0x00, 384);
+    frame->_buffer.assign((const char *)es48.data(), es48.size());
+    auto track48 = std::make_shared<MP3Track>(44100, 2);
+    track48->inputFrame(frame);
+    if (!check(track48->getAudioSampleRate() == 48000, "MP3 track should derive 48000 Hz from the first frame")) {
+        return false;
+    }
+
+    auto es32 = makeMP3FrameWithHeader(0x98, 0xC0, 576);
+    frame->_buffer.assign((const char *)es32.data(), es32.size());
+    auto track32 = std::make_shared<MP3Track>(44100, 2);
+    track32->inputFrame(frame);
+    return check(track32->getAudioSampleRate() == 32000, "MP3 track should derive 32000 Hz from the first frame") &&
+           check(track32->getAudioChannel() == 1, "MP3 track should derive mono from the first frame header");
+}
+
+bool testMediaSinkDerivesSampleRateBeforeReady() {
+    auto track = std::make_shared<MP3Track>(44100, 2);
+    TestSink sink;
+    if (!check(sink.addTrack(track), "MediaSink should add an MP3 track")) {
+        return false;
+    }
+
+    auto frame = FrameImp::create();
+    frame->_codec_id = CodecMP3;
+    auto es48 = makeMP3FrameWithHeader(0x94, 0x00, 384);
+    frame->_buffer.assign((const char *)es48.data(), es48.size());
+    sink.inputFrame(frame);
+
+    auto ready = std::dynamic_pointer_cast<AudioTrack>(sink._ready_track);
+    return check(!!ready, "MediaSink should fire onTrackReady after the first MP3 frame") &&
+           check(ready->getAudioSampleRate() == 48000, "onTrackReady track should already carry the derived sample rate");
+}
+
+bool testAggregatePacketLargerThanCap() {
     MP3RtpDecoder decoder;
     std::vector<Frame::Ptr> frames;
     attach(decoder, frames);
 
-    std::vector<unsigned char> payload(4097, 0x55);
-    payload[0] = 0xFF;
-    payload[1] = 0xFB;
-    payload[2] = 0x90;
-    payload[3] = 0x00;
+    auto es = makeMP3Frame();
+    std::vector<unsigned char> payload;
+    payload.reserve(es.size() * 10);
+    for (int i = 0; i < 10; ++i) {
+        payload.insert(payload.end(), es.begin(), es.end());
+    }
     decoder.inputRtp(makeRtp(payload.data(), payload.size(), 0, true, 100, 1, 5000));
 
-    return check(frames.empty(), "oversized RTP payload should be dropped");
+    return check(frames.size() == 10, "a 4170-byte aggregate packet should emit all ten complete frames") &&
+           check(frames[0]->dts() == 100, "first aggregate frame dts should be 100") &&
+           check(frames[9]->dts() == 335, "last aggregate frame dts should account for nine prior frames");
 }
 
 bool testFragmentedPacket() {
@@ -335,7 +395,8 @@ bool testGB28181ProcessPt14() {
 
 int main() {
     if (!testSinglePacket() || !testMultipleFramesPerPacket() || !testConsecutiveZeroOffsetPackets() ||
-        !testLargeTimestamp() || !testZeroRateMp3Fallback() || !testOversizedPacket() ||
+        !testLargeTimestamp() || !testZeroRateMp3Fallback() || !testTrackDerivesSampleRateFromFrame() ||
+        !testMediaSinkDerivesSampleRateBeforeReady() || !testAggregatePacketLargerThanCap() ||
         !testFragmentedPacket() || !testMarkerOnFirstFragment() || !testSequenceGapDropsPartialFrame() ||
         !testFragmentOffsetMismatch() || !testShortPayload() || !testInvalidFrameHeader() ||
         !testSdpAndPayloadType() || !testDynamicPayloadType() || !testGB28181Pt14() ||
