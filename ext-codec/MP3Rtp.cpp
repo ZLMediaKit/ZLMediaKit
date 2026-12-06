@@ -161,9 +161,11 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         if (!_buffer.empty()) {
             WarnL << "mp3 rtp incomplete frame dropped:" << _buffer.size();
             _buffer.clear();
-            _current_samples = 0;
         }
-        _current_stamp = (uint32_t)rtp->getStampMS();
+        // 每个新 RTP 时间戳都从 0 样本偏移开始；只在非零 offset 的续包中累加。
+        // Every new RTP timestamp starts at sample offset 0; only continue accumulating on non-zero fragments.
+        _current_samples = 0;
+        _current_stamp = rtp->getStampMS();
     } else {
         if (_buffer.empty()) {
             // frag_offset != 0 但 buffer 为空，说明丢了第一个分片包，丢弃。

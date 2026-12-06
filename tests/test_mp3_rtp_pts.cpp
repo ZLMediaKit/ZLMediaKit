@@ -112,6 +112,40 @@ bool testMultipleFramesPerPacket() {
     return true;
 }
 
+bool testConsecutiveZeroOffsetPackets() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    auto es = makeMP3Frame();
+    decoder.inputRtp(makeRtp(es.data(), es.size(), 0, true, 100, 1));
+    decoder.inputRtp(makeRtp(es.data(), es.size(), 0, true, 200, 2));
+
+    return check(frames.size() == 2, "two complete packets should produce two frames") &&
+           check(frames[0]->dts() == 100, "first packet dts should be 100") &&
+           check(frames[1]->dts() == 200, "second packet must not inherit previous sample offset");
+}
+
+bool testLargeTimestamp() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    const uint64_t stamp = 5000000000ULL;
+    auto es = makeMP3Frame();
+    decoder.inputRtp(makeRtp(es.data(), es.size(), 0, true, stamp, 1));
+
+    return check(frames.size() == 1, "large timestamp packet should produce one frame") &&
+           check(frames[0]->dts() == stamp, "MP3 dts must keep the full 64-bit RTP timestamp");
+}
+
+bool testZeroRateMp3Fallback() {
+    auto track = Factory::getTrackByCodecId(CodecMP3);
+    auto audio = std::dynamic_pointer_cast<AudioTrack>(track);
+    return check(!!audio, "zero-rate MP3 should create an audio track") &&
+           check(audio->getAudioSampleRate() == 44100, "zero-rate MP3 media sample rate should default to 44100");
+}
+
 bool testOversizedPacket() {
     MP3RtpDecoder decoder;
     std::vector<Frame::Ptr> frames;
@@ -300,7 +334,8 @@ bool testGB28181ProcessPt14() {
 } // namespace
 
 int main() {
-    if (!testSinglePacket() || !testMultipleFramesPerPacket() || !testOversizedPacket() ||
+    if (!testSinglePacket() || !testMultipleFramesPerPacket() || !testConsecutiveZeroOffsetPackets() ||
+        !testLargeTimestamp() || !testZeroRateMp3Fallback() || !testOversizedPacket() ||
         !testFragmentedPacket() || !testMarkerOnFirstFragment() || !testSequenceGapDropsPartialFrame() ||
         !testFragmentOffsetMismatch() || !testShortPayload() || !testInvalidFrameHeader() ||
         !testSdpAndPayloadType() || !testDynamicPayloadType() || !testGB28181Pt14() ||

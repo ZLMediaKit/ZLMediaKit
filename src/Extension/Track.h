@@ -304,7 +304,15 @@ public:
      * [AUTO-TRANSLATED:9af5a0a4]
      */
     int getAudioSampleRate() const override{
-        return _sample_rate ? _sample_rate : RtpPayload::getClockRateByCodec(_codecid);
+        if (_sample_rate) {
+            return _sample_rate;
+        }
+        // PT 14 的 RTP 时钟是 90000，但 MP3 的媒体采样率默认是 44100。
+        // PT 14 uses a 90000 RTP clock, while MP3 media sample rate defaults to 44100.
+        if (_codecid == CodecMP3) {
+            return 44100;
+        }
+        return RtpPayload::getClockRateByCodec(_codecid);
     }
 
     /**
