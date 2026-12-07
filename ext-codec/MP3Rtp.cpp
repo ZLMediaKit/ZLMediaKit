@@ -52,12 +52,34 @@ bool MP3RtpEncoder::inputFrame(const Frame::Ptr &frame) {
 
 /////////////////////////////////////////////////////////////////////////////////////
 
+// Free-format MP3 has no bitrate index; the frame size is the distance to the
+// next MPEG sync word. Only accept candidates with matching audio parameters to
+// avoid treating a payload byte pair as a false sync.
+static bool findNextMP3Frame(const toolkit::BufferLikeString &buffer, size_t offset, const MP3FrameInfo &current, size_t &frame_size) {
+    for (size_t i = offset + 4; i + 4 <= buffer.size(); ++i) {
+        MP3FrameInfo next;
+        if (!parseMP3FrameInfo((const uint8_t *)buffer.data() + i, buffer.size() - i, next)) {
+            continue;
+        }
+        if (next.sample_rate != current.sample_rate || next.channels != current.channels) {
+            continue;
+        }
+        auto size = i - offset;
+        if (size >= 4 && size <= kMaxMP3FrameSize) {
+            frame_size = size;
+            return true;
+        }
+    }
+    return false;
+}
+
 MP3RtpDecoder::MP3RtpDecoder() = default;
 
 bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto payload_size = rtp->getPayloadSize();
     if (payload_size <= MPEG12_HEADER_LEN) {
         _last_seq = rtp->getSeq();
+        _received_offset = 0;
         return false;
     }
     auto payload = rtp->getPayload();
@@ -73,6 +95,7 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         WarnL << "mp3 rtp packet loss:" << _last_seq << " -> " << seq;
         _buffer.clear();
         _current_samples = 0;
+        _received_offset = 0;
     }
 
     if (frag_offset == 0) {
@@ -85,6 +108,7 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         // 每个新 RTP 时间戳都从 0 样本偏移开始；只在非零 offset 的续包中累加。
         // Every new RTP timestamp starts at sample offset 0; only continue accumulating on non-zero fragments.
         _current_samples = 0;
+        _received_offset = 0;
         _current_stamp = rtp->getStampMS();
     } else {
         if (_buffer.empty()) {
@@ -92,14 +116,16 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
             // The first fragment was lost; drop the remainder.
             WarnL << "mp3 rtp first fragment lost:" << frag_offset;
             _last_seq = seq;
+            _received_offset = 0;
             return false;
         }
-        if (frag_offset != _buffer.size()) {
-            // 分片偏移与已缓存长度不一致，数据不连续，丢弃当前帧。
-            // The fragment offset does not match the buffered length; drop the frame.
-            WarnL << "mp3 rtp fragment offset mismatch:" << frag_offset << " != " << _buffer.size();
+        if (frag_offset != _received_offset) {
+            // 分片偏移与已接收字节数不一致，数据不连续，丢弃当前帧。
+            // The fragment offset does not match the received byte count; drop the frame.
+            WarnL << "mp3 rtp fragment offset mismatch:" << frag_offset << " != " << _received_offset;
             _buffer.clear();
             _current_samples = 0;
+            _received_offset = 0;
             _last_seq = seq;
             return false;
         }
@@ -108,20 +134,44 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     _last_seq = seq;
 
     // 追加 ES 数据
-    _buffer.append((char *)payload + MPEG12_HEADER_LEN, payload_size - MPEG12_HEADER_LEN);
+    auto data_size = payload_size - MPEG12_HEADER_LEN;
+    _buffer.append((char *)payload + MPEG12_HEADER_LEN, data_size);
+    _received_offset += data_size;
 
     // 一个 RTP 包可能包含多个完整 MP3 帧，逐帧解析并按帧长输出。
     // An RTP packet may contain multiple complete MP3 frames; parse them one by one.
     size_t offset = 0;
+    auto mark = rtp->getHeader()->mark;
     while (_buffer.size() - offset >= 4) {
         MP3FrameInfo info;
         if (!parseMP3FrameInfo((const uint8_t *)_buffer.data() + offset, _buffer.size() - offset, info)) {
             WarnL << "mp3 rtp invalid frame header";
             _buffer.clear();
             _current_samples = 0;
+            _received_offset = 0;
             return false;
         }
-        if (_buffer.size() - offset < info.frame_size) {
+
+        size_t frame_size = info.frame_size;
+        if (info.free_format) {
+            // Free-format MP3 has no bitrate index; find the next sync word or
+            // use the RTP marker as the end of the final frame in this packet.
+            if (!findNextMP3Frame(_buffer, offset, info, frame_size) && mark) {
+                frame_size = _buffer.size() - offset;
+            }
+            if (frame_size == 0) {
+                break;
+            }
+        }
+
+        if (frame_size < 4 || frame_size > kMaxMP3FrameSize) {
+            WarnL << "mp3 rtp invalid frame size:" << frame_size;
+            _buffer.clear();
+            _current_samples = 0;
+            _received_offset = 0;
+            return false;
+        }
+        if (_buffer.size() - offset < frame_size) {
             break;
         }
 
@@ -129,9 +179,9 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         frame->_codec_id = CodecMP3;
         frame->_dts = _current_stamp + (uint64_t)_current_samples * 1000 / info.sample_rate;
         frame->_pts = frame->_dts;
-        frame->_buffer.assign(_buffer.data() + offset, info.frame_size);
+        frame->_buffer.assign(_buffer.data() + offset, frame_size);
         RtpCodec::inputFrame(frame);
-        offset += info.frame_size;
+        offset += frame_size;
         _current_samples += info.samples;
     }
 
@@ -145,6 +195,7 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         WarnL << "mp3 rtp frame too large:" << _buffer.size();
         _buffer.clear();
         _current_samples = 0;
+        _received_offset = 0;
         return false;
     }
     return false;

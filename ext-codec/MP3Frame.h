@@ -26,6 +26,7 @@ struct MP3FrameInfo {
     uint32_t sample_rate;
     uint32_t channels;
     uint32_t samples;
+    bool free_format = false;
 };
 
 inline bool parseMP3FrameInfo(const uint8_t *data, size_t size, MP3FrameInfo &info) {
@@ -39,7 +40,7 @@ inline bool parseMP3FrameInfo(const uint8_t *data, size_t size, MP3FrameInfo &in
     auto sample_index = (data[2] >> 2) & 0x03;
     auto padding = (data[2] >> 1) & 0x01;
     auto channel_mode = (data[3] >> 6) & 0x03;
-    if (version == 1 || layer == 0 || bitrate_index == 0 || bitrate_index == 15 || sample_index == 3) {
+    if (version == 1 || layer == 0 || bitrate_index == 15 || sample_index == 3) {
         return false;
     }
 
@@ -68,13 +69,18 @@ inline bool parseMP3FrameInfo(const uint8_t *data, size_t size, MP3FrameInfo &in
         bitrate = layer == 3 ? s_bitrate_v2_l1[bitrate_index] : s_bitrate_v2_l23[bitrate_index];
     }
 
-    size_t frame_size;
-    if (layer == 3) {
-        frame_size = (12 * bitrate * 1000 / sample_rate + padding) * 4;
-    } else if (layer == 2) {
-        frame_size = 144 * bitrate * 1000 / sample_rate + padding;
-    } else {
-        frame_size = (version == 3 ? 144 : 72) * bitrate * 1000 / sample_rate + padding;
+    size_t frame_size = 0;
+    if (bitrate_index != 0) {
+        if (layer == 3) {
+            frame_size = (12 * bitrate * 1000 / sample_rate + padding) * 4;
+        } else if (layer == 2) {
+            frame_size = 144 * bitrate * 1000 / sample_rate + padding;
+        } else {
+            frame_size = (version == 3 ? 144 : 72) * bitrate * 1000 / sample_rate + padding;
+        }
+        if (frame_size < 4 || frame_size > kMaxMP3FrameSize) {
+            return false;
+        }
     }
 
     uint32_t samples;
@@ -86,13 +92,11 @@ inline bool parseMP3FrameInfo(const uint8_t *data, size_t size, MP3FrameInfo &in
         samples = version == 3 ? 1152 : 576;
     }
 
-    if (frame_size < 4 || frame_size > kMaxMP3FrameSize) {
-        return false;
-    }
     info.frame_size = frame_size;
     info.sample_rate = sample_rate;
     info.channels = channel_mode == 3 ? 1 : 2;
     info.samples = samples;
+    info.free_format = (bitrate_index == 0);
     return true;
 }
 

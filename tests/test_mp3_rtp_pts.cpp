@@ -62,6 +62,11 @@ std::vector<unsigned char> makeMP3FrameWithHeader(uint8_t byte2, uint8_t byte3, 
     return frame;
 }
 
+std::vector<unsigned char> makeFreeFormatFrame(size_t size) {
+    // MPEG1 Layer III, free-format (bitrate index 0), 44100Hz, stereo.
+    return makeMP3FrameWithHeader(0x00, 0x00, size);
+}
+
 RtpPacket::Ptr makeRtp(const unsigned char *data, size_t len, uint16_t frag_offset, bool mark, uint64_t stamp, uint16_t seq, size_t mtu = 1500) {
     std::vector<unsigned char> payload(4 + len);
     payload[0] = 0;
@@ -129,6 +134,66 @@ bool testMultipleFramesPerPacket() {
         return false;
     }
     return true;
+}
+
+bool testAggregateFragmentOffsets() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    auto es = makeMP3Frame();
+    std::vector<unsigned char> payload = es;
+    payload.insert(payload.end(), es.begin(), es.end());
+
+    // The encoder splits an aggregated 2-frame buffer at the 600-byte MTU:
+    // first packet carries 417 + 167 bytes, the second carries the remaining 250.
+    decoder.inputRtp(makeRtp(payload.data(), 584, 0, false, 100, 1));
+    decoder.inputRtp(makeRtp(payload.data() + 584, 250, 584, true, 100, 2));
+
+    return check(frames.size() == 2, "aggregate split across packets should emit both frames") &&
+           check(frames[0]->dts() == 100, "first split aggregate frame dts should be 100") &&
+           check(frames[1]->dts() == 126, "second split aggregate frame dts should be 126");
+}
+
+bool testFreeFormatSinglePacket() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    auto es = makeFreeFormatFrame(300);
+    decoder.inputRtp(makeRtp(es.data(), es.size(), 0, true, 100, 1));
+
+    return check(frames.size() == 1, "free-format MP3 should produce one frame") &&
+           check(frames[0]->dts() == 100, "free-format MP3 dts should be 100") &&
+           check(frames[0]->size() == 300, "free-format MP3 frame size should follow the sync boundary");
+}
+
+bool testFreeFormatAggregate() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    auto es = makeFreeFormatFrame(300);
+    std::vector<unsigned char> payload = es;
+    payload.insert(payload.end(), es.begin(), es.end());
+    decoder.inputRtp(makeRtp(payload.data(), payload.size(), 0, true, 100, 1));
+
+    return check(frames.size() == 2, "free-format aggregate should emit two frames") &&
+           check(frames[0]->dts() == 100 && frames[1]->dts() == 126,
+                 "free-format aggregate dts should advance by samples");
+}
+
+bool testFreeFormatFragmented() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    auto es = makeFreeFormatFrame(300);
+    decoder.inputRtp(makeRtp(es.data(), 100, 0, false, 100, 1));
+    decoder.inputRtp(makeRtp(es.data() + 100, 200, 100, true, 100, 2));
+
+    return check(frames.size() == 1, "fragmented free-format MP3 should produce one frame") &&
+           check(frames[0]->size() == 300, "fragmented free-format MP3 should keep the full frame");
 }
 
 bool testConsecutiveZeroOffsetPackets() {
@@ -394,7 +459,9 @@ bool testGB28181ProcessPt14() {
 } // namespace
 
 int main() {
-    if (!testSinglePacket() || !testMultipleFramesPerPacket() || !testConsecutiveZeroOffsetPackets() ||
+    if (!testSinglePacket() || !testMultipleFramesPerPacket() || !testAggregateFragmentOffsets() ||
+        !testFreeFormatSinglePacket() || !testFreeFormatAggregate() || !testFreeFormatFragmented() ||
+        !testConsecutiveZeroOffsetPackets() ||
         !testLargeTimestamp() || !testZeroRateMp3Fallback() || !testTrackDerivesSampleRateFromFrame() ||
         !testMediaSinkDerivesSampleRateBeforeReady() || !testAggregatePacketLargerThanCap() ||
         !testFragmentedPacket() || !testMarkerOnFirstFragment() || !testSequenceGapDropsPartialFrame() ||
