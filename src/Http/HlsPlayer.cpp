@@ -289,7 +289,8 @@ void HlsPlayer::onResponseHeader(const string &status, const HttpClient::HttpHea
 
 void HlsPlayer::onResponseBody(const char *buf, size_t size) {
     _m3u8.append(buf, size);
-    _recvtotalbytes += getRecvTotalBytes();
+    // 累加本次收到的字节数，不能累加 getRecvTotalBytes()（累计值）
+    _recvtotalbytes += size;
 }
 
 void HlsPlayer::onResponseCompleted(const SockException &ex) {
@@ -492,7 +493,8 @@ void HlsPlayerImp::onPacket(const char *data, size_t len) {
     if (_decoder && _demuxer) {
         _decoder->input((uint8_t *) data, len);
     }
-    _recvtotalbytes += HlsPlayer::getRecvTotalBytes();
+    // 累加本次 TS 数据长度，不能累加 getRecvTotalBytes()（累计值）
+    _recvtotalbytes += len;
 }
 
 void HlsPlayerImp::onSegmentDownloadFailed(const toolkit::SockException &ex) {
