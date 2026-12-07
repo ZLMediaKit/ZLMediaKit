@@ -26,6 +26,8 @@ struct MP3FrameInfo {
     uint32_t sample_rate;
     uint32_t channels;
     uint32_t samples;
+    uint8_t version = 0;
+    uint8_t layer = 0;
     bool free_format = false;
 };
 
@@ -96,6 +98,8 @@ inline bool parseMP3FrameInfo(const uint8_t *data, size_t size, MP3FrameInfo &in
     info.sample_rate = sample_rate;
     info.channels = channel_mode == 3 ? 1 : 2;
     info.samples = samples;
+    info.version = (uint8_t)version;
+    info.layer = (uint8_t)layer;
     info.free_format = (bitrate_index == 0);
     return true;
 }
