@@ -171,7 +171,7 @@ public:
     size_t getLostInterval() override;
     void onRtcp(RtcpHeader *rtcp) override;
 
-    private:
+private:
     // Signed cumulative loss; duplicates or late packets may make it negative.
     int64_t getLostSigned() const;
 
