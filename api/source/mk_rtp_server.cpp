@@ -95,7 +95,7 @@ API_EXPORT void API_CALL mk_rtp_get_info(const char *app, const char *stream, on
         return;
     }
     SockInfo *info = process.get();
-    cb(1, info->get_local_ip().c_str(), info->get_peer_port(), info->get_local_ip().c_str(), info->get_local_port(), info->getIdentifier().c_str());
+    cb(1, info->get_peer_ip().c_str(), info->get_peer_port(), info->get_local_ip().c_str(), info->get_local_port(), info->getIdentifier().c_str());
 }
 
 API_EXPORT void API_CALL mk_rtp_pause_check(const char *app, const char *stream) {
