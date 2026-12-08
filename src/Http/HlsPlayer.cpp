@@ -156,7 +156,8 @@ void HlsPlayer::fetchSegment() {
             strong_self->onSegmentDownloadFailed(err);
             WarnL << "Download ts segment " << url << " failed:" << err;
             if (err.getErrCode() == Err_timeout) {
-                strong_self->_timeout_multiple = MAX(strong_self->_timeout_multiple + 1, MAX_TIMEOUT_MULTIPLE);
+                // MAX_TIMEOUT_MULTIPLE 是上限，应使用 MIN 封顶
+                strong_self->_timeout_multiple = MIN(strong_self->_timeout_multiple + 1, MAX_TIMEOUT_MULTIPLE);
             } else {
                 strong_self->_timeout_multiple = MAX(strong_self->_timeout_multiple - 1, MIN_TIMEOUT_MULTIPLE);
             }
@@ -288,7 +289,8 @@ void HlsPlayer::onResponseHeader(const string &status, const HttpClient::HttpHea
 
 void HlsPlayer::onResponseBody(const char *buf, size_t size) {
     _m3u8.append(buf, size);
-    _recvtotalbytes += getRecvTotalBytes();
+    // 累加本次收到的字节数，不能累加 getRecvTotalBytes()（累计值）
+    _recvtotalbytes += size;
 }
 
 void HlsPlayer::onResponseCompleted(const SockException &ex) {
@@ -491,7 +493,8 @@ void HlsPlayerImp::onPacket(const char *data, size_t len) {
     if (_decoder && _demuxer) {
         _decoder->input((uint8_t *) data, len);
     }
-    _recvtotalbytes += HlsPlayer::getRecvTotalBytes();
+    // 累加本次 TS 数据长度，不能累加 getRecvTotalBytes()（累计值）
+    _recvtotalbytes += len;
 }
 
 void HlsPlayerImp::onSegmentDownloadFailed(const toolkit::SockException &ex) {
