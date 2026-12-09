@@ -144,8 +144,8 @@ private:
 // Utility class for parsing rtsp url
 class RtspUrl {
 public:
-    bool _is_ssl;
-    uint16_t _port;
+    bool _is_ssl = false;
+    uint16_t _port = 0;
     std::string _url;
     std::string _user;
     std::string _passwd;
@@ -153,6 +153,8 @@ public:
 
 public:
     void parse(const std::string &url);
+    // 判断是否为同一 origin：scheme、大小写不敏感的 host、effective port
+    bool sameOrigin(const RtspUrl &other) const;
 
 private:
     void setup(bool, const std::string &, const std::string &, const std::string &);

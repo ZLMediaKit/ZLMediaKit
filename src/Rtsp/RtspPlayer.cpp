@@ -72,6 +72,10 @@ void RtspPlayer::teardown() {
 }
 
 void RtspPlayer::play(const string &strUrl) {
+    play(strUrl, false);
+}
+
+void RtspPlayer::play(const string &strUrl, bool from_redirect) {
     RtspUrl url;
     try {
         url.parse(strUrl);
@@ -82,14 +86,24 @@ void RtspPlayer::play(const string &strUrl) {
 
     teardown();
 
-    if (url._user.size()) {
-        (*this)[Client::kRtspUser] = url._user;
-    }
-    if (url._passwd.size()) {
-        (*this)[Client::kRtspPwd] = url._passwd;
-        (*this)[Client::kRtspPwdIsMD5] = false;
+    bool same_origin = url.sameOrigin(_origin_url);
+    if (from_redirect && !same_origin) {
+        // 跨源重定向：清除源站凭据，且不使用 Location 中的 userinfo
+        erase(Client::kRtspUser);
+        erase(Client::kRtspPwd);
+        erase(Client::kRtspPwdIsMD5);
+    } else {
+        // 首次连接或同源重定向：Location 显式 userinfo 优先，否则沿用已有凭据
+        if (url._user.size()) {
+            (*this)[Client::kRtspUser] = url._user;
+        }
+        if (url._passwd.size()) {
+            (*this)[Client::kRtspPwd] = url._passwd;
+            (*this)[Client::kRtspPwdIsMD5] = false;
+        }
     }
 
+    _origin_url = url;
     _play_url = url._url;
     _rtp_type = (Rtsp::eRtpType)(int)(*this)[Client::kRtpType];
     _beat_type = (*this)[Client::kRtspBeatType].as<int>();
@@ -193,7 +207,7 @@ bool RtspPlayer::handleResponse(const std::string &cmd, const Parser &parser, se
         if (newUrl.empty()) {
             throw std::runtime_error("未找到Location字段(跳转url)");
         }
-        play(newUrl);
+        play(newUrl, true);
         return false;
     }
     if (parser.status() != "200") {

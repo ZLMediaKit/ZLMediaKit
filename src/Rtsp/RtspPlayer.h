@@ -21,6 +21,7 @@
 #include "RtspSplitter.h"
 #include "RtpReceiver.h"
 #include "Rtcp/RtcpContext.h"
+#include "Common/Parser.h"
 
 namespace mediakit {
 
@@ -132,6 +133,9 @@ private:
     using send_method_handler = void (RtspPlayer::*)(void);
     bool handleResponse(const std::string &cmd, const Parser &parser, send_method_handler handler);
 
+    // 重定向后的连接禁用鉴权，避免把源站凭据带到跳转目标
+    void play(const std::string &strUrl, bool from_redirect);
+
     void sendOptions();
     void sendSetup(unsigned int track_idx);
     void sendPause(int type , uint32_t ms);
@@ -158,6 +162,8 @@ private:
     uint32_t _beat_interval_ms = 0;
 
     std::string _play_url;
+    // 当前连接的 origin，用于区分同源/跨源重定向
+    RtspUrl _origin_url;
     // rtsp开始倍速  [AUTO-TRANSLATED:9ab84508]
     // Rtsp start speed
     float _speed = 0.0f;

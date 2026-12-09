@@ -57,6 +57,10 @@ void RtspPusher::teardown() {
 }
 
 void RtspPusher::publish(const string &url_str) {
+    publish(url_str, false);
+}
+
+void RtspPusher::publish(const string &url_str, bool from_redirect) {
     RtspUrl url;
     try {
         url.parse(url_str);
@@ -67,15 +71,27 @@ void RtspPusher::publish(const string &url_str) {
 
     teardown();
 
-    if (url._user.size()) {
-        (*this)[Client::kRtspUser] = url._user;
-    }
-    if (url._passwd.size()) {
-        (*this)[Client::kRtspPwd] = url._passwd;
-        (*this)[Client::kRtspPwdIsMD5] = false;
+    bool same_origin = url.sameOrigin(_origin_url);
+    if (from_redirect && !same_origin) {
+        // 跨源重定向：清除源站凭据，且不使用 Location 中的 userinfo
+        erase(Client::kRtspUser);
+        erase(Client::kRtspPwd);
+        erase(Client::kRtspPwdIsMD5);
+    } else {
+        // 首次连接或同源重定向：Location 显式 userinfo 优先，否则沿用已有凭据
+        if (url._user.size()) {
+            (*this)[Client::kRtspUser] = url._user;
+        }
+        if (url._passwd.size()) {
+            (*this)[Client::kRtspPwd] = url._passwd;
+            (*this)[Client::kRtspPwdIsMD5] = false;
+        }
     }
 
-    _url = url_str;
+    _origin_url = url;
+
+    // 跨源跳转时剥离 userinfo，避免出现在请求 URL 中
+    _url = (from_redirect && !same_origin) ? url._url : url_str;
     _rtp_type = (Rtsp::eRtpType) (int) (*this)[Client::kRtpType];
     DebugL << url._url << " " << (url._user.size() ? url._user : "null") << " "
            << (url._passwd.size() ? url._passwd : "null") << " " << _rtp_type;
@@ -204,7 +220,7 @@ void RtspPusher::handleResAnnounce(const Parser &parser) {
         if (newUrl.empty()) {
             throw std::runtime_error("未找到Location字段(跳转url)");
         }
-        publish(newUrl);
+        publish(newUrl, true);
         return;
     }
     if (parser.status() != "200") {

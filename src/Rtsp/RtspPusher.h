@@ -20,6 +20,7 @@
 #include "RtspSplitter.h"
 #include "Pusher/PusherBase.h"
 #include "Rtcp/RtcpContext.h"
+#include "Common/Parser.h"
 
 namespace mediakit {
 
@@ -47,6 +48,9 @@ protected:
 
 private:
     void onPublishResult_l(const toolkit::SockException &ex, bool handshake_done);
+
+    // 重定向后的连接禁用鉴权，避免把源站凭据带到跳转目标
+    void publish(const std::string &url_str, bool from_redirect);
 
     void sendAnnounce();
     void sendSetup(unsigned int track_idx);
@@ -78,6 +82,8 @@ private:
     std::string _nonce;
     std::string _realm;
     std::string _url;
+    // 当前连接的 origin，用于区分同源/跨源重定向
+    RtspUrl _origin_url;
     std::string _session_id;
     std::string _content_base;
     SdpParser _sdp_parser;
