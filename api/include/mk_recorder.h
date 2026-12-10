@@ -167,6 +167,9 @@ API_EXPORT int API_CALL mk_recorder_start_task(const char *vhost, const char *ap
  * @param user_data 回调用户数据
  * @param user_data_free 用户数据释放回调，可为空
  * @return 1:任务已提交，0:提交失败（返回 0 时不会触发回调）
+ * @note 无论返回 0 还是 1，接口都会接管 user_data；返回 0 时会在返回前调用 user_data_free
+ * @note user_data_free 可能在调用线程或 owner poller 线程执行
+ * @note 回调参数 path/err 只在回调期间有效，如需保存请自行复制
  * @note 回调在 owner poller 线程执行，请勿在回调中做长时间阻塞操作
  *
  * Start event video recording with a result callback
@@ -174,6 +177,9 @@ API_EXPORT int API_CALL mk_recorder_start_task(const char *vhost, const char *ap
  * @param user_data User data passed to the callback
  * @param user_data_free Optional user data release callback
  * @return 1: task submitted, 0: submission failed (no callback is invoked when 0 is returned)
+ * @note The API takes ownership of user_data in both cases; user_data_free is invoked before returning 0.
+ * @note user_data_free may run in the calling thread or in the owner poller thread.
+ * @note The path/err arguments are only valid during the callback; copy them if you need to keep them.
  * @note The callback runs in the owner poller thread; do not block in the callback.
  * */
 API_EXPORT int API_CALL mk_recorder_start_task2(const char *vhost, const char *app, const char *stream, const char *path,

@@ -92,36 +92,49 @@ static int startRecordTask(const char *vhost, const char *app, const char *strea
     assert(vhost && app && stream);
     // 先接管 user_data：即使流不存在直接返回，也要在返回时触发 user_data_free
     std::shared_ptr<void> ptr(user_data, user_data_free ? user_data_free : [](void *) {});
-    auto src = MediaSource::find(vhost, app, stream);
-    if (!src) {
-        WarnL << "未找到相关的MediaSource,startRecordTask失败:" << vhost << "/" << app << "/" << stream;
+    try {
+        auto src = MediaSource::find(vhost, app, stream);
+        if (!src) {
+            WarnL << "未找到相关的MediaSource,startRecordTask失败:" << vhost << "/" << app << "/" << stream;
+            return 0;
+        }
+
+        // 回调可能晚于函数返回，复制所有字符串，避免裸指针悬垂
+        std::string vhost_str = vhost;
+        std::string app_str = app;
+        std::string stream_str = stream;
+        std::string path_str = path ? path : "";
+
+        // may_sync=false：即使调用方是 owner poller 线程也排队执行，避免同步阻塞
+        auto task = src->getOwnerPoller()->async([=]() {
+            std::string err;
+            std::string real_path;
+            try {
+                real_path = src->getMuxer()->startRecord(path_str, back_ms, forward_ms);
+            } catch (std::exception &ex) {
+                err = ex.what();
+                WarnL << "MediaSource开启startRecordTask失败:" << vhost_str << "/" << app_str << "/" << stream_str
+                      << " what: " << err;
+            } catch (...) {
+                err = "unknown exception";
+                WarnL << "MediaSource开启startRecordTask失败:" << vhost_str << "/" << app_str << "/" << stream_str
+                      << " what: unknown exception";
+            }
+            if (cb) {
+                cb(ptr.get(), err.empty() ? real_path.c_str() : nullptr, err.empty() ? nullptr : err.c_str());
+            }
+        }, false);
+
+        // 1: 任务已提交；0: 提交失败（找不到流或入队失败）
+        return task ? 1 : 0;
+    } catch (const std::exception &ex) {
+        // 防止异常穿透 C ABI；ptr 在异常路径也会释放 user_data
+        WarnL << "startRecordTask failed: " << ex.what();
+        return 0;
+    } catch (...) {
+        WarnL << "startRecordTask failed: unknown exception";
         return 0;
     }
-
-    // 回调可能晚于函数返回，复制所有字符串，避免裸指针悬垂
-    std::string vhost_str = vhost;
-    std::string app_str = app;
-    std::string stream_str = stream;
-    std::string path_str = path ? path : "";
-
-    // may_sync=false：即使调用方是 owner poller 线程也排队执行，避免同步阻塞
-    auto task = src->getOwnerPoller()->async([=]() {
-        std::string err;
-        std::string real_path;
-        try {
-            real_path = src->getMuxer()->startRecord(path_str, back_ms, forward_ms);
-        } catch (std::exception &ex) {
-            err = ex.what();
-            WarnL << "MediaSource开启startRecordTask失败:" << vhost_str << "/" << app_str << "/" << stream_str
-                  << " what: " << err;
-        }
-        if (cb) {
-            cb(ptr.get(), err.empty() ? real_path.c_str() : nullptr, err.empty() ? nullptr : err.c_str());
-        }
-    }, false);
-
-    // 1: 任务已提交；0: 提交失败（找不到流或入队失败）
-    return task ? 1 : 0;
 }
 
 API_EXPORT int API_CALL mk_recorder_start_task(const char *vhost, const char *app, const char *stream, const char *path, uint32_t back_ms, uint32_t forward_ms) {
