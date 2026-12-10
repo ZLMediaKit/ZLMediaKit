@@ -1,6 +1,7 @@
 ﻿#include "Util/onceToken.h"
 #include "Util/mini.h"
 
+#include <algorithm>
 #include <iterator>
 #include <stdlib.h>
 
@@ -193,6 +194,13 @@ void SrtTransport::handleHandshakeInduction(HandshakePacket &pkt, struct sockadd
     }else{
          TraceL << getIdentifier() <<" Induction from "<<SockUtil::inet_ntoa((struct sockaddr *)addr) << ":" << SockUtil::inet_port((struct sockaddr *)addr);
     }
+    // Payload is split into 188-byte TS packets; reject MTUs that yield a zero or wrapped size.
+    if (pkt.mtu < SRT_MIN_TS_MTU_SIZE || pkt.mtu > ETH_MAX_MTU_SIZE) {
+        WarnL << "Invalid SRT MTU: " << pkt.mtu;
+        onShutdown(SockException(Err_other, "invalid srt mtu"));
+        return;
+    }
+
     _induction_ts = _now;
     _start_timestamp = _now;
     _init_seq_number = pkt.initial_packet_sequence_number;
@@ -715,7 +723,7 @@ void SrtTransport::sendNAKPacket(std::list<PacketQueue::LostPair> &lost_list) {
     size_t paylaod_size = getPayloadSize();
     if (size > paylaod_size) {
         WarnL << "loss report cif size " << size;
-        size_t num = paylaod_size / 8;
+        size_t num = std::max<size_t>(paylaod_size / 8, 1);
 
         size_t msgNum = (lost_list.size() + num - 1) / num;
         decltype(lost_list.begin()) cur, next;
@@ -941,14 +949,22 @@ void SrtTransport::onShutdown(const SockException &ex) {
 }
 
 size_t SrtTransport::getPayloadSize() const {
-    size_t ret = (_mtu - 28 - 16) / 188 * 188;
-    return ret;
+    // Guard against unsigned wrap and zero payload: a TS packet must always fit.
+    if (_mtu < SRT_MIN_TS_MTU_SIZE || _mtu > ETH_MAX_MTU_SIZE) {
+        return 188;
+    }
+    size_t ret = (static_cast<size_t>(_mtu) - SRT_DATA_HDR_SIZE) / 188 * 188;
+    return ret ? ret : 188;
 }
 
 void SrtTransport::onSendTSData(const Buffer::Ptr &buffer, bool flush) {
     // TraceL;
     DataPacket::Ptr pkt;
     size_t payloadSize = getPayloadSize();
+    if (payloadSize == 0) {
+        WarnL << "Invalid SRT payload size, drop TS data";
+        return;
+    }
     size_t size = buffer->size();
     char *ptr = buffer->data();
     char *end = buffer->data() + size;
