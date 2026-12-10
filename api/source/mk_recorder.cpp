@@ -90,6 +90,8 @@ static int startRecordTask(const char *vhost, const char *app, const char *strea
                            on_mk_recorder_start_task_result cb, void *user_data,
                            on_user_data_free user_data_free) {
     assert(vhost && app && stream);
+    // 先接管 user_data：即使流不存在直接返回，也要在返回时触发 user_data_free
+    std::shared_ptr<void> ptr(user_data, user_data_free ? user_data_free : [](void *) {});
     auto src = MediaSource::find(vhost, app, stream);
     if (!src) {
         WarnL << "未找到相关的MediaSource,startRecordTask失败:" << vhost << "/" << app << "/" << stream;
@@ -101,7 +103,6 @@ static int startRecordTask(const char *vhost, const char *app, const char *strea
     std::string app_str = app;
     std::string stream_str = stream;
     std::string path_str = path ? path : "";
-    std::shared_ptr<void> ptr(user_data, user_data_free ? user_data_free : [](void *) {});
 
     // may_sync=false：即使调用方是 owner poller 线程也排队执行，避免同步阻塞
     auto task = src->getOwnerPoller()->async([=]() {
