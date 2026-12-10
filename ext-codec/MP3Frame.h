@@ -21,6 +21,13 @@ namespace mediakit {
 // prevent malicious fragments from growing the buffer without bound.
 const size_t kMaxMP3FrameSize = 4096;
 
+// free-format MP3 没有比特率索引，帧长由下一个同步字决定，可能远超常规单帧上限；
+// 此上限只用于约束重组缓冲，实际上限还受 RTP 负载长度约束。
+// A free-format MP3 frame has no bitrate index: its length is the distance to the
+// next sync word and can exceed the regular frame cap. This value only bounds the
+// reassembly buffer; the RTP payload length is the real limit.
+const size_t kMaxMP3FreeFormatFrameSize = 64 * 1024;
+
 struct MP3FrameInfo {
     size_t frame_size;
     uint32_t sample_rate;

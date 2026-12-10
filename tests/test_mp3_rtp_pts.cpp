@@ -332,6 +332,46 @@ bool testZeroRateMp3Fallback() {
            check(audio->getAudioSampleRate() == 44100, "zero-rate MP3 media sample rate should default to 44100");
 }
 
+bool testZeroRateMp2aFallback() {
+    // MP2A is also MPA on PT 14, so its media sample rate must not fall back to the 90000 RTP clock.
+    auto track = Factory::getTrackByCodecId(CodecMP2A);
+    auto audio = std::dynamic_pointer_cast<AudioTrack>(track);
+    return check(!!audio, "zero-rate MP2A should create an audio track") &&
+           check(audio->getAudioSampleRate() == 44100, "zero-rate MP2A media sample rate should default to 44100");
+}
+
+bool testLargeFreeFormatFrame() {
+    // A free-format frame can be far larger than a regular MP3 frame; it must survive the
+    // encoder/decoder reassembly round trip instead of being dropped by the buffer cap.
+    auto es = makeFreeFormatFrame(6000);
+
+    auto frame = FrameImp::create();
+    frame->_codec_id = CodecMP3;
+    frame->_dts = 100;
+    frame->_buffer.assign((const char *)es.data(), es.size());
+
+    auto ring = std::make_shared<toolkit::RingBuffer<RtpPacket::Ptr>>();
+    auto collector = std::make_shared<RtpCollector>();
+    ring->setDelegate(collector);
+
+    MP3RtpEncoder encoder;
+    encoder.setRtpInfo(1, 300, 90000, 14);
+    encoder.setRtpRing(ring);
+    encoder.inputFrame(frame);
+
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+    for (auto &packet : collector->packets) {
+        decoder.inputRtp(packet);
+    }
+
+    return check(collector->packets.size() > 1, "large free-format frame should be fragmented") &&
+           check(frames.size() == 1, "large free-format frame should round-trip as one frame") &&
+           check(frames[0]->size() == es.size(), "large free-format frame size should be preserved") &&
+           check(frames[0]->dts() == 100, "large free-format frame dts should be 100");
+}
+
 bool testTrackDerivesSampleRateFromFrame() {
     auto frame = FrameImp::create();
     frame->_codec_id = CodecMP3;
@@ -565,7 +605,8 @@ int main() {
         !testEncoderFrameBoundaries() || !testFreeFormatSinglePacket() || !testFreeFormatAggregate() ||
         !testFreeFormatFalseSync() || !testFreeFormatFragmented() || !testFreeFormatFalseSyncFragmented() ||
         !testConsecutiveZeroOffsetPackets() ||
-        !testLargeTimestamp() || !testZeroRateMp3Fallback() || !testTrackDerivesSampleRateFromFrame() ||
+        !testLargeTimestamp() || !testZeroRateMp3Fallback() || !testZeroRateMp2aFallback() ||
+        !testLargeFreeFormatFrame() || !testTrackDerivesSampleRateFromFrame() ||
         !testMediaSinkDerivesSampleRateBeforeReady() || !testAggregatePacketLargerThanCap() ||
         !testFragmentedPacket() || !testMarkerOnFirstFragment() || !testSequenceGapDropsPartialFrame() ||
         !testFragmentOffsetMismatch() || !testShortPayload() || !testInvalidFrameHeader() ||

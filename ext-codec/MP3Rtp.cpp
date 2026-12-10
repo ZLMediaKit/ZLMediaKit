@@ -63,7 +63,10 @@ bool MP3RtpEncoder::inputFrame(const Frame::Ptr &frame) {
         if (info.free_format && !findNextMP3Frame(ptr, size, pos, info, true, frame_size)) {
             frame_size = size - pos;
         }
-        if (frame_size < 4 || frame_size > kMaxMP3FrameSize || pos + frame_size > size) {
+        // free-format 帧长由同步字决定，可以超过常规单帧上限。
+        // A free-format frame is delimited by sync words and may exceed the regular cap.
+        auto max_frame_size = info.free_format ? kMaxMP3FreeFormatFrameSize : kMaxMP3FrameSize;
+        if (frame_size < 4 || frame_size > max_frame_size || pos + frame_size > size) {
             break;
         }
 
@@ -101,7 +104,7 @@ static bool findNextMP3Frame(const char *data, size_t size, size_t offset, const
             continue;
         }
         auto candidate = i - offset;
-        if (candidate < 4 || candidate > kMaxMP3FrameSize) {
+        if (candidate < 4 || candidate > kMaxMP3FreeFormatFrameSize) {
             continue;
         }
         // 要求下一个候选按相同步长再次出现，避免把压缩数据中的伪同步字当成帧边界。
@@ -222,7 +225,7 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
             }
         }
 
-        if (frame_size < 4 || frame_size > kMaxMP3FrameSize) {
+        if (frame_size < 4 || frame_size > (info.free_format ? kMaxMP3FreeFormatFrameSize : kMaxMP3FrameSize)) {
             WarnL << "mp3 rtp invalid frame size:" << frame_size;
             _buffer.clear();
             _current_samples = 0;
@@ -250,9 +253,11 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         _received_offset = _buffer.size();
     }
 
-    // 只限制未完成重组尾部，避免聚合包中的完整帧被整包丢弃。
-    // Only cap the unfinished reassembly tail so complete frames in an aggregate packet are not dropped.
-    if (_buffer.size() > kMaxMP3FrameSize) {
+    // 只限制未完成重组尾部，避免聚合包中的完整帧被整包丢弃；
+    // free-format 帧可能超过常规单帧上限，这里按重组上限判断。
+    // Only cap the unfinished reassembly tail so complete frames in an aggregate packet are not dropped;
+    // a free-format frame may exceed the regular frame cap, so use the reassembly limit here.
+    if (_buffer.size() > kMaxMP3FreeFormatFrameSize) {
         WarnL << "mp3 rtp frame too large:" << _buffer.size();
         _buffer.clear();
         _current_samples = 0;
