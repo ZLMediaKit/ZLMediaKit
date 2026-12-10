@@ -173,9 +173,9 @@ static onceToken token([]() {
 
     mINI::Instance()[kMP4AsPlayer] = 0;
     mINI::Instance()[kMP4MaxSecond] = 3600;
-    mINI::Instance()[kMP4SavePath] = "./www";
+    mINI::Instance()[kMP4SavePath] = "./mp4_root";
 
-    mINI::Instance()[kHlsSavePath] = "./www";
+    mINI::Instance()[kHlsSavePath] = "./hls_root";
 
     mINI::Instance()[kHlsDemand] = 0;
     mINI::Instance()[kRtspDemand] = 0;
