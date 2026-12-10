@@ -127,6 +127,10 @@ API_EXPORT int API_CALL mk_recorder_stop(int type, const char *vhost, const char
 
 
 
+// 事件录像启动结果回调
+// Event recording start result callback
+typedef void(API_CALL *on_mk_recorder_start_task_result)(void *user_data, const char *path, const char *err);
+
 /**
  * 开始事件视频录制
  * @param vhost 虚拟主机
@@ -135,9 +139,47 @@ API_EXPORT int API_CALL mk_recorder_stop(int type, const char *vhost, const char
  * @param path 录像文件保存相对路径，包括名称
  * @param back_ms 回溯录制时长
  * @param forward_ms 后续录制时长
- * @return 1:成功，0：失败
+ * @return 1:任务已提交，0:提交失败（找不到流或入队失败）
+ * @note 该接口只表示任务是否提交成功，不等待录制启动完成；真实结果请使用 mk_recorder_start_task2
+ *
+ * Start event video recording
+ * @param vhost Virtual host
+ * @param app Application name
+ * @param stream Stream id
+ * @param path Relative path to save the recording file, including the name
+ * @param back_ms Backtracking recording duration
+ * @param forward_ms Forward recording duration
+ * @return 1: task submitted, 0: submission failed (stream not found or enqueue failed)
+ * @note This API only indicates whether the task was submitted; it does not wait for the recording to start.
+ *       Use mk_recorder_start_task2 to get the actual result.
  * */
 API_EXPORT int API_CALL mk_recorder_start_task(const char *vhost, const char *app, const char *stream, const char *path, uint32_t back_ms, uint32_t forward_ms);
+
+/**
+ * 开始事件视频录制（带结果回调）
+ * @param vhost 虚拟主机
+ * @param app 应用名
+ * @param stream 流id
+ * @param path 录像文件保存相对路径，包括名称
+ * @param back_ms 回溯录制时长
+ * @param forward_ms 后续录制时长
+ * @param cb 启动结果回调；成功时 path 为实际录像路径，失败时 err 非空
+ * @param user_data 回调用户数据
+ * @param user_data_free 用户数据释放回调，可为空
+ * @return 1:任务已提交，0:提交失败（返回 0 时不会触发回调）
+ * @note 回调在 owner poller 线程执行，请勿在回调中做长时间阻塞操作
+ *
+ * Start event video recording with a result callback
+ * @param cb Result callback; on success path is the actual recording path, otherwise err is non-empty
+ * @param user_data User data passed to the callback
+ * @param user_data_free Optional user data release callback
+ * @return 1: task submitted, 0: submission failed (no callback is invoked when 0 is returned)
+ * @note The callback runs in the owner poller thread; do not block in the callback.
+ * */
+API_EXPORT int API_CALL mk_recorder_start_task2(const char *vhost, const char *app, const char *stream, const char *path,
+                                                uint32_t back_ms, uint32_t forward_ms,
+                                                on_mk_recorder_start_task_result cb, void *user_data,
+                                                on_user_data_free user_data_free);
 
 
 /**
