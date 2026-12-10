@@ -19,6 +19,10 @@ using namespace toolkit;
 
 namespace mediakit {
 
+// RTCP XR 公共头部长度: 4字节RTCP头 + 4字节ssrc + bt(1) + reserved(1) + block_length(2)
+// 注意: sizeof(RtcpXRDLRR) 因尾部填充大于实际协议长度，不能用 sizeof 差值计算
+static const size_t kXRCommonHeaderSize = 12;
+
 const char *rtcpTypeToStr(RtcpType type) {
     switch (type) {
 #define SWITCH_CASE(key, value)                                                                                        \
@@ -201,6 +205,11 @@ void RtcpHeader::net2Host(size_t len) {
             break;
         }
         case RtcpType::RTCP_XR: {
+            // XR公共头部至少12字节(4字节RTCP头 + 4字节ssrc + bt/reserved/block_length)，
+            // 否则访问bt/block_length本身就会越界
+            if (len < kXRCommonHeaderSize) {
+                throw std::out_of_range(StrPrinter << "rtcp xr packet too short:" << len);
+            }
             RtcpXRRRTR *xr = (RtcpXRRRTR *)this;
             if (xr->bt == 4) {
                 xr->net2Host(len);
@@ -753,12 +762,13 @@ void RtcpXRDLRRReportItem::net2Host() {
 }
 
 std::vector<RtcpXRDLRRReportItem *> RtcpXRDLRR::getItemList() {
+    // block_length已在net2Host()中按实际包长修正，此处使用是安全的
     auto count = block_length / 3;
-    RtcpXRDLRRReportItem *ptr = &items;
+    auto base = (char *)&items;
     vector<RtcpXRDLRRReportItem *> ret;
-    for (int i = 0; i < (int)count; ++i) {
-        ret.emplace_back(ptr);
-        ++ptr;
+    ret.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        ret.emplace_back((RtcpXRDLRRReportItem *)(base + i * sizeof(RtcpXRDLRRReportItem)));
     }
     return ret;
 }
@@ -778,22 +788,32 @@ string RtcpXRDLRR::dumpString() const {
 }
 
 void RtcpXRDLRR::net2Host(size_t size) {
-    static const size_t kMinSize = sizeof(RtcpHeader);
+    // items之前的头部长度：4字节RTCP头 + 4字节ssrc + 1字节bt + 1字节reserved + 2字节block_length
+    static const size_t kMinSize = kXRCommonHeaderSize;
     CHECK_MIN_SIZE(size, kMinSize);
 
     ssrc = ntohl(ssrc);
     block_length = ntohs(block_length);
 
-    auto count = block_length / 3;
-    for (int i = 0; i < (int)count; ++i) {
-        RtcpXRDLRRReportItem *ptr = &items;
-        ptr->net2Host();
-        ptr++;
+    // block_length以32bit word为单位，每个DLRR item占3个word(12字节)
+    size_t count = block_length / 3;
+    size_t available = (size - kMinSize) / sizeof(RtcpXRDLRRReportItem);
+    if (count > available) {
+        throw std::out_of_range(StrPrinter << "rtcp xr dlrr block_length exceeds packet size:" << block_length);
+    }
+
+    // 把block_length修正为包内实际可用的word数，供dumpString()/getItemList()使用
+    block_length = (uint16_t)(count * 3);
+
+    // items是单个成员而非数组，通过char*偏移定位后续item
+    auto base = (char *)&items;
+    for (size_t i = 0; i < count; ++i) {
+        ((RtcpXRDLRRReportItem *)(base + i * sizeof(RtcpXRDLRRReportItem)))->net2Host();
     }
 }
 
 std::shared_ptr<RtcpXRDLRR> RtcpXRDLRR::create(size_t item_count) {
-    auto real_size = sizeof(RtcpXRDLRR) - sizeof(RtcpXRDLRRReportItem) + item_count * sizeof(RtcpXRDLRRReportItem);
+    auto real_size = kXRCommonHeaderSize + item_count * sizeof(RtcpXRDLRRReportItem);
     auto bytes = alignSize(real_size);
     auto ptr = (RtcpXRDLRR *)new char[bytes];
     setupHeader(ptr, RtcpType::RTCP_XR, 0, bytes);
@@ -818,12 +838,13 @@ void RtcpXRTargetBitrateItem::net2Host() {
 }
 
 std::vector<RtcpXRTargetBitrateItem *> RtcpXRTargetBitrate::getItemList() {
+    // block_length已在net2Host()中按实际包长修正，此处使用是安全的
     auto count = block_length;
-    RtcpXRTargetBitrateItem *ptr = &items;
+    auto base = (char *)&items;
     vector<RtcpXRTargetBitrateItem *> ret;
-    for (int i = 0; i < (int)count; ++i) {
-        ret.emplace_back(ptr);
-        ++ptr;
+    ret.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        ret.emplace_back((RtcpXRTargetBitrateItem *)(base + i * sizeof(RtcpXRTargetBitrateItem)));
     }
     return ret;
 }
@@ -843,22 +864,30 @@ string RtcpXRTargetBitrate::dumpString() const {
 }
 
 void RtcpXRTargetBitrate::net2Host(size_t size) {
-    static const size_t kMinSize = sizeof(RtcpHeader);
+    // items之前的头部长度：4字节RTCP头 + 4字节ssrc + 1字节bt + 1字节reserved + 2字节block_length
+    static const size_t kMinSize = kXRCommonHeaderSize;
     CHECK_MIN_SIZE(size, kMinSize);
 
     ssrc = ntohl(ssrc);
     block_length = ntohs(block_length);
 
-    auto count = block_length;
-    for (int i = 0; i < (int)count; ++i) {
-        RtcpXRTargetBitrateItem *ptr = &items;
-        ptr->net2Host();
-        ptr++;
+    size_t count = block_length;
+    size_t available = (size - kMinSize) / sizeof(RtcpXRTargetBitrateItem);
+    if (count > available) {
+        throw std::out_of_range(StrPrinter << "rtcp xr target bitrate block_length exceeds packet size:" << block_length);
+    }
+
+    // 把block_length修正为包内实际可用的item数，供dumpString()/getItemList()使用
+    block_length = (uint16_t)count;
+
+    auto base = (char *)&items;
+    for (size_t i = 0; i < count; ++i) {
+        ((RtcpXRTargetBitrateItem *)(base + i * sizeof(RtcpXRTargetBitrateItem)))->net2Host();
     }
 }
 
 std::shared_ptr<RtcpXRTargetBitrate> RtcpXRTargetBitrate::create(size_t item_count) {
-    auto real_size = sizeof(RtcpXRTargetBitrate) - sizeof(RtcpXRTargetBitrateItem) + item_count * sizeof(RtcpXRTargetBitrateItem);
+    auto real_size = kXRCommonHeaderSize + item_count * sizeof(RtcpXRTargetBitrateItem);
     auto bytes = alignSize(real_size);
     auto ptr = (RtcpXRTargetBitrate *)new char[bytes];
     setupHeader(ptr, RtcpType::RTCP_XR, 0, bytes);
