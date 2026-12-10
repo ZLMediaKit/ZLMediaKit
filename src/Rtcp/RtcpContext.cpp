@@ -241,15 +241,31 @@ size_t RtcpContextForRecv::getExpectedPacketsInterval() {
     return ret;
 }
 
+int64_t RtcpContextForRecv::getLostSigned() const {
+    return static_cast<int64_t>(getExpectedPackets()) - static_cast<int64_t>(_packets);
+}
+
 size_t RtcpContextForRecv::getLost() {
-    return getExpectedPackets() - _packets;
+    const auto lost = getLostSigned();
+    return lost > 0 ? static_cast<size_t>(lost) : 0;
 }
 
 size_t RtcpContextForRecv::getLostInterval() {
-    auto lost = getLost();
-    auto ret = lost - _last_lost;
+    const auto lost = getLostSigned();
+    // Keep the signed baseline so a later interval is not undercounted after
+    // duplicates, while never reporting a negative loss rate.
+    const auto diff = lost - _last_lost;
     _last_lost = lost;
-    return ret;
+    return diff > 0 ? static_cast<size_t>(diff) : 0;
+}
+
+uint8_t RtcpContextForRecv::getLossFraction(int64_t lost_interval, int64_t expected_interval) {
+    if (expected_interval <= 0 || lost_interval <= 0) {
+        return 0;
+    }
+    // Avoid shifting a signed value and overflowing on huge counters.
+    const auto fraction = (long double)lost_interval * 256 / expected_interval;
+    return static_cast<uint8_t>(fraction >= 255 ? 255 : fraction);
 }
 
 Buffer::Ptr RtcpContextForRecv::createRtcpRR(uint32_t rtcp_ssrc, uint32_t rtp_ssrc) {
@@ -259,14 +275,21 @@ Buffer::Ptr RtcpContextForRecv::createRtcpRR(uint32_t rtcp_ssrc, uint32_t rtp_ss
     ReportItem *item = (ReportItem *)&rtcp->items;
     item->ssrc = htonl(rtp_ssrc);
 
-    uint8_t fraction = 0;
-    auto expected_interval = getExpectedPacketsInterval();
-    if (expected_interval) {
-        fraction = uint8_t(getLostInterval() << 8 / expected_interval);
+    // getExpectedPackets() is 1 for a zero-initialized context, so don't
+    // report loss (or move the RR baseline) until the first RTP packet.
+    if (_packets) {
+        // Interval since the previous RR, on the RR's own baseline.
+        const int64_t expected = static_cast<int64_t>(getExpectedPackets());
+        const int64_t lost = getLostSigned();
+        item->fraction = getLossFraction(lost - _rr_last_lost, expected - _rr_last_expected);
+        _rr_last_expected = expected;
+        _rr_last_lost = lost;
+        // Keep RFC 3550 signed cumulative loss, including duplicate packets.
+        item->cumulative = htonl(static_cast<uint32_t>(lost)) >> 8;
+    } else {
+        item->fraction = 0;
+        item->cumulative = 0;
     }
-
-    item->fraction = fraction;
-    item->cumulative = htonl(uint32_t(getLost())) >> 8;
     item->seq_cycles = htons(_seq_cycles);
     item->seq_max = htons(_seq_max);
     item->jitter = htonl(uint32_t(_jitter));

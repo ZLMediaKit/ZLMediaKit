@@ -186,7 +186,7 @@ API_EXPORT uint64_t API_CALL mk_track_video_key_frames(mk_track track) {
     assert(track);
     auto video = dynamic_pointer_cast<VideoTrack>((*((Track::Ptr *)track)));
     if (video) {
-        return video->getVideoFps();
+        return video->getVideoKeyFrames();
     }
     WarnL << "not video track";
     return 0;

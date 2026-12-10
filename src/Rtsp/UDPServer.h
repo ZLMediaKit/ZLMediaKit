@@ -15,6 +15,7 @@
 #include <mutex>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include "Network/Socket.h"
 
 namespace mediakit {
@@ -25,7 +26,7 @@ public:
     ~UDPServer();
     static UDPServer &Instance();
     toolkit::Socket::Ptr getSock(toolkit::SocketHelper &helper, const char *local_ip, int interleaved, uint16_t local_port = 0);
-    void listenPeer(const char *peer_ip, void *obj, const onRecvData &cb);
+    void listenPeer(const char *peer_ip, void *obj, int interleaved, const onRecvData &cb);
     void stopListenPeer(const char *peer_ip, void *obj);
 
 private:
@@ -34,10 +35,16 @@ private:
     void onErr(const std::string &strKey, const toolkit::SockException &err);
 
 private:
+    struct Listener {
+        std::unordered_set<int> interleaved_set;
+        onRecvData cb;
+    };
+
+private:
     std::mutex _mtx_udp_sock;
     std::mutex _mtx_on_recv;
     std::unordered_map<std::string, toolkit::Socket::Ptr> _udp_sock_map;
-    std::unordered_map<std::string, std::unordered_map<void *, onRecvData> > _on_recv_map;
+    std::unordered_map<std::string, std::unordered_map<void *, Listener> > _on_recv_map;
 };
 
 } /* namespace mediakit */

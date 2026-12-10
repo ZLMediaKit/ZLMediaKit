@@ -97,7 +97,12 @@ public:
     // virtual std::string dump() = 0;
 
 protected:
-    const uint8_t * loadHeader(const uint8_t *buf);
+    // 解析属性头, 并与缓冲区长度校验(属性体必须完整落在 [buf, buf + len) 内);
+    // 校验失败返回 nullptr, 调用方必须立即返回 false
+    // Parse the attribute header and validate it against the buffer length
+    // (the attribute body must be fully contained in [buf, buf + len));
+    // returns nullptr on failure and the caller must return false immediately
+    const uint8_t * loadHeader(const uint8_t *buf, size_t len, size_t min_length = 0);
     uint8_t * storeHeader();
 
 protected:

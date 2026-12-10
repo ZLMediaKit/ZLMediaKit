@@ -310,6 +310,10 @@ void RtspUrl::setup(bool is_ssl, const string &url, const string &user, const st
     _is_ssl = is_ssl;
 }
 
+bool RtspUrl::sameOrigin(const RtspUrl &other) const {
+    return _is_ssl == other._is_ssl && _port == other._port && strcasecmp(_host.data(), other._host.data()) == 0;
+}
+
 static void inline checkHost(std::string &host) {
     if (host.back() == ']' && host.front() == '[') {
         // ipv6去除方括号

@@ -859,7 +859,8 @@ std::tuple<bool, std::string> FFmpegUtils::saveFrame(const FFmpegFrame::Ptr &fra
         return make_tuple<bool, std::string>(false, ss.data());
     }
 
-    if ((ret = avfilter_link(buffersrc_ctx, 0, drawtext_ctx1, 0) < 0 || avfilter_link(drawtext_ctx1, 0, buffersink_ctx, 0))< 0) {
+    if ((ret = avfilter_link(buffersrc_ctx, 0, drawtext_ctx1, 0)) < 0 ||
+        (ret = avfilter_link(drawtext_ctx1, 0, buffersink_ctx, 0)) < 0) {
         ss << "avfilter_link: " << ret << " " << ffmpeg_err(ret);
         return make_tuple<bool, std::string>(false, ss.data());
     }

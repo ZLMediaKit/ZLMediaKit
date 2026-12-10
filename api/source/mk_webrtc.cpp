@@ -155,6 +155,7 @@ mk_webrtc_del_room_keeper2(const char *room_key, on_mk_webrtc_room_keeper_info_c
     delWebrtcRoomKeeper(room_key_str, [room_key_str, ptr, cb](const SockException &ex) mutable {
         if (ex) {
             cb(ptr.get(), room_key_str.c_str(), ex.what());
+            return;
         }
         cb(ptr.get(), room_key_str.c_str(), nullptr);
     });

@@ -13,6 +13,7 @@
 #include "srt/SrtTransport.hpp"
 #include "Common/config.h"
 #include "Common/Parser.h"
+#include <algorithm>
 #include <random>
 
 using namespace toolkit;
@@ -163,6 +164,10 @@ void SrtCaller::onSendTSData(const Buffer::Ptr &buffer, bool flush) {
     char *ptr = buffer->data();
     char *end = buffer->data() + size;
 
+    if (payloadSize == 0) {
+        WarnL << "Invalid SRT payload size, drop TS data";
+        return;
+    }
 
     while (ptr < end && size >= payloadSize) {
         pkt = std::make_shared<DataPacket>();
@@ -426,7 +431,7 @@ void SrtCaller::sendNAKPacket(std::list<SRT::PacketQueue::LostPair> &lost_list) 
     size_t paylaod_size = getPayloadSize();
     if (size > paylaod_size) {
         WarnL << "loss report cif size " << size;
-        size_t num = paylaod_size / 8;
+        size_t num = std::max<size_t>(paylaod_size / 8, 1);
 
         size_t msgNum = (lost_list.size() + num - 1) / num;
         decltype(lost_list.begin()) cur, next;
@@ -627,6 +632,11 @@ void SrtCaller::handleHandshakeInduction(SRT::HandshakePacket &pkt, struct socka
 
     _sync_cookie = pkt.syn_cookie;
 
+    if (pkt.mtu < SRT_MIN_TS_MTU_SIZE || pkt.mtu > ETH_MAX_MTU_SIZE) {
+        WarnL << "Invalid SRT MTU: " << pkt.mtu;
+        onResult(SockException(Err_other, "invalid srt mtu"));
+        return;
+    }
     _mtu = std::min<uint32_t>(pkt.mtu, _mtu);
     _max_flow_window_size = std::min<uint32_t>(pkt.max_flow_window_size, _max_flow_window_size);
     sendHandshakeConclusion();
@@ -1042,8 +1052,11 @@ int32_t SrtCaller::generateInitSeq() {
 }
 
 size_t SrtCaller::getPayloadSize() {
-    size_t ret = (_mtu - 28 - 16) / 188 * 188;
-    return ret;
+    if (_mtu < SRT_MIN_TS_MTU_SIZE || _mtu > ETH_MAX_MTU_SIZE) {
+        return 188;
+    }
+    size_t ret = (static_cast<size_t>(_mtu) - SRT_DATA_HDR_SIZE) / 188 * 188;
+    return ret ? ret : 188;
 }
 
 size_t SrtCaller::getRecvSpeed() const {

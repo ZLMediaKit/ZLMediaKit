@@ -807,7 +807,7 @@ private:
 
     /**
      * 网络字节序转换为主机字节序
-     * @param size 字节长度，防止内存越界
+     * @param size 字节长度，防止内存越界；同时会把block_length修正为包内可用值
      */
     void net2Host(size_t size);
 
@@ -906,7 +906,7 @@ private:
 
     /**
      * 网络字节序转换为主机字节序
-     * @param size 字节长度，防止内存越界
+     * @param size 字节长度，防止内存越界；同时会把block_length修正为包内可用值
      */
     void net2Host(size_t size);
 

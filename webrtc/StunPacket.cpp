@@ -119,9 +119,18 @@ bool StunAttribute::isComprehensionRequired(const uint8_t *data, size_t len) {
     return ((data[0] & 0xC0) == 0x00);
 }
 
-const uint8_t * StunAttribute::loadHeader(const uint8_t *buf) {
+const uint8_t * StunAttribute::loadHeader(const uint8_t *buf, size_t len, size_t min_length) {
+    if (len < ATTR_HEADER_SIZE) {
+        return nullptr;
+    }
     _type = (Type)Byte::Get2Bytes(buf, 0);
     _length = Byte::Get2Bytes(buf, 2);
+    // 属性体必须完整落在剩余缓冲区中, 且不短于该属性要求的最小长度
+    // The attribute body must be fully contained in the remaining buffer and
+    // not shorter than the minimum length required by this attribute
+    if (_length > len - ATTR_HEADER_SIZE || _length < min_length) {
+        return nullptr;
+    }
     return buf + ATTR_HEADER_SIZE;
 }
 
@@ -136,8 +145,7 @@ uint8_t * StunAttribute::storeHeader() {
 }
 
 bool StunAttrMappedAddress::loadFromData(const uint8_t *buf, size_t len) {
-    StunAttribute::loadHeader(buf);
-    return true;
+    return StunAttribute::loadHeader(buf, len) != nullptr;
 }
 
 bool StunAttrMappedAddress::storeToData() {
@@ -145,7 +153,10 @@ bool StunAttrMappedAddress::storeToData() {
 }
 
 bool StunAttrUserName::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    auto p = StunAttribute::loadHeader(buf, len);
+    if (!p) {
+        return false;
+    }
     _username.assign((const char *)p, _length);
     return true;
 }
@@ -158,7 +169,10 @@ bool StunAttrUserName::storeToData() {
 }
 
 bool StunAttrMessageIntegrity::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    auto p = StunAttribute::loadHeader(buf, len);
+    if (!p) {
+        return false;
+    }
     _hmac.assign((const char *)p, _length);
     return true;
 }
@@ -171,7 +185,12 @@ bool StunAttrMessageIntegrity::storeToData() {
 }
 
 bool StunAttrErrorCode::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    // 需要读取 p[2]、p[3], 至少 4 字节
+    // p[2] and p[3] are read, so at least 4 bytes are required
+    auto p = StunAttribute::loadHeader(buf, len, 4);
+    if (!p) {
+        return false;
+    }
     _error_code = (Code)(p[2] * 100 + p[3]);
     return true;
 }
@@ -187,7 +206,12 @@ bool StunAttrErrorCode::storeToData() {
 }
 
 bool StunAttrChannelNumber::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    // 需要读取 2 字节的通道号
+    // 2 bytes of channel number are read
+    auto p = StunAttribute::loadHeader(buf, len, 2);
+    if (!p) {
+        return false;
+    }
     _channel_number = Byte::Get2Bytes(p, 0);
     return true;
 }
@@ -201,7 +225,12 @@ bool StunAttrChannelNumber::storeToData() {
 }
 
 bool StunAttrLifeTime::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    // 需要读取 4 字节的生命周期
+    // 4 bytes of lifetime are read
+    auto p = StunAttribute::loadHeader(buf, len, 4);
+    if (!p) {
+        return false;
+    }
     _lifetime = Byte::Get4Bytes(p, 0);
     return true;
 }
@@ -214,8 +243,19 @@ bool StunAttrLifeTime::storeToData() {
 }
 
 bool StunAttrXorPeerAddress::loadFromData(const uint8_t *buf, size_t len) {
-    auto attrValue = StunAttribute::loadHeader(buf);
+    // 至少需要 2 字节(family + port 起始), 再依据 family 校验完整长度
+    // At least 2 bytes (family + port) are needed, then validate the full length by family
+    auto attrValue = StunAttribute::loadHeader(buf, len, 2);
+    if (!attrValue) {
+        return false;
+    }
     memset(&_addr, 0, sizeof(_addr));
+    auto protocol = attrValue[1];
+    // IPv4 需要 1 + 1 + 2 + 4 = 8 字节, IPv6 需要 1 + 1 + 2 + 16 = 20 字节
+    // IPv4 requires 8 bytes, IPv6 requires 20 bytes
+    if (_length < (protocol == 0x01 ? 8 : 20)) {
+        return false;
+    }
     uint8_t port[2], addr[16];
     port[0] = attrValue[2] ^ StunPacket::_magicCookie[0];
     port[1] = attrValue[3] ^ StunPacket::_magicCookie[1];
@@ -223,7 +263,6 @@ bool StunAttrXorPeerAddress::loadFromData(const uint8_t *buf, size_t len) {
     addr[1] = attrValue[5] ^ StunPacket::_magicCookie[1];
     addr[2] = attrValue[6] ^ StunPacket::_magicCookie[2];
     addr[3] = attrValue[7] ^ StunPacket::_magicCookie[3];
-    auto protocol = attrValue[1];
     if (protocol == 0x01) {
         _addr.ss_family = AF_INET;
         struct sockaddr_in *ipv4 = (struct sockaddr_in *)&_addr;
@@ -283,7 +322,10 @@ bool StunAttrXorPeerAddress::storeToData() {
 }
 
 bool StunAttrData::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    auto p = StunAttribute::loadHeader(buf, len);
+    if (!p) {
+        return false;
+    }
     setData((const char *)p, _length);
     return true;
 }
@@ -296,7 +338,10 @@ bool StunAttrData::storeToData() {
 }
 
 bool StunAttrRealm::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    auto p = StunAttribute::loadHeader(buf, len);
+    if (!p) {
+        return false;
+    }
     _realm.assign((const char *)p, _length);
     return true;
 }
@@ -309,7 +354,10 @@ bool StunAttrRealm::storeToData() {
 }
 
 bool StunAttrNonce::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    auto p = StunAttribute::loadHeader(buf, len);
+    if (!p) {
+        return false;
+    }
     _nonce.assign((const char *)p, _length);
     return true;
 }
@@ -322,7 +370,12 @@ bool StunAttrNonce::storeToData() {
 }
 
 bool StunAttrRequestedTransport::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    // 需要读取 1 字节的协议号
+    // 1 byte of protocol number is read
+    auto p = StunAttribute::loadHeader(buf, len, 1);
+    if (!p) {
+        return false;
+    }
     _protocol = (Protocol)p[0];
     return true;
 }
@@ -335,7 +388,12 @@ bool StunAttrRequestedTransport::storeToData() {
 }
 
 bool StunAttrPriority::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    // 需要读取 4 字节的优先级
+    // 4 bytes of priority are read
+    auto p = StunAttribute::loadHeader(buf, len, 4);
+    if (!p) {
+        return false;
+    }
     _priority = Byte::Get4Bytes(p, 0);
     return true;
 }
@@ -348,8 +406,7 @@ bool StunAttrPriority::storeToData() {
 }
 
 bool StunAttrUseCandidate::loadFromData(const uint8_t *buf, size_t len) {
-    StunAttribute::loadHeader(buf);
-    return true;
+    return StunAttribute::loadHeader(buf, len) != nullptr;
 }
 
 bool StunAttrUseCandidate::storeToData() {
@@ -359,7 +416,12 @@ bool StunAttrUseCandidate::storeToData() {
 }
 
 bool StunAttrFingerprint::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    // 需要读取 4 字节的指纹
+    // 4 bytes of fingerprint are read
+    auto p = StunAttribute::loadHeader(buf, len, 4);
+    if (!p) {
+        return false;
+    }
     _fingerprint = Byte::Get4Bytes(p, 0);
     return true;
 }
@@ -372,7 +434,12 @@ bool StunAttrFingerprint::storeToData() {
 }
 
 bool StunAttrIceControlled::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    // 需要读取 8 字节的 tiebreaker
+    // 8 bytes of tiebreaker are read
+    auto p = StunAttribute::loadHeader(buf, len, 8);
+    if (!p) {
+        return false;
+    }
     _tiebreaker = Byte::Get8Bytes(p, 0);
     return true;
 }
@@ -385,7 +452,12 @@ bool StunAttrIceControlled::storeToData() {
 }
 
 bool StunAttrIceControlling::loadFromData(const uint8_t *buf, size_t len) {
-    auto p = StunAttribute::loadHeader(buf);
+    // 需要读取 8 字节的 tiebreaker
+    // 8 bytes of tiebreaker are read
+    auto p = StunAttribute::loadHeader(buf, len, 8);
+    if (!p) {
+        return false;
+    }
     _tiebreaker = Byte::Get8Bytes(p, 0);
     return true;
 }
@@ -462,7 +534,12 @@ StunPacket::Ptr StunPacket::parse(const uint8_t *data, size_t len) {
     auto msgClass = getClass(data, len);
 
     auto packet = std::make_shared<StunPacket>(msgClass, msgMethod, (const char *)data + 8);
-    packet->loadFromData(data, len);
+    if (!packet->loadFromData(data, len)) {
+        // 属性解析失败(长度越界等), 整个包不可信, 直接丢弃
+        // Attribute parsing failed (out-of-bounds length, etc.), discard the whole packet
+        WarnL << "parse stun attribute failed, packet discarded";
+        return nullptr;
+    }
     return packet;
 }
 
@@ -815,11 +892,28 @@ bool StunPacket::loadAttrMessage(const uint8_t *buf, size_t len) {
     _message_integrity_data_len = HEADER_SIZE + len;
 
     uint8_t *ptr = const_cast<uint8_t*>(buf);
+    uint8_t * const end = const_cast<uint8_t*>(buf) + len;
     StunAttribute::Ptr attr = nullptr;
-    while (ptr < buf + len) {
+    while (ptr < end) {
+        // 剩余数据必须至少能容纳一个完整的属性头, 否则无法安全读取
+        // The remaining data must hold a complete attribute header
+        if (static_cast<size_t>(end - ptr) < StunAttribute::ATTR_HEADER_SIZE) {
+            WarnL << "the remaining size is too small for an attribute header, packet discarded";
+            return false;
+        }
         auto type = (StunAttribute::Type)Byte::Get2Bytes(ptr, 0);
         size_t length = Byte::Get2Bytes(ptr, 2);
-        size_t lengthAlign = Byte::PadTo4Bytes((uint16_t)length);
+        // 用 size_t 计算 4 字节对齐后的长度, 避免 16 位回绕导致 65533~65535 变成 0
+        // Compute the 4-byte aligned length in size_t to avoid a 16-bit wraparound
+        // that turns 65533~65535 into 0
+        size_t lengthAlign = (length + 3u) & ~static_cast<size_t>(3);
+        // 属性体(含 padding)必须完整落在剩余缓冲区中, 在调用任何 loadFromData 之前统一校验
+        // The attribute body (including padding) must be fully contained in the remaining
+        // buffer; validate it centrally before calling any loadFromData
+        if (lengthAlign > static_cast<size_t>(end - ptr) - StunAttribute::ATTR_HEADER_SIZE) {
+            WarnL << "the attribute length exceeds the remaining size, packet discarded";
+            return false;
+        }
 
         switch (type) {
             case StunAttribute::Type::MAPPED_ADDRESS: attr = std::make_shared<StunAttrMappedAddress>(); break;
@@ -851,11 +945,6 @@ bool StunPacket::loadAttrMessage(const uint8_t *buf, size_t len) {
         }
 
         if (attr) {
-            if (ptr + lengthAlign + 4 > buf + len) {
-                WarnL << "the attribute length exceeds the remaining size, packet discarded";
-                return false;
-            }
-
             if (attr->loadFromData(ptr, StunAttribute::ATTR_HEADER_SIZE + length)) {
                 _attribute_map.emplace(type, std::move(attr));
 

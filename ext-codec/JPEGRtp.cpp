@@ -7,7 +7,14 @@ using namespace mediakit;
 namespace {
 // Prevent unbounded memory growth from malformed/hostile RTP/JPEG streams.
 constexpr size_t kMaxRtpJpegFrameSize = 16 * 1024 * 1024;
+// RFC 2435: at most 2 quantization tables, each one being 64 bytes (8-bit precision).
+constexpr int kMaxRtpJpegQtables = 2;
+constexpr int kMaxRtpJpegQtableLen = kMaxRtpJpegQtables * 64;
 }
+
+#define AVERROR_INVALIDDATA -1
+#define AVERROR_PATCHWELCOME -2
+#define AVERROR_EAGAIN -3
 
 #define AV_WB24(p, d)                                                                                                  \
     do {                                                                                                               \
@@ -139,11 +146,12 @@ static inline void bytestream2_put_be16(PutByteContext *p, uint16_t value) {
 }
 
 static inline void bytestream2_put_be24(PutByteContext *p, uint32_t value) {
-    if (!p->eof && (p->buffer_end - p->buffer >= 2)) {
+    // 3 bytes are written, so 3 bytes of space are required (was checking only 2).
+    if (!p->eof && (p->buffer_end - p->buffer >= 3)) {
         p->buffer[0] = value >> 16;
         p->buffer[1] = value >> 8;
         p->buffer[2] = value & 0x00FF;
-        p->buffer += 2;
+        p->buffer += 3;
     } else {
         p->eof = 1;
     }
@@ -330,6 +338,10 @@ static int jpeg_create_header(uint8_t *buf, int size, uint32_t type, uint32_t w,
 
     /* DHT */
     jpeg_put_marker(&pbc, DHT);
+    if (pbc.eof || pbc.buffer_end - pbc.buffer < 2) {
+        /* No room left for the DHT length field: abort instead of overflowing. */
+        return AVERROR_INVALIDDATA;
+    }
     dht_size_ptr = pbc.buffer;
     bytestream2_put_be16(&pbc, 0);
 
@@ -342,6 +354,10 @@ static int jpeg_create_header(uint8_t *buf, int size, uint32_t type, uint32_t w,
                                           avpriv_mjpeg_val_ac_luminance);
     dht_size += jpeg_create_huffman_table(&pbc, 1, 1, avpriv_mjpeg_bits_ac_chrominance,
                                           avpriv_mjpeg_val_ac_chrominance);
+    if (pbc.eof || pbc.buffer_end - dht_size_ptr < 2) {
+        /* Bounds-checked DHT length patch: never write past the header buffer. */
+        return AVERROR_INVALIDDATA;
+    }
     AV_WB16(dht_size_ptr, dht_size);
 
     /* SOF0 */
@@ -375,6 +391,11 @@ static int jpeg_create_header(uint8_t *buf, int size, uint32_t type, uint32_t w,
     bytestream2_put_byte(&pbc, 63);
     bytestream2_put_byte(&pbc, 0);
 
+    if (pbc.eof) {
+        /* Truncated header: report failure instead of a bogus (clamped) size. */
+        return AVERROR_INVALIDDATA;
+    }
+
     /* Return the length in bytes of the JPEG header. */
     return bytestream2_tell_p(&pbc);
 }
@@ -407,9 +428,6 @@ static void create_default_qtables(uint8_t *qtables, uint8_t q) {
     }
 }
 
-#define AVERROR_INVALIDDATA -1
-#define AVERROR_PATCHWELCOME -2
-#define AVERROR_EAGAIN -3
 #define RTP_FLAG_KEY    0x1 ///< RTP packet contains a keyframe
 #define RTP_FLAG_MARKER 0x2 ///< RTP marker bit was set for this packet
 #define av_log(ctx, level, ...)  PrintD(__VA_ARGS__)
@@ -492,6 +510,14 @@ static int jpeg_parse_packet(void *ctx, PayloadContext *jpeg, uint32_t *timestam
                     av_log(ctx, AV_LOG_ERROR, "Too short RTP/JPEG packet.\n");
                     return AVERROR_INVALIDDATA;
                 }
+                /* RFC 2435 allows at most 2 tables of 64 bytes and only 8-bit
+                 * precision. Reject anything else: this length drives the DQT
+                 * segment written into the fixed-size header buffer below. */
+                if (qtable_len > kMaxRtpJpegQtableLen || (qtable_len % 64) != 0) {
+                    av_log(ctx, AV_LOG_ERROR,
+                           "Invalid RTP/JPEG quantization table length %d.\n", (int) qtable_len);
+                    return AVERROR_INVALIDDATA;
+                }
                 qtables = buf;
                 buf += qtable_len;
                 len -= qtable_len;
@@ -540,16 +566,17 @@ static int jpeg_parse_packet(void *ctx, PayloadContext *jpeg, uint32_t *timestam
         /* Generate a frame and scan headers that can be prepended to the
          * RTP/JPEG data payload to produce a JPEG compressed image in
          * interchange format. */
-        jpeg->hdr_size = jpeg_create_header(hdr, sizeof(hdr), *type, width,
-                                            height, qtables,
-                                            qtable_len / 64, dri);
+        auto nb_qtable = MIN((int) (qtable_len / 64), kMaxRtpJpegQtables);
+        auto hdr_size = jpeg_create_header(hdr, sizeof(hdr), *type, width,
+                                           height, qtables, nb_qtable, dri);
 
-        if ((size_t)jpeg->hdr_size > kMaxRtpJpegFrameSize) {
+        if (hdr_size <= 0 || (size_t)hdr_size > kMaxRtpJpegFrameSize) {
             jpeg->frame.clear();
             av_log(ctx, AV_LOG_ERROR,
-                   "RTP/JPEG header is too large; dropping frame.\n");
+                   "Invalid or too large RTP/JPEG header; dropping frame.\n");
             return AVERROR_INVALIDDATA;
         }
+        jpeg->hdr_size = hdr_size;
 
         /* Copy JPEG header to frame buffer. */
         avio_write(jpeg->frame, hdr, jpeg->hdr_size);

@@ -47,10 +47,11 @@ Socket::Ptr UDPServer::getSock(SocketHelper &helper, const char* local_ip, int i
     return it->second;
 }
 
-void UDPServer::listenPeer(const char* peer_ip, void* obj, const onRecvData &cb) {
+void UDPServer::listenPeer(const char* peer_ip, void* obj, int interleaved, const onRecvData &cb) {
     lock_guard<mutex> lck(_mtx_on_recv);
-    auto &ref = _on_recv_map[peer_ip];
-    ref.emplace(obj, cb);
+    auto &listener = _on_recv_map[peer_ip][obj];
+    listener.interleaved_set.emplace(interleaved);
+    listener.cb = cb;
 }
 
 void UDPServer::stopListenPeer(const char* peer_ip, void* obj) {
@@ -84,8 +85,14 @@ void UDPServer::onRecv(int interleaved, const Buffer::Ptr &buf, struct sockaddr*
     }
     auto &ref = it0->second;
     for (auto it1 = ref.begin(); it1 != ref.end();) {
-        auto &func = it1->second;
-        if (!func(interleaved, buf, peer_addr)) {
+        auto &listener = it1->second;
+        // 共享 socket 的 interleaved 属于它的创建者，不能广播给同一 peer IP 下
+        // 并未 SETUP 对应 track 的其他会话，否则对方会按不存在的 track 索引访问
+        if (!listener.interleaved_set.count(interleaved)) {
+            ++it1;
+            continue;
+        }
+        if (!listener.cb(interleaved, buf, peer_addr)) {
             it1 = ref.erase(it1);
         } else {
             ++it1;

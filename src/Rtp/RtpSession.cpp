@@ -150,10 +150,10 @@ void RtpSession::onRtpPacket(const char *data, size_t len) {
     _ticker.resetTime();
 }
 
-static const char *findSSRC(const char *data, ssize_t len, uint32_t ssrc) {
-    // rtp前面必须预留两个字节的长度字段  [AUTO-TRANSLATED:2af4e647]
-    // Two bytes of length field must be reserved before rtp
-    for (ssize_t i = 2; i <= len - 4; ++i) {
+const char *RtpSession::findSSRC(const char *data, ssize_t len, uint32_t ssrc, ssize_t min_offset) {
+    // 搜索起点必须保证匹配点前有 min_offset 字节可回退，否则回退后会读到 data 之前  [AUTO-TRANSLATED:2af4e647]
+    // The scan must start at min_offset so rewinding from the match never reads before data
+    for (ssize_t i = min_offset; i <= len - 4; ++i) {
         auto ptr = (const uint8_t *)data + i;
         if (ptr[0] == (ssrc >> 24) && ptr[1] == ((ssrc >> 16) & 0xFF) && ptr[2] == ((ssrc >> 8) & 0xFF)
             && ptr[3] == (ssrc & 0xFF)) {
@@ -163,8 +163,8 @@ static const char *findSSRC(const char *data, ssize_t len, uint32_t ssrc) {
     return nullptr;
 }
 
-static const char *findPsHeaderFlag(const char *data, ssize_t len) {
-    for (ssize_t i = 2; i <= len - 4; ++i) {
+const char *RtpSession::findPsHeaderFlag(const char *data, ssize_t len, ssize_t min_offset) {
+    for (ssize_t i = min_offset; i <= len - 4; ++i) {
         auto ptr = (const uint8_t *)data + i;
         // PsHeader 0x000001ba、PsSystemHeader0x000001bb（关键帧标识）  [AUTO-TRANSLATED:f8146534]
         // PsHeader 0x000001ba, PsSystemHeader 0x000001bb (keyframe identifier)
@@ -191,26 +191,33 @@ const char *RtpSession::onSearchPacketTail(const char *data, size_t len) {
         // Tcp context is normal, no need to search ssrc
         return RtpSplitter::onSearchPacketTail(data, len);
     }
+    const char *rtp_ptr = nullptr;
     if (!_process) {
         InfoL << "ssrc未获取到，无法通过ssrc恢复tcp上下文；尝试搜索PsSystemHeader恢复tcp上下文。";
-        auto rtp_ptr1 = searchByPsHeaderFlag(data, len);
-        return rtp_ptr1;
+        rtp_ptr = searchByPsHeaderFlag(data, len, _ssrc, _search_rtp_finished, _search_rtp);
+    } else {
+        rtp_ptr = searchBySSRC(data, len, _ssrc, _search_rtp_finished, _search_rtp);
+        if (!rtp_ptr) {
+            // ssrc搜索失败继续尝试搜索ps header flag  [AUTO-TRANSLATED:e8f65bd2]
+            // Continue to search for ps header flag if ssrc search fails
+            rtp_ptr = searchByPsHeaderFlag(data, len, _ssrc, _search_rtp_finished, _search_rtp);
+        }
     }
-    auto rtp_ptr0 = searchBySSRC(data, len);
-    if (rtp_ptr0) {
-        return rtp_ptr0;
+    // 纵深防御：搜索结果必须落在本次缓冲区内  [AUTO-TRANSLATED:cab86669]
+    // Defense in depth: the search result must point inside this buffer
+    if (rtp_ptr && (rtp_ptr < data || rtp_ptr > data + (ssize_t)len)) {
+        WarnL << "rtp搜索结果指针越界，丢弃本次搜索结果";
+        return nullptr;
     }
-    // ssrc搜索失败继续尝试搜索ps header flag  [AUTO-TRANSLATED:e8f65bd2]
-    // Continue to search for ps header flag if ssrc search fails
-    auto rtp_ptr2 = searchByPsHeaderFlag(data, len);
-    return rtp_ptr2;
+    return rtp_ptr;
 }
 
-const char *RtpSession::searchBySSRC(const char *data, size_t len) {
-    InfoL << "尝试rtp搜索ssrc..._ssrc=" << _ssrc;
-    // 搜索第一个rtp的ssrc  [AUTO-TRANSLATED:6b010df0]
-    // Search for the first rtp's ssrc
-    auto ssrc_ptr0 = findSSRC(data, len, _ssrc);
+const char *RtpSession::searchBySSRC(const char *data, size_t len, uint32_t ssrc,
+                                     bool &search_rtp_finished, bool &search_rtp) {
+    InfoL << "尝试rtp搜索ssrc..._ssrc=" << ssrc;
+    // 第一个ssrc至少要在 kSSRCOffset 之后，否则回退读取长度字段时会越过 data 起始处  [AUTO-TRANSLATED:6b010df0]
+    // The first ssrc must be at least kSSRCOffset bytes in, otherwise rewinding to read the length field reads before data
+    auto ssrc_ptr0 = findSSRC(data, (ssize_t)len, ssrc, (ssize_t)kSSRCOffset);
     if (!ssrc_ptr0) {
         // 未搜索到任意rtp，返回数据不够  [AUTO-TRANSLATED:50db17ed]
         // Return insufficient data if no rtp is found
@@ -222,9 +229,16 @@ const char *RtpSession::searchBySSRC(const char *data, size_t len) {
     auto rtp_len_ptr = (ssrc_ptr0 - kSSRCOffset);
     auto rtp_len = ((uint8_t *)rtp_len_ptr)[0] << 8 | ((uint8_t *)rtp_len_ptr)[1];
 
-    // 搜索第二个rtp的ssrc  [AUTO-TRANSLATED:238eaa43]
-    // Search for the second rtp's ssrc
-    auto ssrc_ptr1 = findSSRC(ssrc_ptr0 + rtp_len, data + (ssize_t)len - ssrc_ptr0 - rtp_len, _ssrc);
+    // 长度字段必须落在本缓冲区内，否则后续 findSSRC 的起点无效  [AUTO-TRANSLATED:238eaa43]
+    // The length field must stay inside the buffer, otherwise the next findSSRC start is invalid
+    auto remaining = data + (ssize_t)len - ssrc_ptr0;
+    if (rtp_len > remaining) {
+        InfoL << "rtp搜索ssrc失败(长度字段越界)，丢弃rtp数据为：" << len;
+        return nullptr;
+    }
+    // 搜索第二个rtp的ssrc，此处起点为下一帧长度字段前8字节，offset 2 正好对应ssrc
+    // Search for the second rtp's ssrc; the start here is 8 bytes before the next frame length field, so offset 2 is the ssrc
+    auto ssrc_ptr1 = findSSRC(ssrc_ptr0 + rtp_len, remaining - rtp_len, ssrc);
     if (!ssrc_ptr1) {
         // 未搜索到第二个rtp，返回数据不够  [AUTO-TRANSLATED:3a78a586]
         // Return insufficient data if the second rtp is not found
@@ -237,11 +251,11 @@ const char *RtpSession::searchBySSRC(const char *data, size_t len) {
     auto ssrc_offset = ssrc_ptr1 - ssrc_ptr0;
     if (ssrc_offset == rtp_len + 2 || ssrc_offset == rtp_len + 4) {
         InfoL << "rtp搜索ssrc成功，tcp上下文恢复成功，丢弃的rtp残余数据为：" << rtp_len_ptr - data;
-        _search_rtp_finished = true;
+        search_rtp_finished = true;
         if (rtp_len_ptr == data) {
             // 停止搜索rtp，否则会进入死循环  [AUTO-TRANSLATED:319eefa7]
             // Stop searching for rtp, otherwise it will enter an infinite loop
-            _search_rtp = false;
+            search_rtp = false;
         }
         // 前面的数据都需要丢弃，这个是rtp的起始  [AUTO-TRANSLATED:129082d2]
         // All previous data needs to be discarded, this is the start of rtp
@@ -252,31 +266,37 @@ const char *RtpSession::searchBySSRC(const char *data, size_t len) {
     return ssrc_ptr1 - kSSRCOffset;
 }
 
-const char *RtpSession::searchByPsHeaderFlag(const char *data, size_t len) {
-    InfoL << "尝试rtp搜索PsSystemHeaderFlag..._ssrc=" << _ssrc;
-    // 搜索rtp中的第一个PsHeaderFlag  [AUTO-TRANSLATED:77a18970]
-    // Search for the first PsHeaderFlag in rtp
-    auto ps_header_flag_ptr = findPsHeaderFlag(data, len);
+const char *RtpSession::searchByPsHeaderFlag(const char *data, size_t len, uint32_t &ssrc,
+                                             bool &search_rtp_finished, bool &search_rtp) {
+    InfoL << "尝试rtp搜索PsSystemHeaderFlag..._ssrc=" << ssrc;
+    // flag至少要在 kPSHeaderOffset 之后，否则回退得到的 rtp_ptr 会落在 data 之前  [AUTO-TRANSLATED:77a18970]
+    // The flag must be at least kPSHeaderOffset bytes in, otherwise the rewound rtp_ptr falls before data
+    auto ps_header_flag_ptr = findPsHeaderFlag(data, (ssize_t)len, (ssize_t)kPSHeaderOffset);
     if (!ps_header_flag_ptr) {
         InfoL << "rtp搜索flag失败，丢弃rtp数据为：" << len;
         return nullptr;
     }
 
     auto rtp_ptr = ps_header_flag_ptr - kPSHeaderOffset;
-    _search_rtp_finished = true;
+    search_rtp_finished = true;
     if (rtp_ptr == data) {
         // 停止搜索rtp，否则会进入死循环  [AUTO-TRANSLATED:319eefa7]
         // Stop searching for rtp, otherwise it will enter an infinite loop
-        _search_rtp = false;
+        search_rtp = false;
     }
     InfoL << "rtp搜索flag成功，tcp上下文恢复成功，丢弃的rtp残余数据为：" << rtp_ptr - data;
 
     // TODO or Not ? 更新设置ssrc  [AUTO-TRANSLATED:9c21db0a]
     // TODO or Not ? Update setting ssrc
     uint32_t rtp_ssrc = 0;
-    getSSRC(rtp_ptr + 2, len, rtp_ssrc);
-    _ssrc = rtp_ssrc;
-    InfoL << "设置_ssrc为：" << _ssrc;
+    auto rtp_data_ptr = rtp_ptr + 2;
+    auto rtp_data_len = data + (ssize_t)len - rtp_data_ptr;
+    if (getSSRC(rtp_data_ptr, rtp_data_len, rtp_ssrc)) {
+        ssrc = rtp_ssrc;
+        InfoL << "设置ssrc为：" << ssrc;
+    } else {
+        WarnL << "从搜索结果获取ssrc失败，保持原ssrc=" << ssrc;
+    }
     // RtpServer::updateSSRC(uint32_t ssrc)
     return rtp_ptr;
 }
