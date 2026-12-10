@@ -111,9 +111,13 @@ void SrtTransport::inputSockData(uint8_t *buf, int len, struct sockaddr_storage 
         s_control_functions.emplace(ControlPacket::USERDEFINEDTYPE, &SrtTransport::handleUserDefinedType);
     });
     _now = SteadyClock::now();
+    bool handshake_ready = _is_handleshake_finished && _recv_buf && _send_buf;
     // 处理srt数据  [AUTO-TRANSLATED:b8b065b8]
     // Handling SRT data
     if (DataPacket::isDataPacket(buf, len)) {
+        if (!handshake_ready) {
+            return;
+        }
         uint32_t socketId = DataPacket::getSocketID(buf, len);
         if (socketId == _socket_id) {
             if(_handleshake_timer){
@@ -138,7 +142,11 @@ void SrtTransport::inputSockData(uint8_t *buf, int len, struct sockaddr_storage 
                 switchToOtherTransport(buf, len, socketId, addr);
                 return;
             }
-            
+
+            if (type != ControlPacket::HANDSHAKE && type != ControlPacket::SHUTDOWN && !handshake_ready) {
+                return;
+            }
+
             //_pkt_recv_rate_context->inputPacket(_now,len);
             //_estimated_link_capacity_context->inputPacket(_now);
             //_recv_rate_context->inputPacket(_now, len);
@@ -374,6 +382,10 @@ void SrtTransport::sendKeepLivePacket() {
 
 void SrtTransport::handleACK(uint8_t *buf, int len, struct sockaddr_storage *addr) {
     // TraceL;
+    if (!_is_handleshake_finished || !_send_buf) {
+        return;
+    }
+
     ACKPacket ack;
     if (!ack.loadFromData(buf, len)) {
         return;
@@ -437,6 +449,10 @@ void SrtTransport::tryAnnounceKeyMaterial() {
 
 void SrtTransport::handleNAK(uint8_t *buf, int len, struct sockaddr_storage *addr) {
     // TraceL;
+    if (!_is_handleshake_finished || !_send_buf) {
+        return;
+    }
+
     NAKPacket pkt;
     if (!pkt.loadFromData(buf, len)) {
         WarnL << "malformed NAK packet, drop it";
@@ -473,8 +489,15 @@ void SrtTransport::handleShutDown(uint8_t *buf, int len, struct sockaddr_storage
 }
 
 void SrtTransport::handleDropReq(uint8_t *buf, int len, struct sockaddr_storage *addr) {
+    if (!_is_handleshake_finished || !_recv_buf) {
+        return;
+    }
+
     MsgDropReqPacket pkt;
-    pkt.loadFromData(buf, len);
+    if (!pkt.loadFromData(buf, len)) {
+        WarnL << "malformed DROPREQ packet, drop it";
+        return;
+    }
     std::list<DataPacket::Ptr> list;
     // TraceL<<"drop "<<pkt.first_pkt_seq_num<<" last "<<pkt.last_pkt_seq_num;
     _recv_buf->drop(pkt.first_pkt_seq_num, pkt.last_pkt_seq_num, list);
@@ -505,6 +528,9 @@ void SrtTransport::handleDropReq(uint8_t *buf, int len, struct sockaddr_storage 
     */
 }
 void SrtTransport::checkAndSendAckNak(){
+    if (!_recv_buf) {
+        return;
+    }
     //SRT Periodic NAK reports are sent with a period of (RTT + 4 * RTTVar) / 2 (so called NAKInterval), 
     //with a 20 milliseconds floor
     auto nak_interval = (_rtt + _rtt_variance * 4) / 2;
@@ -750,8 +776,14 @@ void SrtTransport::sendShutDown() {
 }
 
 void SrtTransport::handleDataPacket(uint8_t *buf, int len, struct sockaddr_storage *addr) {
+    if (!_is_handleshake_finished || !_recv_buf) {
+        return;
+    }
+
     DataPacket::Ptr pkt = std::make_shared<DataPacket>();
-    pkt->loadFromData(buf, len);
+    if (!pkt->loadFromData(buf, len)) {
+        return;
+    }
 
     if (_crypto) {
         auto payload = _crypto->decrypt(pkt, pkt->payloadData(), pkt->payloadSize());
