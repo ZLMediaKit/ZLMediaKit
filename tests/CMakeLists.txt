@@ -45,6 +45,7 @@ set(GATING_TESTS
   test_hls_cookie_data
   test_media_source_tracks
   test_rtcp_xr_bounds
+  test_rtp_session_bounds
   test_sortor
   test_stun_attribute_bounds
   test_webrtc_regression)

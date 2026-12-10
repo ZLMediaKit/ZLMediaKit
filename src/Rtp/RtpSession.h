@@ -44,12 +44,20 @@ protected:
     void onRtpPacket(const char *data, size_t len) override;
     // RtpSplitter override
     const char *onSearchPacketTail(const char *data, size_t len) override;
-    // 搜寻SSRC  [AUTO-TRANSLATED:2cfec2e1]
-    // Search for SSRC
-    const char *searchBySSRC(const char *data, size_t len);
-    // 搜寻PS包里的关键帧标头  [AUTO-TRANSLATED:d8e88339]
-    // Search for keyframe header in PS packet
-    const char *searchByPsHeaderFlag(const char *data, size_t len);
+    // 搜寻SSRC，min_offset 保证匹配点前有足够字节供回退  [AUTO-TRANSLATED:2cfec2e1]
+    // Search for SSRC, min_offset ensures enough bytes are available before the match to rewind
+    static const char *findSSRC(const char *data, ssize_t len, uint32_t ssrc, ssize_t min_offset = 2);
+    // 搜寻PS包里的关键帧标头，min_offset 保证匹配点前可回退到 RTP 起始位置  [AUTO-TRANSLATED:d8e88339]
+    // Search for keyframe header in PS packet, min_offset ensures the match can rewind to the RTP start
+    static const char *findPsHeaderFlag(const char *data, ssize_t len, ssize_t min_offset = 2);
+    // 搜寻SSRC：回退偏移内聚在函数内部，调用方无法遗漏，便于单元测试  [AUTO-TRANSLATED:2cfec2e1]
+    // Search for SSRC: the rewind offset is encapsulated inside so callers cannot omit it
+    static const char *searchBySSRC(const char *data, size_t len, uint32_t ssrc,
+                                    bool &search_rtp_finished, bool &search_rtp);
+    // 搜寻PS包里的关键帧标头，成功时更新ssrc；回退偏移同样内聚在函数内部  [AUTO-TRANSLATED:d8e88339]
+    // Search for keyframe header in PS packet and update ssrc on success
+    static const char *searchByPsHeaderFlag(const char *data, size_t len, uint32_t &ssrc,
+                                            bool &search_rtp_finished, bool &search_rtp);
 
 private:
     bool _is_udp = false;
