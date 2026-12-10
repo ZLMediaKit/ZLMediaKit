@@ -178,6 +178,11 @@ void RtspSession::onRtpPacket(const char *data, size_t len) {
 }
 
 void RtspSession::onRtcpPacket(int track_idx, SdpTrack::Ptr &track, const char *data, size_t len){
+    // 防止越界索引或空指针虚调用；operator[] 越界是未定义行为且不会抛异常，
+    // 必须在这里显式检查，外层的 try/catch 捕获不到
+    if (track_idx < 0 || track_idx >= (int)_rtcp_context.size() || !_rtcp_context[track_idx]) {
+        return;
+    }
     auto rtcp_arr = RtcpHeader::loadFromBytes((char *) data, len);
     for (auto &rtcp : rtcp_arr) {
         _rtcp_context[track_idx]->onRtcp(rtcp);
@@ -1062,31 +1067,56 @@ void RtspSession::onRtpSorted(RtpPacket::Ptr rtp, int track_idx) {
     }
 }
 
+bool RtspSession::checkUdpInterleaved(int interleaved, int &track_idx) const {
+    if (interleaved < 0) {
+        return false;
+    }
+    track_idx = interleaved / 2;
+    // _rtp_socks/_rtcp_socks 的数组长度限制了最大 track 数，且会话的 track 数可能更少
+    const auto kMaxTrackCount = sizeof(_rtp_socks) / sizeof(_rtp_socks[0]);
+    if (track_idx >= (int)kMaxTrackCount || track_idx >= (int)_sdp_track.size()) {
+        return false;
+    }
+    auto &track = _sdp_track[track_idx];
+    // 只有本会话已 SETUP 的 track 才处理，避免把共享 socket 创建者的 interleaved
+    // 误当作自己的 track；同时确保 rtcp context 有效，防止野指针虚调用
+    if (!track || !track->_inited || track_idx >= (int)_rtcp_context.size() || !_rtcp_context[track_idx]) {
+        return false;
+    }
+    return true;
+}
+
 void RtspSession::onRcvPeerUdpData(int interleaved, const Buffer::Ptr &buf, const struct sockaddr_storage &addr) {
+    int track_idx = 0;
+    if (!checkUdpInterleaved(interleaved, track_idx)) {
+        DebugP(this) << "收到不属于本会话的udp数据:" << interleaved;
+        return;
+    }
+
     //这是rtcp心跳包，说明播放器还存活
     _alive_ticker.resetTime();
 
     if (interleaved % 2 == 0) {
         if (_push_src) {
             //这是rtsp推流上来的rtp包
-            auto &ref = _sdp_track[interleaved / 2];
-            handleOneRtp(interleaved / 2, ref->_type, ref->_samplerate, (uint8_t *) buf->data(), buf->size());
+            auto &ref = _sdp_track[track_idx];
+            handleOneRtp(track_idx, ref->_type, ref->_samplerate, (uint8_t *) buf->data(), buf->size());
         } else if (!_udp_connected_flags.count(interleaved)) {
             //这是rtsp播放器的rtp打洞包
             _udp_connected_flags.emplace(interleaved);
-            if (_rtp_socks[interleaved / 2]) {
-                _rtp_socks[interleaved / 2]->bindPeerAddr((struct sockaddr *)&addr);
+            if (_rtp_socks[track_idx]) {
+                _rtp_socks[track_idx]->bindPeerAddr((struct sockaddr *)&addr);
             }
         }
     } else {
         //rtcp包
         if (!_udp_connected_flags.count(interleaved)) {
             _udp_connected_flags.emplace(interleaved);
-            if (_rtcp_socks[(interleaved - 1) / 2]) {
-                _rtcp_socks[(interleaved - 1) / 2]->bindPeerAddr((struct sockaddr *)&addr);
+            if (_rtcp_socks[track_idx]) {
+                _rtcp_socks[track_idx]->bindPeerAddr((struct sockaddr *)&addr);
             }
         }
-        onRtcpPacket((interleaved - 1) / 2, _sdp_track[(interleaved - 1) / 2], buf->data(), buf->size());
+        onRtcpPacket(track_idx, _sdp_track[track_idx], buf->data(), buf->size());
     }
 }
 
@@ -1124,11 +1154,14 @@ void RtspSession::startListenPeerUdpData(int track_idx) {
 
     switch (_rtp_type){
         case Rtsp::RTP_MULTICAST:{
-            //组播使用的共享rtcp端口
-            UDPServer::Instance().listenPeer(get_peer_ip().data(), this,
-                    [onUdpData]( int interleaved, const Buffer::Ptr &buf, struct sockaddr *peer_addr) {
+            //只注册本会话已 SETUP 的 track 对应的 interleaved，
+            //避免共享 socket 上其他 track 的数据被误投递到本会话
+            auto onPeerData = [onUdpData](int interleaved, const Buffer::Ptr &buf, struct sockaddr *peer_addr) {
                 return onUdpData(buf, peer_addr, interleaved);
-            });
+            };
+            auto &server = UDPServer::Instance();
+            server.listenPeer(get_peer_ip().data(), this, 2 * track_idx, onPeerData);
+            server.listenPeer(get_peer_ip().data(), this, 2 * track_idx + 1, onPeerData);
         }
             break;
         case Rtsp::RTP_UDP:{

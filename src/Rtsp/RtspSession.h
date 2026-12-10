@@ -163,6 +163,8 @@ private:
     // 配合onRcvPeerUdpData使用  [AUTO-TRANSLATED:811d2d1a]
     // Used in conjunction with onRcvPeerUdpData
     void startListenPeerUdpData(int track_idx);
+    // 校验udp数据携带的interleaved是否属于本会话已SETUP的track
+    bool checkUdpInterleaved(int interleaved, int &track_idx) const;
     // //rtsp专有认证相关////  [AUTO-TRANSLATED:0f021bb5]
     // // RTSP specific authentication related ////
     // 认证成功  [AUTO-TRANSLATED:e1bafff3]

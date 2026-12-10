@@ -664,6 +664,10 @@ void RtspPlayer::onRtpPacket(const char *data, size_t len) {
 // 此处预留rtcp处理函数  [AUTO-TRANSLATED:30c3afa8]
 // Reserved for RTCP processing function
 void RtspPlayer::onRtcpPacket(int track_idx, SdpTrack::Ptr &track, uint8_t *data, size_t len) {
+    // 防止越界索引或空指针虚调用，与 RtspSession 侧保持一致
+    if (track_idx < 0 || track_idx >= (int)_rtcp_context.size() || !_rtcp_context[track_idx]) {
+        return;
+    }
     auto rtcp_arr = RtcpHeader::loadFromBytes((char *)data, len);
     for (auto &rtcp : rtcp_arr) {
         _rtcp_context[track_idx]->onRtcp(rtcp);
