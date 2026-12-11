@@ -20,31 +20,51 @@ namespace mediakit {
 
 void OpusRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
     auto data = pkt->data();
-    int size = pkt->size();
+    size_t size = pkt->size();
+    if (size < 1) {
+        return;
+    }
     auto flags = (uint8_t)data[0];
     auto codec = (RtmpAudioCodec)(flags >> 4);
     auto type = flags & 0x0F;
     data++; size--;
     if (codec == RtmpAudioCodec::ex_header) {
-        // @todo parse enhance audio header and check fourcc
+        // 跳过 4 字节 FourCC 前必须确认剩余长度足够，否则 size_t 下溢会变成巨大长度
+        if (size < 4) {
+            return;
+        }
+        // 校验 FourCC，避免把其它编码的数据当作 Opus 输出
+        auto fourcc = load_be32(data);
         data += 4;
         size -= 4;
+        if (fourcc != getCodecFourCC(getTrack()->getCodecId())) {
+            return;
+        }
         if (type == (uint8_t)RtmpPacketType::PacketTypeSequenceStart) {
-            getTrack()->setExtraData((uint8_t *)data, size);
-        } else {
+            if (size > 0) {
+                getTrack()->setExtraData((uint8_t *)data, size);
+            }
+        } else if (size > 0) {
             outputFrame(data, size, pkt->time_stamp, pkt->time_stamp);
         }
     } else {
         if (codec == RtmpAudioCodec::aac) {
+            if (size < 1) {
+                return;
+            }
             uint8_t pkt_type = *data;
             data++; size--;
             if (pkt_type == (uint8_t)RtmpAACPacketType::aac_config_header) {
-                getTrack()->setExtraData((uint8_t *)data, size);
+                if (size > 0) {
+                    getTrack()->setExtraData((uint8_t *)data, size);
+                }
                 return;
             }
         }
-        outputFrame(data, size, pkt->time_stamp, pkt->time_stamp);
-    } 
+        if (size > 0) {
+            outputFrame(data, size, pkt->time_stamp, pkt->time_stamp);
+        }
+    }
 }
 
 void OpusRtmpDecoder::outputFrame(const char *data, size_t size, uint32_t dts, uint32_t pts) {

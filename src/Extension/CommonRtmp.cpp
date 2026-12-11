@@ -13,6 +13,10 @@
 namespace mediakit {
 
 void CommonRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &rtmp) {
+    // 至少需要一个字节的 RTMP 音频头和一个字节的负载，避免 size()-1 下溢
+    if (rtmp->buffer.size() < 2) {
+        return;
+    }
     auto frame = FrameImp::create();
     frame->_codec_id = getTrack()->getCodecId();
     frame->_buffer.assign(rtmp->buffer.data() + 1, rtmp->buffer.size() - 1);
