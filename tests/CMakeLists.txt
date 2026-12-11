@@ -44,6 +44,7 @@ set(GATING_TESTS
   test_amf
   test_hls_cookie_data
   test_media_source_tracks
+  test_mp3_rtp_pts
   test_rtcp_xr_bounds
   test_rtmp_audio_bounds
   test_rtp_session_bounds

@@ -59,8 +59,15 @@ int RtpPayload::getPayloadType(const Track &track) {
         return -1;
     }
     if (track.getTrackType() == TrackAudio) {
-        if (static_cast<const AudioTrack &>(track).getAudioSampleRate() != it->second.clock_rate
-            || static_cast<const AudioTrack &>(track).getAudioChannel() != it->second.channels) {
+        auto &audio = static_cast<const AudioTrack &>(track);
+        if (audio.getAudioChannel() != it->second.channels) {
+            return -1;
+        }
+        // MPA 的 RTP 时钟固定为 90000，但媒体采样率通常是 44100/48000；
+        // 静态 PT 14 仍可用于任意 MPEG Audio 采样率。
+        // The MPA RTP clock is fixed at 90000 while the media sample rate is
+        // usually 44100/48000; static PT 14 can carry any MPEG Audio sample rate.
+        if (track.getCodecId() != CodecMP3 && audio.getAudioSampleRate() != it->second.clock_rate) {
             return -1;
         }
     }
@@ -85,6 +92,16 @@ int RtpPayload::getAudioChannel(int pt) {
 #undef XX
         default: return 1;
     }
+}
+
+int RtpPayload::getAudioSampleRate(int pt) {
+    if (pt == Rtsp::PT_MP3) {
+        // PT 14 的 RTP 时钟是 90000，裸流没有音频帧头时按 MPEG Audio 默认采样率回退。
+        // PT 14 uses a 90000 RTP clock; without an audio frame header, fall back to
+        // the default MPEG Audio sample rate.
+        return 44100;
+    }
+    return getClockRate(pt);
 }
 
 const char *RtpPayload::getName(int pt) {
