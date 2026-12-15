@@ -831,6 +831,15 @@ void HttpResponseInvokerImp::responseFile(const StrCaseMap &requestHeader,
         if (iRangeEnd == 0) {
             iRangeEnd = fileSize - 1;
         }
+        // 校验范围合法性，防止倒置区间经无符号回绕绕过 setRange 的检查
+        if (iRangeStart < 0 || iRangeEnd < iRangeStart || iRangeStart >= fileSize) {
+            httpHeader["Content-Range"] = StrPrinter << "bytes */" << fileSize << endl;
+            (*this)(416, httpHeader, string());
+            return;
+        }
+        if (iRangeEnd >= fileSize) {
+            iRangeEnd = fileSize - 1;
+        }
         // 设置文件范围  [AUTO-TRANSLATED:aa51fd28]
         // Set file range
         fileBody->setRange(iRangeStart, iRangeEnd - iRangeStart + 1);

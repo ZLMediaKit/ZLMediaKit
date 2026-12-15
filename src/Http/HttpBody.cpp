@@ -230,7 +230,8 @@ HttpFileBody::HttpFileBody(const string &file_path, bool use_mmap) {
 }
 
 void HttpFileBody::setRange(uint64_t offset, uint64_t max_size) {
-    CHECK((int64_t)offset <= _read_to && (int64_t)(max_size + offset) <= _read_to);
+    // 用减法校验，避免 offset + max_size 无符号回绕后通过 CHECK
+    CHECK(_read_to >= 0 && offset <= (uint64_t)_read_to && max_size <= (uint64_t)_read_to - offset);
     _read_to = max_size + offset;
     _file_offset = offset;
     if (_fp && !_map_addr) {
@@ -275,7 +276,12 @@ int64_t HttpFileBody::remainSize() {
 }
 
 Buffer::Ptr HttpFileBody::readData(size_t size) {
-    size = (size_t)(MIN(remainSize(), (int64_t)size));
+    auto remain = remainSize();
+    if (remain <= 0) {
+        // 剩余字节数非法(例如文件打开失败)，不再继续读取，防止转成 size_t 后下溢
+        return nullptr;
+    }
+    size = (size_t)MIN(remain, (int64_t)size);
     if (!size) {
         // 没有剩余字节了  [AUTO-TRANSLATED:7bbaa343]
         // No remaining bytes
