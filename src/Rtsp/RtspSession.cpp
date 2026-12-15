@@ -342,14 +342,35 @@ void RtspSession::emitOnPlay(){
         if (!strong_self) {
             return;
         }
+        if (!strong_self->_on_play_pending) {
+            //无在途鉴权，忽略重复回调或多个监听者重复返回的结果
+            return;
+        }
+        //鉴权结束，清除在途标志
+        strong_self->_on_play_pending = false;
         if (!err.empty()) {
             //播放url鉴权失败
             strong_self->sendRtspResponse("401 Unauthorized", {"Content-Type", "text/plain"}, err);
             strong_self->shutdown(SockException(Err_shutdown, StrPrinter << "401 Unauthorized:" << err));
             return;
         }
+        //鉴权通过后才置位，防止异步鉴权在途时被后续请求复用
+        strong_self->_emit_on_play = true;
         strong_self->onAuthSuccess();
     };
+
+    if (_emit_on_play) {
+        //已鉴权通过，直接放行
+        onAuthSuccess();
+        return;
+    }
+    if (_on_play_pending) {
+        //on_play鉴权在途，忽略重复请求，避免绕过异步鉴权结果
+        //此处绝不能执行onRes("")，否则等同于默认放行
+        DebugP(this) << "on_play authentication in progress, ignore duplicate request";
+        return;
+    }
+    _on_play_pending = true;
 
     Broadcast::AuthInvoker invoker = [weak_self, onRes](const string &err) {
         auto strong_self = weak_self.lock();
@@ -362,13 +383,11 @@ void RtspSession::emitOnPlay(){
     };
 
     //广播通用播放url鉴权事件
-    auto flag = _emit_on_play ? false : NOTICE_EMIT(BroadcastMediaPlayedArgs, Broadcast::kBroadcastMediaPlayed, _media_info, invoker, *this);
+    auto flag = NOTICE_EMIT(BroadcastMediaPlayedArgs, Broadcast::kBroadcastMediaPlayed, _media_info, invoker, *this);
     if (!flag) {
         //该事件无人监听,默认不鉴权
         onRes("");
     }
-    //已经鉴权过了
-    _emit_on_play = true;
 }
 
 void RtspSession::handleReq_Describe(const Parser &parser) {
