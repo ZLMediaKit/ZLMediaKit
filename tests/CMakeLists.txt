@@ -43,6 +43,7 @@ set(GATING_TESTS
   test_av1_rtmp
   test_amf
   test_hls_cookie_data
+  test_http_cookie_path_bounds
   test_media_source_tracks
   test_rtcp_xr_bounds
   test_rtmp_audio_bounds
