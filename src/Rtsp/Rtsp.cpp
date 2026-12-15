@@ -12,6 +12,7 @@
 #include <cinttypes>
 #include <random>
 #include "Rtsp.h"
+#include "Rtsp/RtpReceiver.h"
 #include "Network/Socket.h"
 #include "Common/Parser.h"
 #include "Common/config.h"
@@ -583,6 +584,15 @@ size_t RtpHeader::getCsrcSize() const {
     return csrc << 2;
 }
 
+void RtpHeader::checkRtpHeaderSize(size_t rtp_size) const {
+    // 固定头12字节 + csrc列表 + 扩展头4字节(reserved + length)必须都在报文内,
+    // 否则读取getExtSize()中的长度字段会越界
+    auto min_size = RtpPacket::kRtpHeaderSize + getCsrcSize() + (ext ? 4 : 0);
+    if (rtp_size < min_size) {
+        throw RtpTrack::BadRtpException("invalid rtp header size");
+    }
+}
+
 uint8_t *RtpHeader::getCsrcData() {
     if (!csrc) {
         return nullptr;
@@ -642,15 +652,23 @@ size_t RtpHeader::getPaddingSize(size_t rtp_size) const {
 }
 
 ssize_t RtpHeader::getPayloadSize(size_t rtp_size) const {
+    // 头部不完整时禁止读取包内声明的扩展长度，否则getExtSize()会越界读
+    checkRtpHeaderSize(rtp_size);
     auto invalid_size = getPayloadOffset() + getPaddingSize(rtp_size);
     return (ssize_t)rtp_size - invalid_size - RtpPacket::kRtpHeaderSize;
 }
 
 string RtpHeader::dumpString(size_t rtp_size) const {
     _StrPrinter printer;
+    if (rtp_size < RtpPacket::kRtpHeaderSize) {
+        printer << "invalid rtp size:" << rtp_size << "\r\n";
+        return printer;
+    }
+    // 日志打印不应因非法包抛异常中断，这里自行判断头部是否完整
+    auto header_ok = rtp_size >= RtpPacket::kRtpHeaderSize + getCsrcSize() + (ext ? 4 : 0);
     printer << "version:" << (int)version << "\r\n";
     printer << "padding:" << getPaddingSize(rtp_size) << "\r\n";
-    printer << "ext:" << getExtSize() << "\r\n";
+    printer << "ext:" << (header_ok ? getExtSize() : 0) << "\r\n";
     printer << "csrc:" << getCsrcSize() << "\r\n";
     printer << "mark:" << (int)mark << "\r\n";
     printer << "pt:" << (int)pt << "\r\n";
@@ -658,8 +676,8 @@ string RtpHeader::dumpString(size_t rtp_size) const {
     printer << "stamp:" << ntohl(stamp) << "\r\n";
     printer << "ssrc:" << ntohl(ssrc) << "\r\n";
     printer << "rtp size:" << rtp_size << "\r\n";
-    printer << "payload offset:" << getPayloadOffset() << "\r\n";
-    printer << "payload size:" << getPayloadSize(rtp_size) << "\r\n";
+    printer << "payload offset:" << (header_ok ? getPayloadOffset() : (size_t)0) << "\r\n";
+    printer << "payload size:" << (header_ok ? getPayloadSize(rtp_size) : (ssize_t)-1) << "\r\n";
     return printer;
 }
 

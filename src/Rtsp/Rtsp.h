@@ -145,6 +145,10 @@ public:
     std::string dumpString(size_t rtp_size) const;
 
 private:
+    // 校验固定头、csrc列表以及扩展头4字节是否都在报文内，非法时抛BadRtpException
+    // Validate that the fixed header, csrc list and 4-byte extension header fit in the packet;
+    // throw BadRtpException if invalid
+    void checkRtpHeaderSize(size_t rtp_size) const;
     // 返回有效负载偏移量  [AUTO-TRANSLATED:47496d37]
     // Return the valid payload offset
     size_t getPayloadOffset() const;
