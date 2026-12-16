@@ -104,6 +104,24 @@ ssize_t HttpSession::onRecvHeader(const char *header, size_t len) {
 
     _parser.parse(header, len);
     CHECK(_parser.url()[0] == '/');
+
+    // RFC 9112 §6.1/§6.3: 拒绝携带 Transfer-Encoding 的请求。
+    // 服务端不支持 chunked 请求体；若同时携带 Content-Length，按 CL 截取后的
+    // 剩余字节会被 HttpRequestSplitter 当作下一条流水线请求，导致请求走私。
+    // 需遍历所有同名 header，因为 Parser 内部是 multimap，operator[] 仅返回首个值。
+    auto &headers = _parser.getHeader();
+    auto te_range = headers.equal_range("Transfer-Encoding");
+    if (te_range.first != te_range.second) {
+        auto cl_range = headers.equal_range("Content-Length");
+        int code = (cl_range.first != cl_range.second) ? 400 : 501;
+        WarnP(this) << "Reject http request with Transfer-Encoding, code=" << code;
+        sendResponse(code, true);
+        _parser.clear();
+        // 丢弃同一数据包中的剩余字节，防止 goto splitPacket 将其解析为新请求
+        _on_recv_body = [](const char *, size_t) { return true; };
+        return -1;
+    }
+
     _origin = _parser["Origin"];
 
     urlDecode(_parser);
