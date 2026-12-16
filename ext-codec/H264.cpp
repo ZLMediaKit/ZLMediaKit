@@ -493,6 +493,11 @@ void H264Track::setExtraData(const uint8_t *data, size_t bytes) {
 #ifdef ENABLE_MP4
     struct mpeg4_avc_t avc;
     memset(&avc, 0, sizeof(avc));
+    // 第三方转换器把 SPS/PPS 存入固定 sizeof(avc.data) 缓冲区；入口限制输入长度，
+    // 使所有 NALU 净荷之和不可能超过该容量（非法数据由 assert 机制报错断链）。
+    // The third-party converter stores SPS/PPS in a fixed sizeof(avc.data) buffer;
+    // capping input here guarantees the total NALU payload cannot exceed that capacity.
+    CHECK(bytes <= sizeof(avc.data));
     if (mpeg4_avc_decoder_configuration_record_load(data, bytes, &avc) > 0) {
         std::vector<uint8_t> config(bytes * 2);
         int size = mpeg4_avc_to_nalu(&avc, config.data(), bytes * 2);
