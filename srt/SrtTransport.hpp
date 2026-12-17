@@ -35,7 +35,7 @@ public:
     SrtTransport(const EventPoller::Ptr &poller);
     virtual ~SrtTransport();
     const EventPoller::Ptr &getPoller() const;
-    void setSession(Session::Ptr session);
+    bool setSession(Session::Ptr session);
     const Session::Ptr &getSession() const;
 
     /**
@@ -68,7 +68,9 @@ private:
     void registerSelf();
     void registerSelfHandshake();
 
+#if 0
     void switchToOtherTransport(uint8_t *buf, int len, uint32_t socketid, struct sockaddr_storage *addr);
+#endif
 
     void handleHandshake(uint8_t *buf, int len, struct sockaddr_storage *addr);
     void handleHandshakeInduction(HandshakePacket &pkt, struct sockaddr_storage *addr);

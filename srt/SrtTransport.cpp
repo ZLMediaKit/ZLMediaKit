@@ -48,20 +48,21 @@ const EventPoller::Ptr &SrtTransport::getPoller() const {
     return _poller;
 }
 
-void SrtTransport::setSession(Session::Ptr session) {
-    _history_sessions.emplace(session.get(), session);
+bool SrtTransport::setSession(Session::Ptr session) {
     if (_selected_session) {
-        InfoL << "srt network changed: " << _selected_session->get_peer_ip() << ":"
-              << _selected_session->get_peer_port() << " -> " << session->get_peer_ip() << ":"
-              << session->get_peer_port() << ", id:" << _selected_session->getIdentifier();
+        WarnL << "reject srt session migration, id:" << _selected_session->getIdentifier();
+        return false;
     }
-    _selected_session = session;
+    _history_sessions.emplace(session.get(), session);
+    _selected_session = std::move(session);
+    return true;
 }
 
 const Session::Ptr &SrtTransport::getSession() const {
     return _selected_session;
 }
 
+#if 0
 void SrtTransport::switchToOtherTransport(uint8_t *buf, int len, uint32_t socketid, struct sockaddr_storage *addr) {
     BufferRaw::Ptr tmp = BufferRaw::create();
     struct sockaddr_storage tmp_addr = *addr;
@@ -73,6 +74,7 @@ void SrtTransport::switchToOtherTransport(uint8_t *buf, int len, uint32_t socket
         });
     }
 }
+#endif
 
 void SrtTransport::createTimerForCheckAlive(){
     std::weak_ptr<SrtTransport> weak_self = std::static_pointer_cast<SrtTransport>(shared_from_this());
@@ -130,17 +132,25 @@ void SrtTransport::inputSockData(uint8_t *buf, int len, struct sockaddr_storage 
             handleDataPacket(buf, len, addr);
             checkAndSendAckNak();
         } else {
+#if 0
             WarnL<<"DataPacket switch to other transport: "<<socketId;
             switchToOtherTransport(buf, len, socketId, addr);
+#else
+            WarnL << "ignore srt data packet with unexpected socket id: " << socketId;
+            return;
+#endif
         }
     } else {
         if (ControlPacket::isControlPacket(buf, len)) {
             uint32_t socketId = ControlPacket::getSocketID(buf, len);
             uint16_t type = ControlPacket::getControlType(buf, len);
             if (type != ControlPacket::HANDSHAKE && socketId != _socket_id && _socket_id != 0) {
-                // socket id not same
+#if 0
                 WarnL<<"ControlPacket: "<< (int)type <<" switch to other transport: "<<socketId;
                 switchToOtherTransport(buf, len, socketId, addr);
+#else
+                WarnL << "ignore srt control packet with unexpected socket id: " << socketId;
+#endif
                 return;
             }
 
