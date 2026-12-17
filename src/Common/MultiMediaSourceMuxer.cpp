@@ -238,6 +238,7 @@ MultiMediaSourceMuxer::MultiMediaSourceMuxer(const MediaTuple& tuple, float dur_
         // Support replacing stream_id in on_publish hook
         _tuple.stream = option.stream_replace;
     }
+    _tuple.check();
     _poller = EventPollerPool::Instance().getPoller();
     _create_in_poller = _poller->isCurrentThread();
     _option = option;

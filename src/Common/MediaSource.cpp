@@ -81,6 +81,7 @@ MediaSource::MediaSource(const string &schema, const MediaTuple& tuple): _tuple(
     if (!enableVhost || _tuple.vhost.empty()) {
         _tuple.vhost = DEFAULT_VHOST;
     }
+    _tuple.check();
     _schema = schema;
     _create_stamp = time(NULL);
 }
