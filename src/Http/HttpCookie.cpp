@@ -31,6 +31,9 @@ void HttpCookie::setHost(const string &host) {
 
 // from https://gmbabar.wordpress.com/2010/12/01/mktime-slow-use-custom-function/#comment-58
 static time_t time_to_epoch(const struct tm *ltm, int utcdiff) {
+    if (!ltm || ltm->tm_mon < 0 || ltm->tm_mon >= 12) {
+        return 0;
+    }
     const int mon_days[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     long tyears, tdays, leaps, utc_hrs;
     int i;
@@ -52,8 +55,10 @@ static time_t time_to_epoch(const struct tm *ltm, int utcdiff) {
 }
 
 static time_t timeStrToInt(const string &date) {
-    struct tm tt;
-    strptime(date.data(), "%a, %b %d %Y %H:%M:%S %Z", &tt);
+    struct tm tt{};
+    if (!strptime(date.data(), "%a, %b %d %Y %H:%M:%S %Z", &tt)) {
+        return 0;
+    }
     // mktime内部有使用互斥锁，非常影响性能  [AUTO-TRANSLATED:b3270635]
     // mktime uses mutex internally, which significantly affects performance
     return time_to_epoch(&tt, getGMTOff() / 3600); // mktime(&tt);
