@@ -259,7 +259,12 @@ bool VP9RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     // InfoL << rtp->dumpString() << "\n" << info.dump();
     bool start = info.beginningOfLayerFrame;
     if (start) {
+        if (!_frame_drop) {
+            // 上一帧尚未结束又收到起始包,按丢帧处理
+            _gop_dropped = true;
+        }
         _frame->_pts = stamp;
+        _fu_rtp_stamp = rtp->getStamp();
         _frame->_buffer.clear();
         _frame_drop = false;
     }
@@ -269,14 +274,24 @@ bool VP9RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         return false;
     }
 
-    if (!start && seq != (uint16_t)(_last_seq + 1)) {
-        // 中间的或末尾的rtp包，其seq必须连续，否则说明rtp丢包，那么该帧不完整，必须得丢弃
+    if (!start && (seq != (uint16_t)(_last_seq + 1) || rtp->getStamp() != _fu_rtp_stamp)) {
+        // 续包必须seq连续且RTP时间戳与起始包一致,否则该帧不完整
         _frame_drop = true;
+        _gop_dropped = true;
+        _frame->_buffer.clear();
+        return false;
+    }
+
+    auto payload_len = (size_t) (payload_size - offset);
+    if (payload_len > kMaxRtpReassemblySize || _frame->_buffer.size() > kMaxRtpReassemblySize - payload_len) {
+        WarnL << "VP9 frame buffer exceeded max size limit, dropping incomplete frame";
+        _frame_drop = true;
+        _gop_dropped = true;
         _frame->_buffer.clear();
         return false;
     }
     // Append data
-    _frame->_buffer.append((char *)payload + offset, payload_size - offset);
+    _frame->_buffer.append((char *)payload + offset, payload_len);
     if (info.endingOfLayerFrame) { // rtp->getHeader()->mark
         // 确保下一个包必须是beginningOfLayerFrame
         _frame_drop = true;

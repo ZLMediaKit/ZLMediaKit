@@ -530,6 +530,11 @@ bool AV1RtpDecoder::processPayload(const AggregationHeader& agg_header,
                 WarnL << "Unexpected fragment continuation in AV1 RTP packet";
                 return false;
             }
+            if (element_bytes.size() > kMaxRtpReassemblySize ||
+                _fragment_buffer.size() > kMaxRtpReassemblySize - element_bytes.size()) {
+                WarnL << "AV1 fragment buffer exceeded max size limit, dropping incomplete frame";
+                return false;
+            }
             _fragment_buffer.insert(_fragment_buffer.end(), element_bytes.begin(), element_bytes.end());
         } else {
             if (_assembling_fragment && !_fragment_buffer.empty()) {
@@ -565,6 +570,17 @@ bool AV1RtpDecoder::processPayload(const AggregationHeader& agg_header,
 bool AV1RtpDecoder::emitObu(const uint8_t* data, size_t size) {
     if (size == 0) {
         return true;
+    }
+
+    auto check_append = [&](size_t append) {
+        if (append > kMaxRtpReassemblySize || _frame->_buffer.size() > kMaxRtpReassemblySize - append) {
+            WarnL << "AV1 frame buffer exceeded max size limit, dropping incomplete frame";
+            return false;
+        }
+        return true;
+    };
+    if (!check_append(size)) {
+        return false;
     }
 
     uint8_t obu_header = data[0];
@@ -627,6 +643,9 @@ bool AV1RtpDecoder::emitObu(const uint8_t* data, size_t size) {
         uint64_t payload_size = size - header_size;
         uint8_t size_bytes[8];
         size_t size_len = writeLeb128(payload_size, size_bytes);
+        if (!check_append(size + size_len)) {
+            return false;
+        }
         _frame->_buffer.append((char*)size_bytes, size_len);
 
         // 拷贝payload数据

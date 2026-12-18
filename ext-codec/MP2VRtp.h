@@ -55,6 +55,7 @@ private:
     bool _gop_dropped = true;
     bool _drop_flag = false;
     uint16_t _last_seq = 0;
+    uint32_t _frame_rtp_stamp = 0;
     uint8_t _picture_type = 0;
     MP2VFrame::Ptr _frame;
     DtsGenerator _dts_generator;
