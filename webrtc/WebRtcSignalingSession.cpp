@@ -84,8 +84,23 @@ void WebRtcSignalingSession::onRecv(const Buffer::Ptr &buffer) {
 
 void WebRtcSignalingSession::onError(const SockException &err) {
     WarnL << "room_id: " << _room_id;
-    notifyByeIndication();
-    s_rooms.erase(_room_id);
+    clearRegistration();
+}
+
+void WebRtcSignalingSession::clearRegistration() {
+    if (!_room_id.empty()) {
+        // 通知对端后再释放本会话持有的所有注册状态
+        notifyByeIndication();
+        s_rooms.erase(_room_id, this);
+    }
+    _room_id.clear();
+    _tours.clear();
+    _guests.clear();
+}
+
+bool WebRtcSignalingSession::isTourRegistered(const std::string &guest_id, const std::string &room_id) const {
+    auto it = _tours.find(guest_id);
+    return it != _tours.end() && it->second == room_id;
 }
 
 void WebRtcSignalingSession::onManager() {
@@ -98,6 +113,12 @@ void WebRtcSignalingSession::handleRegisterRequest(SIGNALING_MSG_ARGS) {
     std::string room_id;
     Json::Value body;
     body[METHOD_KEY] = METHOD_VALUE_REGISTER;
+
+    if (!_room_id.empty()) {
+        // 同一连接重复注册会遗留旧 room_id 映射，先拒绝
+        body[ROOM_ID_KEY] = getRoomId();
+        return sendRejectResponse(body, allArgs[TRANSACTION_ID_KEY], "already registered");
+    }
 
     // 如果客户端没有提供 room_id，服务端自动分配一个
     if (allArgs[ROOM_ID_KEY].empty()) {
@@ -138,12 +159,8 @@ void WebRtcSignalingSession::handleUnregisterRequest(SIGNALING_MSG_ARGS) {
 
     sendAcceptResponse(body, allArgs[TRANSACTION_ID_KEY]);
 
-    // 同时主动向所有连接的对端会话发送bye
-    notifyByeIndication();
-
-    if (s_rooms.find(_room_id)) {
-        s_rooms.erase(_room_id);
-    }
+    // 通知对端、按所有权释放房间并清空本会话的呼叫状态
+    clearRegistration();
 }
 
 void WebRtcSignalingSession::handleCallRequest(SIGNALING_MSG_ARGS) {
@@ -226,12 +243,17 @@ void WebRtcSignalingSession::handleByeIndication(SIGNALING_MSG_ARGS) {
         session->forwardBye(allArgs);
     } else {
         // 作为主叫方，接受bye
-        auto session = getWebrtcRoomKeeper(allArgs[ROOM_ID_KEY]);
-        if (!session) {
-            WarnL << "room_id: \"" << allArgs[ROOM_ID_KEY] << "\" not register";
+        auto room_id = (std::string)allArgs[ROOM_ID_KEY];
+        if (!isTourRegistered((std::string)guest_id, room_id)) {
+            WarnL << "guest_id: \"" << guest_id << "\" not call room_id: \"" << room_id << "\"";
             return;
         }
-        _tours.erase(guest_id);
+        auto session = getWebrtcRoomKeeper(room_id);
+        if (!session) {
+            WarnL << "room_id: \"" << room_id << "\" not register";
+            return;
+        }
+        _tours.erase((std::string)guest_id);
         session->forwardBye(allArgs);
     }
 }
@@ -254,7 +276,7 @@ void WebRtcSignalingSession::handleCandidateIndication(SIGNALING_MSG_ARGS) {
 void WebRtcSignalingSession::handleOtherMsg(SIGNALING_MSG_ARGS) {
     DebugL;
     if (allArgs[ROOM_ID_KEY] == getRoomId()) {
-        // 作为被叫方,接收bye
+        // 作为被叫方,接收candidate
         auto guest_id = allArgs[GUEST_ID_KEY];
         auto it = _guests.find(guest_id);
         if (it == _guests.end()) {
@@ -269,10 +291,15 @@ void WebRtcSignalingSession::handleOtherMsg(SIGNALING_MSG_ARGS) {
 
         session->forwardPacket(allArgs);
     } else {
-        // 作为主叫方，接受bye
-        auto session = getWebrtcRoomKeeper(allArgs[ROOM_ID_KEY]);
+        // 作为主叫方，接收candidate
+        auto room_id = (std::string)allArgs[ROOM_ID_KEY];
+        if (!isTourRegistered((std::string)allArgs[GUEST_ID_KEY], room_id)) {
+            WarnL << "guest_id: \"" << allArgs[GUEST_ID_KEY] << "\" not call room_id: \"" << room_id << "\"";
+            return;
+        }
+        auto session = getWebrtcRoomKeeper(room_id);
         if (!session) {
-            WarnL << "room_id: \"" << allArgs[ROOM_ID_KEY] << "\" not register";
+            WarnL << "room_id: \"" << room_id << "\" not register";
             return;
         }
         session->forwardPacket(allArgs);
