@@ -266,7 +266,9 @@ bool HlsPlayer::onParsed(bool is_m3u8_inner, int64_t sequence, const map<int, ts
         // This is the m3u8 list, we play the highest definition sub-hls
         // This is the m3u8 list, we play the highest quality sub-hls
         if (ts_map.empty()) {
-            throw invalid_argument("empty sub hls list:" + getUrl());
+            _parse_err_msg = "empty sub hls list:" + getUrl();
+            WarnL << _parse_err_msg;
+            return false;
         }
         // RFC 8216 Section 4.3.4.2: 主播放列表中的 URI 必须指向媒体播放列表，
         // 不允许再次指向主播放列表。已经在跟随主播放列表时拒绝第二层嵌套，

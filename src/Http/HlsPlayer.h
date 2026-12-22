@@ -145,9 +145,15 @@ private:
     // sequence number for live playlist refresh timing.
     bool _playlist_reload_changed = true;
     // RFC 8216 Section 4.3.4.2: master playlist URIs must resolve to media
-    // playlists. Tracks how many master redirects were followed so nested or
-    // cyclic master playlists cannot spin in a zero-delay fetch loop.
+    // playlists. Only one master -> media hop is allowed; the depth stays at 1
+    // after following a master, so nested or cyclic masters (including a media
+    // playlist that later turns back into a master on refresh) are rejected
+    // instead of spinning in a zero-delay fetch loop.
     int _master_depth = 0;
+    // 解析失败原因，由 onParsed() 写入、onResponseCompleted() 读取，
+    // 避免异常从 parse()/onResponseCompleted() 穿透到网络回调。
+    // Parse failure reason written by onParsed() and read by onResponseCompleted()
+    // so exceptions do not escape parse()/onResponseCompleted() into network callbacks.
     std::string _parse_err_msg;
 
 protected:
