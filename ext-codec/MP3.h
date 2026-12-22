@@ -24,9 +24,12 @@ public:
     using Ptr = std::shared_ptr<MP3Track>;
     MP3Track(int sample_rate, int channels) : AudioTrackImp(CodecMP3,sample_rate,channels,16){}
 
+    bool inputFrame(const Frame::Ptr &frame) override;
+
 private:
     Sdp::Ptr getSdp(uint8_t payload_type) const override;
     Track::Ptr clone() const override;
+    bool _header_parsed = false;
 };
 
 }//namespace mediakit
