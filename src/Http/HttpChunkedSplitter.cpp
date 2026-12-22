@@ -61,7 +61,7 @@ ssize_t HttpChunkedSplitter::onRecvHeader(const char *data, size_t len) {
     auto max_cache = maxCacheSize();
     CHECK(max_cache > 2, "invalid max cache size");
     size_t max_chunk_size = max_cache - 2;
-    auto ssize_max = static_cast<size_t>(std::numeric_limits<ssize_t>::max());
+    auto ssize_max = static_cast<size_t>((std::numeric_limits<ssize_t>::max)());
     if (max_chunk_size > ssize_max - 2) {
         max_chunk_size = ssize_max - 2;
     }
