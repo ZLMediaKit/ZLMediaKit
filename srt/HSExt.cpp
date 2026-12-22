@@ -186,6 +186,10 @@ bool KeyMaterial::loadFromData(uint8_t *buf, size_t len) {
     _klen = *ptr *4;
     ptr += 1;
 
+    if (_slen != 16 || (_klen != 16 && _klen != 24 && _klen != 32)) {
+        return false;
+    }
+
     size_t wrapped_key_len = 8 + sek_num * _klen;
     size_t variable_width = _slen + wrapped_key_len;
     if (len < variable_width + 16) {

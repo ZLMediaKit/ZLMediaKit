@@ -616,8 +616,14 @@ void SrtTransport::handleKeyMaterialReqPacket(uint8_t *buf, int len, struct sock
     }
 
     KeyMaterialPacket::Ptr pkt = std::make_shared<KeyMaterialPacket>();
-    pkt->loadFromData(buf, len);
-    _crypto->loadFromKeyMaterial(pkt);
+    if (!pkt->loadFromData(buf, len)) {
+        WarnL << "malformed KMREQ packet, ignore";
+        return;
+    }
+    if (!_crypto->loadFromKeyMaterial(pkt)) {
+        WarnL << "invalid KMREQ key material, ignore";
+        return;
+    }
 
     //rsp
     pkt->sub_type = SRT::HSExt::SRT_CMD_KMRSP;

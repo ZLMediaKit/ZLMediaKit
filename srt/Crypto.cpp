@@ -1,4 +1,5 @@
 ﻿#include <atomic>
+#include <stdexcept>
 #include "Util/MD5.h"
 #include "Util/logger.h"
 
@@ -17,21 +18,21 @@ namespace SRT {
 #if defined(ENABLE_OPENSSL)
 inline const EVP_CIPHER* aes_key_len_mapping_wrap_cipher(int key_len) {
     switch (key_len) {
+        case 128/8: return EVP_aes_128_wrap();
         case 192/8: return EVP_aes_192_wrap();
         case 256/8: return EVP_aes_256_wrap();
-        case 128/8:
         default:
-            return EVP_aes_128_wrap();
+            return nullptr;
     }
 }
 
 inline const EVP_CIPHER* aes_key_len_mapping_ctr_cipher(int key_len) {
     switch (key_len) {
+        case 128/8: return EVP_aes_128_ctr();
         case 192/8: return EVP_aes_192_ctr();
         case 256/8: return EVP_aes_256_ctr();
-        case 128/8:
         default:
-            return EVP_aes_128_ctr();
+            return nullptr;
     }
 }
 #endif
@@ -60,7 +61,12 @@ static bool aes_wrap(const uint8_t* in, int in_len, uint8_t* out, int* outLen, u
         }
         EVP_CIPHER_CTX_set_flags(ctx, EVP_CIPHER_CTX_FLAG_WRAP_ALLOW);
 
-        if (1 != EVP_EncryptInit_ex(ctx, aes_key_len_mapping_wrap_cipher(key_len), NULL, key, NULL)) {
+        const EVP_CIPHER* cipher = aes_key_len_mapping_wrap_cipher(key_len);
+        if (!cipher) {
+            WarnL << "unsupported wrap key_len: " << key_len;
+            break;
+        }
+        if (1 != EVP_EncryptInit_ex(ctx, cipher, NULL, key, NULL)) {
             WarnL << "EVP_EncryptInit_ex fail";
             break;
         }
@@ -115,7 +121,12 @@ static bool aes_unwrap(const uint8_t* in, int in_len, uint8_t* out, int* outLen,
         }
         EVP_CIPHER_CTX_set_flags(ctx, EVP_CIPHER_CTX_FLAG_WRAP_ALLOW);
 
-        if (1 != EVP_DecryptInit_ex(ctx, aes_key_len_mapping_wrap_cipher(key_len), NULL, key, NULL)) {
+        const EVP_CIPHER* cipher = aes_key_len_mapping_wrap_cipher(key_len);
+        if (!cipher) {
+            WarnL << "unsupported unwrap key_len: " << key_len;
+            break;
+        }
+        if (1 != EVP_DecryptInit_ex(ctx, cipher, NULL, key, NULL)) {
             WarnL << "EVP_DecryptInit_ex fail";
             break;
         }
@@ -176,7 +187,12 @@ static bool aes_ctr_encrypt(const uint8_t* in, int in_len, uint8_t* out, int* ou
             break;
         }
 
-        if (1 != EVP_EncryptInit_ex(ctx, aes_key_len_mapping_ctr_cipher(key_len), NULL, key, iv)) {
+        const EVP_CIPHER* cipher = aes_key_len_mapping_ctr_cipher(key_len);
+        if (!cipher) {
+            WarnL << "unsupported ctr encrypt key_len: " << key_len;
+            break;
+        }
+        if (1 != EVP_EncryptInit_ex(ctx, cipher, NULL, key, iv)) {
             WarnL << "EVP_EncryptInit_ex fail";
             break;
         }
@@ -232,7 +248,12 @@ static bool aes_ctr_decrypt(const uint8_t* in, int in_len, uint8_t* out, int* ou
             break;
         }
 
-        if (1 != EVP_DecryptInit_ex(ctx, aes_key_len_mapping_ctr_cipher(key_len), NULL, key, iv)) {
+        const EVP_CIPHER* cipher = aes_key_len_mapping_ctr_cipher(key_len);
+        if (!cipher) {
+            WarnL << "unsupported ctr decrypt key_len: " << key_len;
+            break;
+        }
+        if (1 != EVP_DecryptInit_ex(ctx, cipher, NULL, key, iv)) {
             WarnL << "EVP_DecryptInit_ex fail";
             break;
         }
@@ -278,7 +299,9 @@ CryptoContext::CryptoContext(const std::string& passparase, uint8_t kk, KeyMater
 void CryptoContext::refresh() {
     if (_salt.empty()) {
         _salt = makeRandStr(_slen, false);
-        generateKEK();
+        if (!generateKEK()) {
+            throw std::runtime_error("generateKEK fail");
+        }
     }
 
     _sek = makeRandStr(_klen, false);
@@ -298,12 +321,20 @@ std::string CryptoContext::generateWarppedKey() {
 }
 
 void CryptoContext::loadFromKeyMaterial(KeyMaterial::Ptr packet) {
+    if (!packet || packet->_slen != 16 || packet->_salt.size() != packet->_slen) {
+        throw std::invalid_argument("invalid srt key material salt length");
+    }
+    if (packet->_klen != 16 && packet->_klen != 24 && packet->_klen != 32) {
+        throw std::invalid_argument("invalid srt key material key length");
+    }
 
     _slen = packet->_slen;
     _klen = packet->_klen;
     _salt = packet->_salt;
 
-    generateKEK();
+    if (!generateKEK()) {
+        throw std::runtime_error("generateKEK fail");
+    }
 
     auto warpped_key = packet->_warpped_key;
     BufferLikeString sek;
@@ -316,12 +347,18 @@ void CryptoContext::loadFromKeyMaterial(KeyMaterial::Ptr packet) {
 
     sek.resize(size);
     if (packet->_kk == KeyMaterial::KEY_BASED_ENCRYPTION_BOTH_SEK) {
+        if (sek.size() < _klen * 2) {
+            throw std::runtime_error("unwrapped BOTH_SEK length too short");
+        }
         if (_kk == KeyMaterial::KEY_BASED_ENCRYPTION_EVEN_SEK) {
-            _sek = sek.substr(0, _slen);
+            _sek = sek.substr(0, _klen);
         } else {
-            _sek = sek.substr(_slen, _slen);
+            _sek = sek.substr(_klen, _klen);
         }
     } else {
+        if (sek.size() != _klen) {
+            throw std::runtime_error("unwrapped SEK length mismatch");
+        }
         _sek = sek;
     }
     return;
@@ -333,6 +370,9 @@ bool CryptoContext::generateKEK() {
         Salt = PRNG(128)
         KEK  = PBKDF2(passphrase, LSB(64,Salt), Iter, KLen)
     **/
+    if (_slen != 16 || _salt.size() < _slen || (_klen != 16 && _klen != 24 && _klen != 32)) {
+        return false;
+    }
     _kek.resize(_klen);
 #if defined(ENABLE_OPENSSL)
     if (PKCS5_PBKDF2_HMAC(_passparase.data(), _passparase.length(), (uint8_t*)_salt.data() + _slen - 64/8, 64 /8, _iter, EVP_sha1(), _klen, (uint8_t*)_kek.data()) != 1) {
@@ -449,6 +489,9 @@ KeyMaterialPacket::Ptr Crypto::takeAwayAnnouncePacket() {
 }
 
 bool Crypto::loadFromKeyMaterial(KeyMaterial::Ptr packet) {
+    if (!packet) {
+        return false;
+    }
     try {
         if (packet->_kk == KeyMaterial::KEY_BASED_ENCRYPTION_EVEN_SEK) {
             _ctx_pair[0] = createCtx(packet->_cipher, _passparase, packet->_kk, packet);
@@ -457,6 +500,9 @@ bool Crypto::loadFromKeyMaterial(KeyMaterial::Ptr packet) {
         } else if (packet->_kk == KeyMaterial::KEY_BASED_ENCRYPTION_BOTH_SEK) {
             _ctx_pair[0] = createCtx(packet->_cipher, _passparase, KeyMaterial::KEY_BASED_ENCRYPTION_EVEN_SEK, packet);
             _ctx_pair[1] = createCtx(packet->_cipher, _passparase, KeyMaterial::KEY_BASED_ENCRYPTION_ODD_SEK, packet);
+        } else {
+            WarnL << "reject invalid or unencrypted srt key material kk: " << (int)packet->_kk;
+            return false;
         }
     } catch (std::exception &ex) {
         WarnL << ex.what();
@@ -487,9 +533,8 @@ BufferLikeString::Ptr Crypto::encrypt(DataPacket::Ptr pkt, const char *buf, int 
 BufferLikeString::Ptr Crypto::decrypt(DataPacket::Ptr pkt, const char *buf, int len) {
     CryptoContext::Ptr _ctx;
     if (pkt->KK == KeyMaterial::KEY_BASED_ENCRYPTION_NO_SEK) {
-        auto payload = std::make_shared<BufferLikeString>();
-        payload->assign(buf, len);
-        return payload;
+        WarnL << "reject unencrypted srt data packet on encrypted session";
+        return nullptr;
     } else if (pkt->KK == KeyMaterial::KEY_BASED_ENCRYPTION_EVEN_SEK) {
         _ctx = _ctx_pair[0];
     } else if (pkt->KK == KeyMaterial::KEY_BASED_ENCRYPTION_ODD_SEK) {
