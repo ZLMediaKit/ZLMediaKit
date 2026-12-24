@@ -11,6 +11,7 @@
 #ifndef ZLMEDIAKIT_RTPCODEC_H
 #define ZLMEDIAKIT_RTPCODEC_H
 
+#include <limits>
 #include <memory>
 #include "Extension/Frame.h"
 #include "Util/RingBuffer.h"
@@ -71,6 +72,14 @@ public:
     RtpInfo(uint32_t ssrc, size_t mtu_size, uint32_t sample_rate, uint8_t pt, uint8_t interleaved, int track_index) {
         if (ssrc == 0) {
             ssrc = ((uint64_t) this) & 0xFFFFFFFF;
+        }
+        // Clamp MTU so getMaxSize() never underflows or exceeds the 16-bit RTSP interleaved length field.
+        static constexpr size_t kMinMtuSize = RtpPacket::kRtpHeaderSize + 16;
+        static constexpr size_t kMaxMtuSize = (std::numeric_limits<uint16_t>::max)();
+        if (mtu_size < kMinMtuSize) {
+            mtu_size = kMinMtuSize;
+        } else if (mtu_size > kMaxMtuSize) {
+            mtu_size = kMaxMtuSize;
         }
         _pt = pt;
         _ssrc = ssrc;
