@@ -80,7 +80,7 @@ API_EXPORT void API_CALL mk_proxy_player_update(mk_proxy_player ctx, const char 
         args = *((mINI *) ini);
         has_args = true;
     }
-    obj->getPoller()->async([obj, url_str, args, has_args]() {
+    obj->getPoller()->async([obj, url_str, args, has_args]() mutable {
         if (!has_args) {
             // 未提供新选项时保留现有配置，避免 update 的清空语义丢弃已设置的选项
             // Keep the proxy's current options when no new option set is given,
