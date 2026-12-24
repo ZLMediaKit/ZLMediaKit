@@ -73,9 +73,10 @@ public:
         if (ssrc == 0) {
             ssrc = ((uint64_t) this) & 0xFFFFFFFF;
         }
-        // Clamp MTU so getMaxSize() never underflows (including worst-case 272-byte
-        // RFC 2435 JPEG header with 4 qtables + DRI) or exceeds the 16-bit RTSP length field.
-        static constexpr size_t kMinMtuSize = RtpPacket::kRtpHeaderSize + 288;
+        // Clamp MTU so getMaxSize() never underflows common codec headers
+        // or exceeds the 16-bit RTSP interleaved length field, while staying
+        // <= 200 so 188-byte TS RTP alignment is preserved.
+        static constexpr size_t kMinMtuSize = RtpPacket::kRtpHeaderSize + 16;
         static constexpr size_t kMaxMtuSize = (std::numeric_limits<uint16_t>::max)();
         if (mtu_size < kMinMtuSize) {
             mtu_size = kMinMtuSize;

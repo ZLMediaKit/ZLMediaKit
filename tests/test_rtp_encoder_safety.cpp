@@ -24,7 +24,9 @@
 #include <vector>
 
 #include "Common/config.h"
+#include "Rtp/PSEncoder.h"
 #include "Rtsp/RtpCodec.h"
+#include "Util/NoticeCenter.h"
 #include "Util/RingBuffer.h"
 #include "ext-codec/H264.h"
 #include "ext-codec/H264Rtp.h"
@@ -91,8 +93,8 @@ void testMakeRtpBounds() {
 void testMtuClamping() {
     RtpInfo tiny_zero(0x1234, 0, 90000, 96, 0, 0);
     RtpInfo tiny_small(0x1234, 8, 90000, 96, 0, 0);
-    require(tiny_zero.getMaxSize() >= 288, "mtu=0 must clamp above max JPEG RTP header size");
-    require(tiny_small.getMaxSize() >= 288, "mtu=8 must clamp above max JPEG RTP header size");
+    require(tiny_zero.getMaxSize() >= 16, "mtu=0 must not underflow getMaxSize");
+    require(tiny_small.getMaxSize() >= 16, "mtu=8 must not underflow getMaxSize");
 
     RtpInfo huge(0x1234, 100000, 90000, 96, 0, 0);
     constexpr size_t kMaxPayload = (std::numeric_limits<uint16_t>::max)() - RtpPacket::kRtpHeaderSize;
@@ -144,7 +146,7 @@ void testJpegMinMtuSafety() {
 
     auto frame = std::make_shared<FrameFromPtr>(CodecJPEG, &jpeg[0], jpeg.size(), 1000, 1000, 0);
 
-    for (size_t mtu : {size_t(0), size_t(8)}) {
+    for (size_t mtu : {size_t(0), size_t(8), size_t(200)}) {
         JPEGRtpEncoder encoder;
         encoder.setRtpInfo(0x2233, mtu, 90000, 26);
         size_t pkt_count = 0;
@@ -155,9 +157,68 @@ void testJpegMinMtuSafety() {
         }));
         encoder.setRtpRing(ring);
         encoder.inputFrame(frame);
-        require(pkt_count >= 1, "JPEG encoder should safely emit packets under clamped small MTU");
+        require(pkt_count == 0, "JPEG encoder must reject MTU smaller than JPEG RTP header");
+    }
+
+    {
+        JPEGRtpEncoder encoder;
+        encoder.setRtpInfo(0x2233, 300, 90000, 26);
+        size_t pkt_count = 0;
+        auto ring = std::make_shared<RtpRing::RingType>();
+        ring->setDelegate(std::make_shared<CallbackRingDelegate>([&](RtpPacket::Ptr rtp, bool) {
+            require(rtp != nullptr, "null JPEG RTP packet");
+            ++pkt_count;
+        }));
+        encoder.setRtpRing(ring);
+        encoder.inputFrame(frame);
+        require(pkt_count >= 1, "JPEG encoder should emit packets when MTU fits JPEG RTP header");
     }
 }
+
+#if defined(ENABLE_RTPPROXY)
+class TestTsRtpEncoder : public PSEncoderImp {
+public:
+    using PSEncoderImp::onWrite;
+    TestTsRtpEncoder() : PSEncoderImp(0x3344, 33, false) {}
+
+    std::vector<size_t> payload_sizes;
+
+protected:
+    void onRTP(Buffer::Ptr buf, bool) override {
+        auto rtp = std::static_pointer_cast<RtpPacket>(buf);
+        require(rtp != nullptr, "null TS RTP packet");
+        payload_sizes.push_back(rtp->getPayloadSize());
+    }
+};
+
+void testTsMtuAlignment() {
+    auto set_mtu = [](uint32_t mtu) {
+        mINI::Instance()[Rtp::kVideoMtuSize] = mtu;
+        NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
+    };
+
+    for (uint32_t mtu : {uint32_t(8), uint32_t(200), uint32_t(300)}) {
+        set_mtu(mtu);
+        TestTsRtpEncoder enc;
+        auto ts_buf = std::make_shared<BufferString>(std::string(188 * 2, '\x47'));
+        enc.onWrite(ts_buf, 1000, true);
+        require(enc.payload_sizes.size() == 2 && enc.payload_sizes[0] == 188 && enc.payload_sizes[1] == 188,
+                "TS RTP payload must stay 188-byte aligned for small/200/300 MTUs");
+    }
+
+    {
+        set_mtu(70000);
+        TestTsRtpEncoder enc;
+        constexpr size_t kMaxTsPayload = 65424; // 348 * 188
+        auto ts_buf = std::make_shared<BufferString>(std::string(kMaxTsPayload + 188, '\x47'));
+        enc.onWrite(ts_buf, 2000, true);
+        require(enc.payload_sizes.size() == 2 && enc.payload_sizes[0] == kMaxTsPayload && enc.payload_sizes[1] == 188,
+                "TS RTP payload must clamp to max 188-byte multiple under oversized MTU");
+    }
+
+    set_mtu(1400);
+}
+#endif
 
 template <typename Encoder, typename FrameType>
 void testEncoderExceptionSafety(const char *name, const std::string &nal_header) {
@@ -247,6 +308,9 @@ int main() {
     testMakeRtpBounds();
     testMtuClamping();
     testJpegMinMtuSafety();
+#if defined(ENABLE_RTPPROXY)
+    testTsMtuAlignment();
+#endif
     testEncoderExceptionSafety<H264RtpEncoder, H264FrameNoCacheAble>("H264", std::string(1, '\x41'));
     testEncoderExceptionSafety<H265RtpEncoder, H265FrameNoCacheAble>("H265", std::string("\x02\x01", 2));
     return 0;
