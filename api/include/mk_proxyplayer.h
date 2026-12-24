@@ -144,6 +144,16 @@ API_EXPORT void API_CALL mk_proxy_player_set_option(mk_proxy_player ctx, const c
  */
 API_EXPORT void API_CALL mk_proxy_player_play(mk_proxy_player ctx, const char *url);
 
+// 更新代理播放器的拉流url与配置选项，在下一次(重)播放时生效（包括断线后的自动重试）
+// 本调用内部派发到代理播放器归属的事件线程，可安全地在事件线程之外调用
+// 注意：配置选项会被整体替换（PlayerProxy::update 先清空再合并），ini传NULL时仅更新url
+// Update the pull url and options of a proxy player; takes effect on the next (re)play
+// attempt, including auto-retry after a disconnect. The call is dispatched to the
+// proxy player's owner poller thread, so it is safe to call from any thread.
+// Note: the option set is replaced entirely (PlayerProxy::update clears it before
+// merging); pass NULL to update the url only.
+API_EXPORT void API_CALL mk_proxy_player_update(mk_proxy_player ctx, const char *url, mk_ini ini);
+
 /**
  * MediaSource.close()回调事件
  * 在选择关闭一个关联的MediaSource时，将会最终触发到该回调

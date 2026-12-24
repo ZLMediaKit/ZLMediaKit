@@ -70,6 +70,21 @@ API_EXPORT void API_CALL mk_proxy_player_play(mk_proxy_player ctx, const char *u
     });
 }
 
+API_EXPORT void API_CALL mk_proxy_player_update(mk_proxy_player ctx, const char *url, mk_ini ini) {
+    assert(ctx && url);
+    PlayerProxy::Ptr &obj = *((PlayerProxy::Ptr *) ctx);
+    std::string url_str(url);
+    mINI args;
+    if (ini) {
+        args = *((mINI *) ini);
+    }
+    obj->getPoller()->async([obj, url_str, args]() {
+        // 切换线程再操作  [AUTO-TRANSLATED:b78259f9]
+        // Switch threads and then operate
+        obj->update(url_str, args);
+    });
+}
+
 API_EXPORT void API_CALL mk_proxy_player_set_on_close(mk_proxy_player ctx, on_mk_proxy_player_close cb, void *user_data){
     mk_proxy_player_set_on_close2(ctx, cb, user_data, nullptr);
 }
