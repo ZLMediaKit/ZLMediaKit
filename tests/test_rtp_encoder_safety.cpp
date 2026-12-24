@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
  *
  * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -29,6 +30,7 @@
 #include "ext-codec/H264Rtp.h"
 #include "ext-codec/H265.h"
 #include "ext-codec/H265Rtp.h"
+#include "ext-codec/JPEGRtp.h"
 
 using namespace mediakit;
 using namespace toolkit;
@@ -89,8 +91,8 @@ void testMakeRtpBounds() {
 void testMtuClamping() {
     RtpInfo tiny_zero(0x1234, 0, 90000, 96, 0, 0);
     RtpInfo tiny_small(0x1234, 8, 90000, 96, 0, 0);
-    require(tiny_zero.getMaxSize() >= 16, "mtu=0 must not underflow getMaxSize");
-    require(tiny_small.getMaxSize() >= 16, "mtu=8 must not underflow getMaxSize");
+    require(tiny_zero.getMaxSize() >= 288, "mtu=0 must clamp above max JPEG RTP header size");
+    require(tiny_small.getMaxSize() >= 288, "mtu=8 must clamp above max JPEG RTP header size");
 
     RtpInfo huge(0x1234, 100000, 90000, 96, 0, 0);
     constexpr size_t kMaxPayload = (std::numeric_limits<uint16_t>::max)() - RtpPacket::kRtpHeaderSize;
@@ -119,6 +121,42 @@ void testMtuClamping() {
     require(h264_enc.inputFrame(h264_frame), "H264 encoder should accept oversized frame under clamped MTU");
     h264_enc.flush();
     require(h264_packets >= 2, "70KB H264 frame must fragment into >= 2 RTP packets");
+}
+
+void testJpegMinMtuSafety() {
+    // 构造含 4 张量化表 + DRI 的最坏情况 JPEG 帧（首包 RTP/JPEG 头 272 字节），
+    // 验证 mtu=0 / mtu=8 时不会出现负长度 memcpy 或越界写。
+    std::string jpeg(20, '\x00'); // 20 字节 JFIF 占位头
+    // DQT: 4 张 64 字节量化表，段长 = 2 + 4 * 65 = 262 (0x0106)
+    jpeg.append("\xFF\xDB\x01\x06", 4);
+    for (int t = 0; t < 4; ++t) {
+        jpeg.push_back(static_cast<char>(t));
+        jpeg.append(64, static_cast<char>(0x10 + t));
+    }
+    // DRI: 启用 restart marker (+4 字节 RTP/JPEG 头)
+    jpeg.append("\xFF\xDD\x00\x04\x00\x10", 6);
+    // SOF0: 16x16, 1x1 chroma blocks
+    jpeg.append("\xFF\xC0\x00\x11\x08\x00\x10\x00\x10\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01", 19);
+    // SOS + 64 字节扫描数据 + EOI
+    jpeg.append("\xFF\xDA\x00\x0C\x03\x01\x00\x02\x11\x03\x11\x00\x3F\x00", 14);
+    jpeg.append(64, '\x55');
+    jpeg.append("\xFF\xD9", 2);
+
+    auto frame = std::make_shared<FrameFromPtr>(CodecJPEG, &jpeg[0], jpeg.size(), 1000, 1000, 0);
+
+    for (size_t mtu : {size_t(0), size_t(8)}) {
+        JPEGRtpEncoder encoder;
+        encoder.setRtpInfo(0x2233, mtu, 90000, 26);
+        size_t pkt_count = 0;
+        auto ring = std::make_shared<RtpRing::RingType>();
+        ring->setDelegate(std::make_shared<CallbackRingDelegate>([&](RtpPacket::Ptr rtp, bool) {
+            require(rtp != nullptr, "null JPEG RTP packet");
+            ++pkt_count;
+        }));
+        encoder.setRtpRing(ring);
+        encoder.inputFrame(frame);
+        require(pkt_count >= 1, "JPEG encoder should safely emit packets under clamped small MTU");
+    }
 }
 
 template <typename Encoder, typename FrameType>
@@ -208,6 +246,7 @@ void testEncoderExceptionSafety(const char *name, const std::string &nal_header)
 int main() {
     testMakeRtpBounds();
     testMtuClamping();
+    testJpegMinMtuSafety();
     testEncoderExceptionSafety<H264RtpEncoder, H264FrameNoCacheAble>("H264", std::string(1, '\x41'));
     testEncoderExceptionSafety<H265RtpEncoder, H265FrameNoCacheAble>("H265", std::string("\x02\x01", 2));
     return 0;
