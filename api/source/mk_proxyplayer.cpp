@@ -75,10 +75,19 @@ API_EXPORT void API_CALL mk_proxy_player_update(mk_proxy_player ctx, const char 
     PlayerProxy::Ptr &obj = *((PlayerProxy::Ptr *) ctx);
     std::string url_str(url);
     mINI args;
+    bool has_args = false;
     if (ini) {
         args = *((mINI *) ini);
+        has_args = true;
     }
-    obj->getPoller()->async([obj, url_str, args]() {
+    obj->getPoller()->async([obj, url_str, args, has_args]() {
+        if (!has_args) {
+            // 未提供新选项时保留现有配置，避免 update 的清空语义丢弃已设置的选项
+            // Keep the proxy's current options when no new option set is given,
+            // so update's clear-and-merge does not discard settings such as
+            // rtsp credentials or transport overrides.
+            args = *obj;
+        }
         // 切换线程再操作  [AUTO-TRANSLATED:b78259f9]
         // Switch threads and then operate
         obj->update(url_str, args);
