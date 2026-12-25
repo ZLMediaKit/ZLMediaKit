@@ -115,8 +115,9 @@ public:
     /**
      * 批量打开mp4文件，把多个文件当做一个mp4看待
      * @param file 多个mp4文件路径，以分号分隔; 或者包含多个mp4文件的文件夹
+     * @param root_dir 不为空时，以分号分隔的每个文件都限制在该目录内(file为文件夹时不检查)；file由流名等不可信输入拼接而成时必须指定
      */
-    void openMP4(const std::string &file);
+    void openMP4(const std::string &file, const std::string &root_dir = "");
 
     /**
      * @brief 批量关闭 mp4 文件

@@ -43,19 +43,18 @@ void MP4Reader::setup(const MediaTuple &tuple, const std::string &file_path, con
     // It is recommended to read and write files in the background thread
     _poller = poller ? std::move(poller) : WorkThreadPool::Instance().getPoller();
     _file_path = file_path;
+    // 明确指定文件路径时(api加载)不限制目录
+    string root_dir;
     if (_file_path.empty()) {
         GET_CONFIG(string, recordPath, Protocol::kMP4SavePath);
         GET_CONFIG(bool, enableVhost, General::kEnableVhost);
-        if (enableVhost) {
-            _file_path = tuple.shortUrl();
-        } else {
-            _file_path = tuple.app + "/" + tuple.stream;
-        }
-        _file_path = File::absolutePath(_file_path, recordPath);
+        // 流名来自播放端，可能含分号从而被拆分成多个文件，每个文件都只能位于该应用的点播目录内
+        root_dir = File::absolutePath(enableVhost ? tuple.vhost + "/" + tuple.app : tuple.app, recordPath);
+        _file_path = File::absolutePath(tuple.stream, root_dir);
     }
 
     _demuxer = std::make_shared<MultiMP4Demuxer>();
-    _demuxer->openMP4(_file_path);
+    _demuxer->openMP4(_file_path, root_dir);
 
     if (tuple.stream.empty()) {
         return;
