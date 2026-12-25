@@ -10,6 +10,9 @@
 
 #ifdef ENABLE_MP4
 
+#include <algorithm>
+#include <map>
+#include <set>
 #include "MP4Reader.h"
 #include "Common/config.h"
 #include "Thread/WorkThreadPool.h"
@@ -66,6 +69,7 @@ void MP4Reader::setup(const MediaTuple &tuple, const std::string &file_path, con
     if (tracks.empty()) {
         throw std::runtime_error(StrPrinter << "该mp4文件没有有效的track:" << _file_path);
     }
+    removeEmptyTracks(tracks);
     for (auto &track : tracks) {
         _muxer->addTrack(track);
         if (track->getTrackType() == TrackVideo) {
@@ -77,6 +81,63 @@ void MP4Reader::setup(const MediaTuple &tuple, const std::string &file_path, con
     _muxer->addTrackCompleted();
 }
 
+void MP4Reader::removeEmptyTracks(std::vector<Track::Ptr> &tracks) {
+    std::set<TrackType> types;
+    std::map<int, TrackType> empty_tracks;
+    for (auto &track : tracks) {
+        types.emplace(track->getTrackType());
+        empty_tracks.emplace(track->getIndex(), track->getTrackType());
+    }
+    if (types.size() == tracks.size()) {
+        // 没有同类型的多个track，不需要探测
+        // There are no multiple tracks of the same type, no need to probe
+        return;
+    }
+
+    // 文件头不能说明track是否有数据，因此预读文件开头；读到的帧保存下来，播放时再输出
+    // The file header does not tell whether a track has data, so read the beginning of the file; the frames are saved and output when playing
+    // 同时限制数据量，防止时间戳异常的文件被全部读入内存
+    // The size is also limited, so that a file with abnormal timestamps is not entirely read into memory
+    static constexpr uint64_t kProbeMS = 5000;
+    static constexpr size_t kProbeBytes = 32 * 1024 * 1024;
+    size_t bytes = 0;
+    types.clear();
+    bool keyFrame = false;
+    bool eof = false;
+    while (!eof && !empty_tracks.empty() && bytes < kProbeBytes
+           && (_probe_frames.empty() || _probe_frames.back()->dts() < _probe_frames.front()->dts() + kProbeMS)) {
+        auto frame = _demuxer->readFrame(keyFrame, eof);
+        if (!frame) {
+            continue;
+        }
+        types.emplace(frame->getTrackType());
+        empty_tracks.erase(frame->getIndex());
+        bytes += frame->size();
+        _probe_frames.emplace_back(Frame::getCacheAbleFrame(frame));
+    }
+
+    // 只忽略已有其他同类型track可用的，防止丢失唯一的音频或视频
+    // Only ignore the ones with another track of the same type available, so that the only audio or video is not lost
+    tracks.erase(std::remove_if(tracks.begin(), tracks.end(), [&](const Track::Ptr &track) {
+        if (!empty_tracks.count(track->getIndex()) || !types.count(track->getTrackType())) {
+            return false;
+        }
+        WarnL << "Track index " << track->getIndex() << " codec " << track->getCodecName() << " has no data at the beginning of the file, ignored: " << _file_path;
+        return true;
+    }), tracks.end());
+}
+
+Frame::Ptr MP4Reader::readFrame(bool &eof) {
+    if (!_probe_frames.empty()) {
+        auto frame = std::move(_probe_frames.front());
+        _probe_frames.pop_front();
+        eof = false;
+        return frame;
+    }
+    bool keyFrame = false;
+    return _demuxer->readFrame(keyFrame, eof);
+}
+
 bool MP4Reader::readSample() {
     if (_paused) {
         // 确保暂停时，时间轴不走动  [AUTO-TRANSLATED:3d38dd31]
@@ -85,10 +146,9 @@ bool MP4Reader::readSample() {
         return true;
     }
 
-    bool keyFrame = false;
     bool eof = false;
     while (!eof && _last_dts < getCurrentStamp()) {
-        auto frame = _demuxer->readFrame(keyFrame, eof);
+        auto frame = readFrame(eof);
         if (!frame) {
             continue;
         }
@@ -110,9 +170,8 @@ bool MP4Reader::readSample() {
 }
 
 bool MP4Reader::readNextSample() {
-    bool keyFrame = false;
     bool eof = false;
-    auto frame = _demuxer->readFrame(keyFrame, eof);
+    auto frame = readFrame(eof);
     if (!frame) {
         return false;
     }
@@ -230,6 +289,7 @@ bool MP4Reader::seekTo(uint32_t stamp_seek) {
         // Seek failed
         return false;
     }
+    _probe_frames.clear();
 
     if (!_have_video) {
         // 没有视频，不需要搜索关键帧；设置当前时间戳  [AUTO-TRANSLATED:82f87f21]

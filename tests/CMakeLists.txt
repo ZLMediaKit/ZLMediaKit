@@ -45,6 +45,7 @@ set(GATING_TESTS
   test_hls_cookie_data
   test_hls_master_playlist
   test_http_cookie_path_bounds
+  test_mp4_multi_audio_track
   test_media_source_tracks
   test_rtcp_xr_bounds
   test_rtcp_sdes_bounds
