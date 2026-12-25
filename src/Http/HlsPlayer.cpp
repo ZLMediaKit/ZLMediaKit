@@ -405,6 +405,9 @@ size_t HlsPlayer::getRecvTotalBytes() {
 void HlsDemuxer::start(const EventPoller::Ptr &poller, TrackListener *listener) {
     _frame_cache.clear();
     _delegate.setTrackListener(listener);
+    // ts支持多track，默认上限会丢弃后面的track(可能包含视频)
+    // ts supports multiple tracks, the default limit would drop the later ones (possibly the video)
+    _delegate.setMaxTrackCount(16);
 
     // 每50毫秒执行一次  [AUTO-TRANSLATED:e32f2140]
     // Execute once every 50 milliseconds

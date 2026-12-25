@@ -13,6 +13,7 @@
 
 #include <mutex>
 #include <memory>
+#include <vector>
 #include "Util/TimeTicker.h"
 #include "Extension/Frame.h"
 #include "Extension/Track.h"
@@ -107,10 +108,10 @@ public:
     bool addTrack(const Track::Ptr & track) override;
 
     /**
-     * 添加Track完毕，如果是单Track，会最多等待3秒才会触发onAllTrackReady
+     * 添加Track完毕，如果Track数未达到上限，会最多等待3秒才会触发onAllTrackReady
      * 这样会增加生成流的延时，如果添加了音视频双Track，那么可以不调用此方法
      * 否则为了降低流注册延时，请手动调用此方法
-     * Track added, if it is a single Track, it will wait for a maximum of 3 seconds before triggering onAllTrackReady
+     * Track added, if the number of tracks is below the limit, it will wait for a maximum of 3 seconds before triggering onAllTrackReady
      * This will increase the delay in generating the stream. If you add both audio and video tracks, you can skip this method.
      * Otherwise, to reduce the stream registration delay, please call this method manually.
      
@@ -257,6 +258,9 @@ private:
     std::unordered_map<int, toolkit::List<Frame::Ptr> > _frame_unread;
     std::unordered_map<int, std::function<void()> > _track_ready_callback;
     std::unordered_map<int, std::pair<Track::Ptr, bool/*got frame*/> > _track_map;
+    // 按添加顺序保存的track index，同类型有多个track时，先添加的排在前面
+    // Track indexes in the order they are added, so that the first added one comes first among the tracks of the same type
+    std::vector<int> _track_order;
 };
 
 

@@ -47,6 +47,7 @@ set(GATING_TESTS
   test_http_cookie_path_bounds
   test_media_source_tracks
   test_rtcp_xr_bounds
+  test_player_proxy_multi_track
   test_rtcp_sdes_bounds
   test_rtmp_audio_bounds
   test_rtp_session_bounds

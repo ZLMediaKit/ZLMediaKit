@@ -8,6 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
 #include <cstring>
 
 #include "PlayerProxy.h"
@@ -160,8 +161,8 @@ void PlayerProxy::setTranslationInfo() {
     }
 }
 
-static int getMaxTrackSize(const std::string &url) {
-    if (url.find(".m3u8") != std::string::npos || url.find(".ts") != std::string::npos) {
+static int getMaxTrackSize(const std::string &url, const std::string &schema) {
+    if (url.find(".m3u8") != std::string::npos || url.find(".ts") != std::string::npos || schema == "hls" || schema == "ts") {
         // hls和ts协议才开放多track支持  [AUTO-TRANSLATED:6c5f8f04]
         // Only hls and ts protocols support multiple tracks
         return 16;
@@ -171,7 +172,6 @@ static int getMaxTrackSize(const std::string &url) {
 
 void PlayerProxy::play(const string &url) {
     _pull_url = url;
-    _option.max_track = getMaxTrackSize(_pull_url);
     weak_ptr<PlayerProxy> weakSelf = shared_from_this();
     std::shared_ptr<int> piFailedCnt(new int(0)); // 连续播放失败次数
     setOnPlayResult([weakSelf, piFailedCnt](const SockException &err) {
@@ -386,6 +386,9 @@ TranslationInfo PlayerProxy::getTranslationInfo() {
 }
 
 void PlayerProxy::onPlaySuccess() {
+    // 重连时url与参数可能已被update()修改
+    // The url and args may have been changed by update() when reconnecting
+    _option.max_track = getMaxTrackSize(_pull_url, (*this)[Client::kSchema]);
     GET_CONFIG(bool, reset_when_replay, General::kResetWhenRePlay);
     bool muxer_created = false;
     if (dynamic_pointer_cast<RtspMediaSource>(_media_src)) {
@@ -418,21 +421,18 @@ void PlayerProxy::onPlaySuccess() {
     }
     _muxer->setMediaListener(shared_from_this());
 
-    auto videoTrack = getTrack(TrackVideo, false);
-    auto audioTrack = getTrack(TrackAudio, false);
-
+    auto tracks = getForwardTracks();
     bool add_to_muxer = muxer_created;
-    if (!muxer_created) {
-        auto last_video_track = _muxer->getTrack(TrackVideo, false);
-        auto last_audio_track = _muxer->getTrack(TrackAudio, false);
-        if (shouldResetTracks(videoTrack, audioTrack, last_video_track, last_audio_track)) {
-            // 编解码结构变化时必须重建封装状态；兼容重连只替换输入delegate。
-            // Rebuild muxing state only when the codec structure changes; compatible reconnects only replace input delegates.
-            _muxer->resetTracks();
-            add_to_muxer = true;
-        }
+    if (!muxer_created && shouldResetTracks(tracks, _muxer->getTracks(false))) {
+        // 编解码结构变化时必须重建封装状态；兼容重连只替换输入delegate。
+        // Rebuild muxing state only when the codec structure changes; compatible reconnects only replace input delegates.
+        _muxer->resetTracks();
+        // 上次addTrackCompleted已把上限改为当时的track数，恢复上限以免新增的track被忽略
+        // The last addTrackCompleted has changed the limit to the number of tracks at that time, restore it so that new tracks are not ignored
+        _muxer->setMaxTrackCount(_option.max_track);
+        add_to_muxer = true;
     }
-    attachPlayerTracks(videoTrack, audioTrack, add_to_muxer);
+    attachPlayerTracks(tracks, add_to_muxer);
 
     if (_media_src) {
         // 让_muxer对象拦截一部分事件(比如说录像相关事件)  [AUTO-TRANSLATED:7d27c400]
@@ -474,17 +474,51 @@ bool PlayerProxy::isTrackCompatible(const Track::Ptr &track, const Track::Ptr &l
     }
 }
 
-bool PlayerProxy::shouldResetTracks(const Track::Ptr &video_track, const Track::Ptr &audio_track,
-                                    const Track::Ptr &last_video_track, const Track::Ptr &last_audio_track) const {
-    return !isTrackCompatible(video_track, last_video_track)
-        || !isTrackCompatible(audio_track, last_audio_track);
+vector<Track::Ptr> PlayerProxy::getForwardTracks() const {
+    vector<Track::Ptr> ret;
+    auto video = getTrack(TrackVideo, false);
+    auto audio = getTrack(TrackAudio, false);
+    for (auto &track : { video, audio }) {
+        if (track) {
+            ret.emplace_back(track);
+        }
+    }
+    if (!video) {
+        // 切片以视频时间戳为准，没有视频时以音频为准；多个track同时作为基准会使时间戳反复回退而无法切片，因此只转发一个
+        // Segments follow the timestamp of the video, or of the audio without video; several tracks as the reference make the
+        // timestamp go back repeatedly and break the segmentation, so only one is forwarded
+        return ret;
+    }
+    // 同理只转发首个视频，其余位置留给音频
+    // Likewise only the first video is forwarded, the rest are left for audios
+    for (auto &track : getTracks(false)) {
+        if (ret.size() >= _option.max_track) {
+            break;
+        }
+        if (track->getTrackType() == TrackAudio && track != audio) {
+            ret.emplace_back(track);
+        }
+    }
+    return ret;
 }
 
-void PlayerProxy::attachPlayerTracks(const Track::Ptr &video_track, const Track::Ptr &audio_track, bool add_to_muxer) {
-    for (auto &track : { video_track, audio_track }) {
-        if (!track) {
-            continue;
+bool PlayerProxy::shouldResetTracks(const vector<Track::Ptr> &tracks, const vector<Track::Ptr> &last_tracks) {
+    if (tracks.size() != last_tracks.size()) {
+        return true;
+    }
+    for (auto &track : tracks) {
+        auto it = std::find_if(last_tracks.begin(), last_tracks.end(), [&](const Track::Ptr &last_track) {
+            return last_track->getIndex() == track->getIndex();
+        });
+        if (it == last_tracks.end() || !isTrackCompatible(track, *it)) {
+            return true;
         }
+    }
+    return false;
+}
+
+void PlayerProxy::attachPlayerTracks(const vector<Track::Ptr> &tracks, bool add_to_muxer) {
+    for (auto &track : tracks) {
         if (add_to_muxer) {
             _muxer->addTrack(track);
         }
