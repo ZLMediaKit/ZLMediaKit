@@ -198,7 +198,9 @@ vector<Track::Ptr> makeTracks(CodecId last_codec = CodecG711A) {
 
 void testProxy(const EventPoller::Ptr &poller) {
     ProtocolOption option;
-    option.enable_mp4 = option.enable_hls = option.enable_hls_fmp4 = false;
+    // 仅检查rtsp，关闭其他依赖编译选项的协议
+    // Only rtsp is checked, disable other protocols that depend on the build options
+    option.enable_mp4 = option.enable_hls = option.enable_hls_fmp4 = option.enable_ts = option.enable_fmp4 = false;
     auto proxy = std::make_shared<OfflinePlayerProxy>(MediaTuple { DEFAULT_VHOST, "live", "multi", "" }, option, 0, poller);
     proxy->play("test://127.0.0.1/multi.ts", makeTracks());
     auto tracks = getSourceTracks("multi");
