@@ -147,6 +147,19 @@ void testAudioOnly(const EventPoller::Ptr &poller) {
     }
     expect(listener.completed, "audio only tracks should be ready when all of them have data");
     expect(dump(demuxer->getTracks()) == "a256 a257 a258 ", "unexpected audio only tracks: " + dump(demuxer->getTracks()));
+
+    // 添加track后较久才收到首帧，应忽略其他没有数据的音轨并就绪
+    // The first frame arrives long after the tracks are added, the other audios without data are ignored and it should be ready
+    Listener late_listener;
+    demuxer = std::make_shared<HlsDemuxer>();
+    late_listener.demuxer = demuxer.get();
+    demuxer->start(poller, &late_listener);
+    for (auto &track : tracks) {
+        demuxer->addTrack(track);
+    }
+    usleep((mINI::Instance()[General::kWaitAudioTrackDataMS].as<int>() + 100) * 1000);
+    demuxer->inputFrame(makeFrame(tracks[1], 0));
+    expect(late_listener.completed && dump(demuxer->getTracks()) == "a257 ", "unexpected tracks with a late first frame: " + dump(demuxer->getTracks()));
 }
 
 
