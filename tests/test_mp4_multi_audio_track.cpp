@@ -31,6 +31,7 @@
 #include "Record/MP4Reader.h"
 #include "Record/MPEG.h"
 #include "Util/File.h"
+#include "Util/logger.h"
 #include "ext-codec/H264.h"
 
 using namespace std;
@@ -240,6 +241,13 @@ void testSparseTrack(const string &dir) {
     types = play(dir + "limit.mp4", "limit", 3000);
     expect(types == "vaaaaaa", "unexpected tracks when the limit is reached: " + types);
 
+    // 达到读取上限时已读取2秒以上，第二个音轨没有数据，应忽略，否则会因一直等待其就绪而无法播放
+    // More than 2 seconds are read when the limit is reached, the second audio has no data and should be ignored, otherwise it cannot be
+    // played because of waiting for it to be ready
+    makeSparseMP4(dir + "limit_empty.mp4", "vab", 4000, { 0, 0, -1 }, true, 100, [](int n) { return n; });
+    types = play(dir + "limit_empty.mp4", "limit_empty", 3000);
+    expect(types == "va", "unexpected tracks with an empty audio when the limit is reached: " + types);
+
     // 音轨都在8秒后才有数据，应保留
     // All audios have data after 8 seconds, they should be kept
     makeSparseMP4(dir + "late_all.mp4", "vab", 600, { 0, 8000, 8000 }, false);
@@ -347,6 +355,8 @@ void testMuxerLimit() {}
 int main() {
     const string work_dir = exeDir() + "test_mp4_multi_audio_track_tmp/";
     int ret = 0;
+    Logger::Instance().add(std::make_shared<ConsoleChannel>());
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     File::delete_file(work_dir);
     // 防止机器繁忙时音轨因超时被忽略
     // Prevent audio tracks from being ignored for timeout when the machine is busy

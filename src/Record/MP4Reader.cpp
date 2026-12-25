@@ -112,9 +112,15 @@ void MP4Reader::removeEmptyTracks(std::vector<Track::Ptr> &tracks) {
     size_t count = 0;
     while (!eof && !empty_tracks.empty()) {
         if (bytes >= kProbeBytes || ++count > kProbeCount) {
-            // 未读取完整，不能确认剩余的track没有数据，全部保留
-            // Not read completely, unable to confirm that the remaining tracks have no data, so keep them all
-            return;
+            if (_probe_frames.empty() || _probe_frames.back()->dts() < _probe_frames.front()->dts() + 2 * kTrackGapMS) {
+                // 读取的时长太短，不能确认剩余的track没有数据，全部保留
+                // The duration read is too short to confirm that the remaining tracks have no data, so keep them all
+                return;
+            }
+            // 码率很高时读取的时长不足kProbeMS，仍忽略没有数据的track，否则会因一直等待其就绪而无法播放
+            // The duration read is less than kProbeMS for a very high bitrate, still ignore the tracks without data, otherwise it cannot be
+            // played because of waiting for them to be ready
+            break;
         }
         auto frame = _demuxer->readFrame(keyFrame, eof);
         if (!frame) {
