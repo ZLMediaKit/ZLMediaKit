@@ -160,8 +160,17 @@ void testAudioOnly(const EventPoller::Ptr &poller) {
     usleep((mINI::Instance()[General::kWaitAudioTrackDataMS].as<int>() + 100) * 1000);
     demuxer->inputFrame(makeFrame(tracks[1], 0));
     expect(late_listener.completed && dump(demuxer->getTracks()) == "a257 ", "unexpected tracks with a late first frame: " + dump(demuxer->getTracks()));
-}
 
+    // 只有一个音轨时后续可能还有视频，不应立即就绪
+    // There may be a video later if there is only one audio, it should not be ready immediately
+    Listener single_listener;
+    demuxer = std::make_shared<HlsDemuxer>();
+    single_listener.demuxer = demuxer.get();
+    demuxer->start(poller, &single_listener);
+    demuxer->addTrack(tracks[0]);
+    demuxer->inputFrame(makeFrame(tracks[0], 0));
+    expect(!single_listener.completed, "a single audio should wait for more tracks");
+}
 
 // 使用不支持的url，把打开失败当做播放成功处理，从而不需要网络
 // Uses an unsupported url and handles the failure as a success, so that no network is needed
@@ -262,7 +271,6 @@ void testProxy(const EventPoller::Ptr &poller) {
 } // namespace
 
 int main() {
-    mINI::Instance()[General::kWaitAddTrackMS] = 300;
     mINI::Instance()[General::kResetWhenRePlay] = 0;
     int ret = -1;
     auto poller = EventPollerPool::Instance().getPoller();
