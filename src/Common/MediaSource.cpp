@@ -366,12 +366,43 @@ void MediaSource::for_each_media(const function<void(const Ptr &src)> &cb,
     }
 }
 
-static MediaSource::Ptr find_l(const string &schema, const string &vhost_in, const string &app, const string &id, bool from_mp4) {
-    string vhost = vhost_in;
-    GET_CONFIG(bool, enableVhost, General::kEnableVhost);
-    if(vhost.empty() || !enableVhost){
-        vhost = DEFAULT_VHOST;
+// 正在从mp4文件创建的流，以及等待其创建结束的任务
+// Streams being created from mp4 files, and the tasks waiting for the creation to finish
+static mutex s_mp4_creating_mtx;
+static unordered_map<string/*shortUrl*/, vector<function<void()> > > s_mp4_creating;
+
+// 登记正在从mp4文件创建的流；如果已被登记则返回false，此时task(可为空)在创建结束后执行，不论是否创建成功
+// Mark the stream as being created from the mp4 file; return false if it is already marked, and then the task (can be null) is executed
+// after the creation finishes, no matter whether it succeeds
+static bool beginCreateMP4(const string &short_url, function<void()> task) {
+    lock_guard<mutex> lock(s_mp4_creating_mtx);
+    auto ret = s_mp4_creating.emplace(short_url, vector<function<void()> >());
+    if (!ret.second && task) {
+        ret.first->second.emplace_back(std::move(task));
     }
+    return ret.second;
+}
+
+static void endCreateMP4(const string &short_url) {
+    vector<function<void()> > tasks;
+    {
+        lock_guard<mutex> lock(s_mp4_creating_mtx);
+        auto it = s_mp4_creating.find(short_url);
+        tasks.swap(it->second);
+        s_mp4_creating.erase(it);
+    }
+    for (auto &task : tasks) {
+        task();
+    }
+}
+
+static string getRealVhost(const string &vhost) {
+    GET_CONFIG(bool, enableVhost, General::kEnableVhost);
+    return vhost.empty() || !enableVhost ? DEFAULT_VHOST : vhost;
+}
+
+static MediaSource::Ptr find_l(const string &schema, const string &vhost_in, const string &app, const string &id, bool from_mp4) {
+    auto vhost = getRealVhost(vhost_in);
 
     if (app.empty() || id.empty()) {
         // 如果未指定app与stream id，那么就是遍历而非查找，所以应该返回查找失败  [AUTO-TRANSLATED:84976471]
@@ -393,8 +424,27 @@ static MediaSource::Ptr find_l(const string &schema, const string &vhost_in, con
 }
 
 static void findAsync_l(const MediaInfo &info, const std::shared_ptr<Session> &session, bool retry,
-                        const function<void(const MediaSource::Ptr &src)> &cb){
-    auto src = find_l(info.schema, info.vhost, info.app, info.stream, true);
+                        const function<void(const MediaSource::Ptr &src)> &cb, bool from_mp4 = true){
+    auto poller = session->getPoller();
+    weak_ptr<Session> weak_session = session;
+    auto src = find_l(info.schema, info.vhost, info.app, info.stream, false);
+    if (!src && from_mp4 && info.schema != HLS_SCHEMA) {
+        auto short_url = MediaTuple { getRealVhost(info.vhost), info.app, info.stream, "" }.shortUrl();
+        // 该流正在创建时，等待创建结束再切换到自己的线程查找；不阻塞线程，因为创建过程会触发用户回调，可能导致死锁
+        // If the stream is being created, wait for the creation to finish and then find it in its own thread; do not block the thread,
+        // because user callbacks are triggered during the creation, which may cause a deadlock
+        if (!beginCreateMP4(short_url, [weak_session, info, retry, cb, poller]() {
+                poller->async([weak_session, info, retry, cb]() {
+                    if (auto strong_session = weak_session.lock()) {
+                        findAsync_l(info, strong_session, retry, cb, false);
+                    }
+                }, false);
+            })) {
+            return;
+        }
+        onceToken token(nullptr, [&short_url]() { endCreateMP4(short_url); });
+        src = find_l(info.schema, info.vhost, info.app, info.stream, true);
+    }
     if (src || !retry) {
         cb(src);
         return;
@@ -402,7 +452,6 @@ static void findAsync_l(const MediaInfo &info, const std::shared_ptr<Session> &s
 
     GET_CONFIG(int, maxWaitMS, General::kMaxStreamWaitTimeMS);
     void *listener_tag = session.get();
-    auto poller = session->getPoller();
     std::shared_ptr<atomic_flag> invoked(new atomic_flag{false});
     auto cb_once = [cb, invoked](const MediaSource::Ptr &src) {
         if (invoked->test_and_set()) {
@@ -430,7 +479,6 @@ static void findAsync_l(const MediaInfo &info, const std::shared_ptr<Session> &s
         NoticeCenter::Instance().delListener(listener_tag, Broadcast::kBroadcastMediaChanged);
     };
 
-    weak_ptr<Session> weak_session = session;
     auto on_register = [weak_session, info, cb_once, cancel_all, poller](BroadcastMediaChangedArgs) {
         if (!bRegist ||
             sender.getSchema() != info.schema ||
@@ -640,14 +688,25 @@ MediaSource::Ptr MediaSource::createFromMP4(const string &schema, const string &
         return nullptr;
     }
 #ifdef ENABLE_MP4
+    MediaTuple tuple = {vhost, app, stream, ""};
+    auto short_url = tuple.shortUrl();
+    // 登记失败说明findAsync已登记，或其他线程正在创建；同步查找无法等待，仍直接尝试创建
+    // If it fails, it is already marked by findAsync or being created by another thread; synchronous finding cannot wait, so still try to create it
+    bool marked = beginCreateMP4(short_url, nullptr);
+    onceToken token(nullptr, [marked, &short_url]() {
+        if (marked) {
+            endCreateMP4(short_url);
+        }
+    });
     try {
-        MediaTuple tuple = {vhost, app, stream, ""};
         auto reader = std::make_shared<MP4Reader>(tuple, file_path);
         reader->startReadMP4();
         return MediaSource::find(schema, vhost, app, stream);
     } catch (std::exception &ex) {
         WarnL << ex.what();
-        return nullptr;
+        // 可能是其他线程刚好创建了该流导致失败，再查找一次
+        // It may fail because another thread has just created the stream, so find it again
+        return MediaSource::find(schema, vhost, app, stream);
     }
 #else
     WarnL << "创建MP4点播失败，请编译时打开\"ENABLE_MP4\"选项";
