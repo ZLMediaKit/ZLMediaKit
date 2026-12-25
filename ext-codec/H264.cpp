@@ -301,7 +301,7 @@ bool getAVCInfo(const string &strSps, int &iVideoWidth, int &iVideoHeight, float
 }
 
 static const char *memfind(const char *buf, ssize_t len, const char *subbuf, ssize_t sublen) {
-    for (auto i = 0; i < len - sublen; ++i) {
+    for (auto i = 0; i <= len - sublen; ++i) {
         if (memcmp(buf + i, subbuf, sublen) == 0) {
             return buf + i;
         }
@@ -319,7 +319,7 @@ void splitH264(
         if (next_start) {
             // 找到下一帧  [AUTO-TRANSLATED:7161f54a]
             // Find the next frame
-            if (*(next_start - 1) == 0x00) {
+            if (next_start != start && *(next_start - 1) == 0x00) {
                 // 这个是00 00 00 01开头  [AUTO-TRANSLATED:b0d79e9e]
                 // This starts with 00 00 00 01
                 next_start -= 1;
@@ -346,7 +346,9 @@ void splitH264(
         }
         // 未找到下一帧,这是最后一帧  [AUTO-TRANSLATED:58365453]
         // The next frame was not found, this is the last frame
-        cb(start - prefix, end - start + prefix, prefix);
+        if (start != end) {
+            cb(start - prefix, end - start + prefix, prefix);
+        }
         break;
     }
 }

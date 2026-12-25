@@ -104,8 +104,10 @@ void testTrack(CodecId codec, const string &sps, const string &slice) {
     auto name = string(getCodecName(codec));
     auto track = Factory::getTrackByCodecId(codec);
     vector<int> flags;
+    size_t size = 0;
     track->addDelegate([&](const Frame::Ptr &frame) {
         flags.emplace_back(getFlags(frame));
+        size += frame->size();
         return true;
     });
 
@@ -122,6 +124,24 @@ void testTrack(CodecId codec, const string &sps, const string &slice) {
     flags.clear();
     track->inputFrame(makeFrame(codec, buffer, start_code + sps + "sps" + start_code + start_code + sps + "sps", ""));
     require(flags == vector<int>({ 2, 2 }), name + " empty nalu must be ignored when splitting");
+
+    // 末尾只有起始码时，既不产生帧，也不计入前一个nalu
+    // The start codes at the end neither produce a frame nor belong to the previous nalu
+    for (auto &tail : { start_code, start_code + start_code, start_code + string("\x00\x00\x01", 3) }) {
+        flags.clear();
+        size = 0;
+        track->inputFrame(makeFrame(codec, buffer, start_code + sps + "sps" + tail, ""));
+        require(flags == vector<int>({ 2 }) && size == start_code.size() + sps.size() + 3, name + " start codes at the end must be ignored");
+    }
+}
+
+// 只有起始码、没有前缀长度的数据，不能读取数据之前的内容
+// Data with only a start code and no prefix length, the bytes before it must not be read
+void testSplitStartCode() {
+    vector<char> data = { 0x00, 0x00, 0x01 };
+    size_t count = 0;
+    splitH264(data.data(), data.size(), 0, [&](const char *, size_t, size_t) { ++count; });
+    require(count == 0, "a start code without data must not produce a nalu");
 }
 
 } // namespace
@@ -130,6 +150,7 @@ int main() {
     testFlagsIgnoreTail(CodecH264);
     testFlagsIgnoreTail(CodecH265);
     testValidFlags();
+    testSplitStartCode();
     testTrack(CodecH264, "\x67", "\x65");
     testTrack(CodecH265, "\x42\x01", "\x26\x01");
     if (failures) {
