@@ -437,6 +437,13 @@ bool HlsDemuxer::inputFrame(const Frame::Ptr &frame) {
     // To avoid the track preparation time being too long, all frames are directly consumed before it is ready
     // In order to avoid the track preparation time is too long, so before it is ready, all frames are consumed directly
     if (!_delegate.isAllTrackReady()) {
+        if (_delegate.getTracks(false).size() > 1) {
+            // 没有视频时解复用器不会通知track添加完毕；ts先有节目表再有数据，因此收到数据时已有多个track即认为添加完毕，
+            // 单track时仍等待wait_add_track_ms，防止后续还有视频
+            // The demuxer does not notify the completion without video; the program map of ts comes before the data, so the tracks are
+            // considered complete if there are already several ones when data arrives, a single track still waits for wait_add_track_ms
+            _delegate.addTrackCompleted();
+        }
         _delegate.inputFrame(frame);
         return true;
     }

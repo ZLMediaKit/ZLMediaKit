@@ -129,8 +129,9 @@ void testMuteTrack(const EventPoller::Ptr &poller) {
     expect(dump(demuxer->getTracks()) == "v256 a65535 ", "unexpected tracks with a mute audio: " + dump(demuxer->getTracks()));
 }
 
-// 没有视频时不会调用addTrackCompleted，此时应在wait_add_track_ms后就绪，而不是等到wait_track_ready_ms
-// addTrackCompleted is not called without video, the tracks should be ready after wait_add_track_ms instead of wait_track_ready_ms
+// 没有视频时解复用器不会调用addTrackCompleted，多个音轨都有数据后应立即就绪，否则较短的文件会一直无法就绪
+// The demuxer does not call addTrackCompleted without video, the audios should be ready as soon as they have data, otherwise a short
+// file never gets ready
 void testAudioOnly(const EventPoller::Ptr &poller) {
     Listener listener;
     auto demuxer = std::make_shared<HlsDemuxer>();
@@ -140,16 +141,14 @@ void testAudioOnly(const EventPoller::Ptr &poller) {
     for (auto &track : tracks) {
         expect(demuxer->addTrack(track), "audio only demuxer should accept track " + to_string(track->getIndex()));
     }
-    Ticker ticker;
-    while (!listener.completed && ticker.elapsedTime() < 5 * 1000) {
-        for (auto &track : tracks) {
-            demuxer->inputFrame(makeFrame(track, ticker.elapsedTime()));
-        }
-        usleep(20 * 1000);
+    for (auto &track : tracks) {
+        expect(!listener.completed, "audio only tracks should not be ready before all of them have data");
+        demuxer->inputFrame(makeFrame(track, 0));
     }
-    expect(listener.completed, "audio only tracks should be ready in time");
+    expect(listener.completed, "audio only tracks should be ready when all of them have data");
     expect(dump(demuxer->getTracks()) == "a256 a257 a258 ", "unexpected audio only tracks: " + dump(demuxer->getTracks()));
 }
+
 
 // 使用不支持的url，把打开失败当做播放成功处理，从而不需要网络
 // Uses an unsupported url and handles the failure as a success, so that no network is needed

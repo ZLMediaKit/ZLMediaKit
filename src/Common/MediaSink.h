@@ -108,10 +108,10 @@ public:
     bool addTrack(const Track::Ptr & track) override;
 
     /**
-     * 添加Track完毕，如果Track数未达到上限，会最多等待3秒才会触发onAllTrackReady
+     * 添加Track完毕，如果是单Track，会最多等待3秒才会触发onAllTrackReady
      * 这样会增加生成流的延时，如果添加了音视频双Track，那么可以不调用此方法
      * 否则为了降低流注册延时，请手动调用此方法
-     * Track added, if the number of tracks is below the limit, it will wait for a maximum of 3 seconds before triggering onAllTrackReady
+     * Track added, if it is a single Track, it will wait for a maximum of 3 seconds before triggering onAllTrackReady
      * This will increase the delay in generating the stream. If you add both audio and video tracks, you can skip this method.
      * Otherwise, to reduce the stream registration delay, please call this method manually.
      

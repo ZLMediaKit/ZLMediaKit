@@ -170,9 +170,9 @@ void MediaSink::checkTrackIfReady() {
         }
 
         GET_CONFIG(uint32_t, kMaxAddTrackMS, General::kWaitAddTrackMS);
-        if (!_track_map.empty() && (_ticker.elapsedTime() > kMaxAddTrackMS || (_track_map.size() == 1 && !_enable_audio))) {
-            // 如果Track数未达到上限，那么在最后一个Track添加后，我们最多还等待若干时间(可能后面还会添加Track)
-            // If the number of Tracks is below the limit, then after the last Track is added, we wait for a certain amount of time at most (more Tracks may be added later)
+        if (_track_map.size() == 1 && (_ticker.elapsedTime() > kMaxAddTrackMS || !_enable_audio)) {
+            // 如果只有一个Track，那么在该Track添加后，我们最多还等待若干时间(可能后面还会添加Track)  [AUTO-TRANSLATED:5b4bd438]
+            // If there is only one Track, then after the Track is added, we wait for a certain amount of time at most (more Tracks may be added later)
             emitAllTrackReady();
             return;
         }
