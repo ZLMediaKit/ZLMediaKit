@@ -153,7 +153,7 @@ void makeSparseMP4(const string &path, const string &names, int frames, const ve
     }
     for (int begin = 0; begin < frames; begin += gop) {
         for (size_t i = 0; i < names.size(); ++i) {
-            for (int n = begin; n < std::min(begin + gop, frames); ++n) {
+            for (int n = begin; n < begin + gop && n < frames; ++n) {
                 auto dts = n * kFrameMS;
                 if (start_ms[i] < 0 || dts < start_ms[i]) {
                     continue;
