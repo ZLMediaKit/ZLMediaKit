@@ -16,6 +16,7 @@
 // and exceeding the track limit of the TS muxer keeps other tracks working.
 
 #include <algorithm>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -136,11 +137,11 @@ void testDemuxer(const string &dir) {
 }
 
 // 生成mp4文件，每个track从start_ms对应的时间开始有数据，小于0代表始终没有数据；没有数据的track仅fmp4支持，晚开始的track仅普通mp4支持；
-// 每gop帧为一组(视频首帧为关键帧，fmp4为一个分片)，组内按track依次写入；从第5帧开始时间戳增加jump_ms
+// 每gop帧为一组(视频首帧为关键帧，fmp4为一个分片)，组内按track依次写入；stamp返回第n帧的时间戳，默认每帧递增kFrameMS
 // Makes a mp4 file, every track has data from start_ms, negative means no data at all; tracks without data are only supported by fmp4 and
 // late tracks are only supported by normal mp4; every gop frames are a group (the first video frame is a key frame, and it is a fragment of fmp4),
-// the tracks are written in turn within a group; the timestamps increase by jump_ms from the 5th frame
-void makeSparseMP4(const string &path, const string &names, int frames, const vector<int> &start_ms, bool fmp4, int gop = 50, int jump_ms = 0) {
+// the tracks are written in turn within a group; stamp returns the timestamp of the nth frame, kFrameMS per frame by default
+void makeSparseMP4(const string &path, const string &names, int frames, const vector<int> &start_ms, bool fmp4, int gop = 50, const function<int(int)> &stamp = nullptr) {
     auto file = std::make_shared<MP4FileDisk>();
     file->openFile(path.data(), "wb+");
     auto writer = file->createWriter(0, fmp4);
@@ -158,7 +159,7 @@ void makeSparseMP4(const string &path, const string &names, int frames, const ve
                 if (start_ms[i] < 0 || dts < start_ms[i]) {
                     continue;
                 }
-                dts += n >= 5 ? jump_ms : 0;
+                dts = stamp ? stamp(n) : dts;
                 auto data = names[i] == kVideo ? string("\x00\x00\x00\x03\x65\x88\x84", 7) : string(160, names[i]);
                 mp4_writer_write(writer.get(), ids[i], data.data(), data.size(), dts, dts, names[i] != kVideo || n == begin ? MOV_AV_FLAG_KEYFREAME : 0);
             }
@@ -229,9 +230,15 @@ void testSparseTrack(const string &dir) {
 
     // 所有时间戳跳到60秒后，其中一个音轨才有数据，忽略该音轨
     // One of the audios only has data after all timestamps jump to 60 seconds, it is ignored
-    makeSparseMP4(dir + "jump.mp4", "bva", 500, { 100, 0, 0 }, false, 50, 60 * 1000);
+    makeSparseMP4(dir + "jump.mp4", "bva", 500, { 100, 0, 0 }, false, 50, [](int n) { return n * kFrameMS + (n >= 5 ? 60 * 1000 : 0); });
     types = play(dir + "jump.mp4", "jump");
     expect(types == "va", "unexpected tracks with a timestamp jump: " + types);
+
+    // 1秒内有大量数据，达到读取上限时还未读到最后一个音轨，不能确认其没有数据，应保留
+    // There is a lot of data within 1 second, the last audio is not read yet when the limit is reached, it should be kept
+    makeSparseMP4(dir + "limit.mp4", "acdefvb", 1000, vector<int>(7, 0), false, 1000, [](int n) { return n; });
+    types = play(dir + "limit.mp4", "limit", 3000);
+    expect(types == "vaaaaaa", "unexpected tracks when the limit is reached: " + types);
 
     // 音轨都在8秒后才有数据，应保留
     // All audios have data after 8 seconds, they should be kept

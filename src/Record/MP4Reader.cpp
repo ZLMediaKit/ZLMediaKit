@@ -100,22 +100,28 @@ void MP4Reader::removeEmptyTracks(std::vector<Track::Ptr> &tracks) {
     // 各track的读取进度最多相差约1秒，多读一些才能确认kProbeMS以内没有数据
     // The tracks are read up to about 1 second apart, so read a little more to make sure there is no data within kProbeMS
     static constexpr uint64_t kTrackGapMS = 1000;
-    // 限制内存占用，防止时间戳异常的文件被全部读入内存；每帧额外计入固定开销
-    // Limit the memory, so that a file with abnormal timestamps is not entirely read into memory; a fixed overhead is counted for every frame
+    // 限制读取量，防止数据异常的文件被全部读取
+    // Limit the amount of reading, so that a file with abnormal data is not entirely read
     static constexpr size_t kProbeBytes = 32 * 1024 * 1024;
-    static constexpr size_t kFrameOverhead = 1024;
+    static constexpr size_t kProbeCount = 5000;
 
     types.clear();
     bool keyFrame = false;
     bool eof = false;
     size_t bytes = 0;
-    while (!eof && !empty_tracks.empty() && bytes < kProbeBytes) {
+    size_t count = 0;
+    while (!eof && !empty_tracks.empty()) {
+        if (bytes >= kProbeBytes || ++count > kProbeCount) {
+            // 未读取完整，不能确认剩余的track没有数据，全部保留
+            // Not read completely, unable to confirm that the remaining tracks have no data, so keep them all
+            return;
+        }
         auto frame = _demuxer->readFrame(keyFrame, eof);
         if (!frame) {
             continue;
         }
         _probe_frames.emplace_back(Frame::getCacheAbleFrame(frame));
-        bytes += frame->size() + kFrameOverhead;
+        bytes += frame->size();
         auto end_dts = _probe_frames.front()->dts() + kProbeMS;
         if (frame->dts() < end_dts) {
             types.emplace(frame->getTrackType());
