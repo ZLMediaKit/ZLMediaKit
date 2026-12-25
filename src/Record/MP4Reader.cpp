@@ -96,24 +96,33 @@ void MP4Reader::removeEmptyTracks(std::vector<Track::Ptr> &tracks) {
 
     // 文件头不能说明track是否有数据，因此预读文件开头；读到的帧保存下来，播放时再输出
     // The file header does not tell whether a track has data, so read the beginning of the file; the frames are saved and output when playing
-    // 同时限制数据量，防止时间戳异常的文件被全部读入内存
-    // The size is also limited, so that a file with abnormal timestamps is not entirely read into memory
     static constexpr uint64_t kProbeMS = 5000;
+    // 各track的读取进度最多相差约1秒，多读一些才能确认kProbeMS以内没有数据
+    // The tracks are read up to about 1 second apart, so read a little more to make sure there is no data within kProbeMS
+    static constexpr uint64_t kTrackGapMS = 1000;
+    // 限制内存占用，防止时间戳异常的文件被全部读入内存；每帧额外计入固定开销
+    // Limit the memory, so that a file with abnormal timestamps is not entirely read into memory; a fixed overhead is counted for every frame
     static constexpr size_t kProbeBytes = 32 * 1024 * 1024;
-    size_t bytes = 0;
+    static constexpr size_t kFrameOverhead = 1024;
+
     types.clear();
     bool keyFrame = false;
     bool eof = false;
-    while (!eof && !empty_tracks.empty() && bytes < kProbeBytes
-           && (_probe_frames.empty() || _probe_frames.back()->dts() < _probe_frames.front()->dts() + kProbeMS)) {
+    size_t bytes = 0;
+    while (!eof && !empty_tracks.empty() && bytes < kProbeBytes) {
         auto frame = _demuxer->readFrame(keyFrame, eof);
         if (!frame) {
             continue;
         }
-        types.emplace(frame->getTrackType());
-        empty_tracks.erase(frame->getIndex());
-        bytes += frame->size();
         _probe_frames.emplace_back(Frame::getCacheAbleFrame(frame));
+        bytes += frame->size() + kFrameOverhead;
+        auto end_dts = _probe_frames.front()->dts() + kProbeMS;
+        if (frame->dts() < end_dts) {
+            types.emplace(frame->getTrackType());
+            empty_tracks.erase(frame->getIndex());
+        } else if (frame->dts() >= end_dts + kTrackGapMS) {
+            break;
+        }
     }
 
     // 只忽略已有其他同类型track可用的，防止丢失唯一的音频或视频
