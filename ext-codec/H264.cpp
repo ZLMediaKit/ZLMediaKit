@@ -329,9 +329,13 @@ void splitH264(
                 // This starts with 00 00 01
                 next_prefix = 3;
             }
-            // 记得加上本帧prefix长度  [AUTO-TRANSLATED:8bde5d52]
-            // Remember to add the prefix length of this frame
-            cb(start - prefix, next_start - start + prefix, prefix);
+            // 连续起始码之间没有nalu数据，忽略
+            // No nalu data between consecutive start codes, ignore it
+            if (next_start != start) {
+                // 记得加上本帧prefix长度  [AUTO-TRANSLATED:8bde5d52]
+                // Remember to add the prefix length of this frame
+                cb(start - prefix, next_start - start + prefix, prefix);
+            }
             // 搜索下一帧末尾的起始位置  [AUTO-TRANSLATED:8976b719]
             // Search for the starting position of the end of the next frame
             start = next_start + next_prefix;
@@ -401,6 +405,11 @@ bool H264Track::ready() const {
 }
 
 bool H264Track::inputFrame(const Frame::Ptr &frame) {
+    if (frame->size() <= frame->prefixSize()) {
+        // 没有nalu数据，忽略该帧
+        // No nalu data, ignore this frame
+        return false;
+    }
     using H264FrameInternal = FrameInternal<H264FrameNoCacheAble>;
     int type = H264_TYPE(frame->data()[frame->prefixSize()]);
     if ((type == H264Frame::NAL_B_P || type == H264Frame::NAL_IDR) && ready()) {

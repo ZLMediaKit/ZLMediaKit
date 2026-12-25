@@ -42,6 +42,7 @@ find_package(PCAP QUIET)
 set(GATING_TESTS
   test_av1_rtmp
   test_amf
+  test_h26x_short_frame
   test_hls_cookie_data
   test_hls_master_playlist
   test_http_cookie_path_bounds
