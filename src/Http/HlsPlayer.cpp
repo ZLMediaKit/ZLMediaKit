@@ -448,6 +448,18 @@ bool HlsDemuxer::inputFrame(const Frame::Ptr &frame) {
         if (completed && !_delegate.isAllTrackReady()) {
             _delegate.addTrackCompleted();
         }
+        if (!_delegate.isAllTrackReady() && frame->getTrackType() == TrackAudio) {
+            // 切片或文件的数据远快于播放速度到达，因此按某个音频的数据时长(而不是等待时长)判断其他音频是否没有数据
+            // The data of segments or files arrives much faster than playback, so whether the other audios have no data is determined
+            // by the data duration of one audio instead of the waiting time
+            GET_CONFIG(uint32_t, kWaitAudioTrackDataMS, General::kWaitAudioTrackDataMS);
+            if (_audio_index == -1) {
+                _audio_index = frame->getIndex();
+                _audio_stamp = frame->dts();
+            } else if (_audio_index == frame->getIndex() && frame->dts() > _audio_stamp + kWaitAudioTrackDataMS) {
+                _delegate.ignoreEmptyAudio();
+            }
+        }
         return true;
     }
 

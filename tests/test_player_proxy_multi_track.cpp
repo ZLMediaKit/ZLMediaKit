@@ -172,6 +172,44 @@ void testAudioOnly(const EventPoller::Ptr &poller) {
     expect(!single_listener.completed, "a single audio should wait for more tracks");
 }
 
+void setWaitAudioTrackData(int ms) {
+    mINI::Instance()[General::kWaitAudioTrackDataMS] = ms;
+    NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
+}
+
+// 切片或文件的数据到达很快，声明了但没有数据的音轨应按数据时长忽略，不能等到超时
+// The data of segments or files arrives fast, so the audio declared without data should be ignored by the data duration instead of
+// waiting for the timeout
+void testEmptyAudio(const EventPoller::Ptr &poller) {
+    Listener listener;
+    auto demuxer = std::make_shared<HlsDemuxer>();
+    listener.demuxer = demuxer.get();
+    vector<Track::Ptr> tracks = { makeTrack(CodecH264, 256), makeTrack(CodecG711A, 257), makeTrack(CodecG711A, 258), makeTrack(CodecG711A, 259) };
+    demuxer->start(poller, &listener);
+    for (auto &track : tracks) {
+        demuxer->addTrack(track);
+    }
+    demuxer->addTrackCompleted();
+
+    // 调大等待时长，确保不是因为超时而就绪
+    // Increase the waiting time to make sure that it is not ready because of the timeout
+    int old_ms = mINI::Instance()[General::kWaitAudioTrackDataMS];
+    int wait_ms = 60 * 1000;
+    setWaitAudioTrackData(wait_ms);
+    onceToken token(nullptr, [old_ms]() { setWaitAudioTrackData(old_ms); });
+    demuxer->inputFrame(makeFrame(tracks[0], 0));
+    demuxer->inputFrame(makeFrame(tracks[1], 0));
+    // 视频可能比音频提前较多，不能作为判断依据；未超过等待时长的音轨应保留
+    // The video may be far ahead of the audio, so it is not a criterion; the audio within the waiting duration should be kept
+    demuxer->inputFrame(makeFrame(tracks[0], wait_ms * 5));
+    demuxer->inputFrame(makeFrame(tracks[1], wait_ms));
+    demuxer->inputFrame(makeFrame(tracks[2], wait_ms));
+    expect(!listener.completed, "should wait for the audio without data");
+    demuxer->inputFrame(makeFrame(tracks[1], wait_ms + 20));
+    expect(listener.completed, "should be ready when an audio has no data for long");
+    expect(dump(demuxer->getTracks()) == "v256 a257 a258 ", "unexpected tracks with an empty audio: " + dump(demuxer->getTracks()));
+}
+
 // 使用不支持的url，把打开失败当做播放成功处理，从而不需要网络
 // Uses an unsupported url and handles the failure as a success, so that no network is needed
 class OfflinePlayerProxy : public PlayerProxy {
@@ -278,6 +316,7 @@ int main() {
         try {
             testDemuxer(poller);
             testAudioOnly(poller);
+            testEmptyAudio(poller);
             testMuteTrack(poller);
             testProxy(poller);
             ret = 0;

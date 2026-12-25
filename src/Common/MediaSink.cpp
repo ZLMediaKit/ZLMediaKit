@@ -124,20 +124,8 @@ void MediaSink::checkTrackIfReady() {
 
     // 等待音频超时时间
     GET_CONFIG(uint32_t, kWaitAudioTrackDataMS, General::kWaitAudioTrackDataMS);
-    if (_max_track_size > 1) {
-        for (auto it = _track_map.begin(); it != _track_map.end();) {
-            if (it->second.first->getTrackType() == TrackAudio && _ticker.elapsedTime() > kWaitAudioTrackDataMS && !it->second.second) {
-                // 音频超时且完全没收到音频数据，忽略音频
-                auto index = it->second.first->getIndex();
-                WarnL << "Audio track index " << index << " codec " << it->second.first->getCodecName() << " receive no data for long "
-                      << _ticker.elapsedTime() << "ms. Ignore it!";
-                it = _track_map.erase(it);
-                _max_track_size -= 1;
-                _track_ready_callback.erase(index);
-            } else {
-                ++it;
-            }
-        }
+    if (_ticker.elapsedTime() > kWaitAudioTrackDataMS) {
+        eraseEmptyAudio();
     }
 
     if (!_all_track_ready) {
@@ -177,6 +165,30 @@ void MediaSink::checkTrackIfReady() {
             return;
         }
     }
+}
+
+void MediaSink::eraseEmptyAudio() {
+    if (_max_track_size <= 1) {
+        return;
+    }
+    for (auto it = _track_map.begin(); it != _track_map.end();) {
+        if (it->second.first->getTrackType() == TrackAudio && !it->second.second) {
+            // 完全没收到音频数据，忽略音频
+            auto index = it->second.first->getIndex();
+            WarnL << "Audio track index " << index << " codec " << it->second.first->getCodecName() << " receive no data for long "
+                  << _ticker.elapsedTime() << "ms. Ignore it!";
+            it = _track_map.erase(it);
+            _max_track_size -= 1;
+            _track_ready_callback.erase(index);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void MediaSink::ignoreEmptyAudio() {
+    eraseEmptyAudio();
+    checkTrackIfReady();
 }
 
 void MediaSink::addTrackCompleted() {

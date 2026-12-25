@@ -130,6 +130,13 @@ public:
     void setMaxTrackCount(size_t i);
 
     /**
+     * 忽略到目前为止没有收到数据的音频track，用于已确定其不会再有数据时，不必继续等待
+     * Ignore the audio tracks that have not received any data so far, so that there is no need to keep waiting when it is certain
+     * that they will not have data
+     */
+    void ignoreEmptyAudio();
+
+    /**
      * 重置track
      * Reset track
      
@@ -234,6 +241,7 @@ private:
      * [AUTO-TRANSLATED:12e7c3e6]
      */
     void checkTrackIfReady();
+    void eraseEmptyAudio();
     void onAllTrackReady_l();
     /**
      * 添加aac静音轨道
