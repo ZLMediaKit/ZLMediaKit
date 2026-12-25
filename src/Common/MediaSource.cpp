@@ -428,7 +428,10 @@ static void findAsync_l(const MediaInfo &info, const std::shared_ptr<Session> &s
     auto poller = session->getPoller();
     weak_ptr<Session> weak_session = session;
     auto src = find_l(info.schema, info.vhost, info.app, info.stream, false);
-    if (!src && from_mp4 && info.schema != HLS_SCHEMA) {
+    GET_CONFIG(string, record_app, Record::kAppName);
+    if (!src && from_mp4 && info.app == record_app && info.schema != HLS_SCHEMA) {
+        // 只有点播需要登记，直播不增加查找开销
+        // Only on-demand playback needs to be marked, no extra cost for finding live streams
         auto short_url = MediaTuple { getRealVhost(info.vhost), info.app, info.stream, "" }.shortUrl();
         // 该流正在创建时，等待创建结束再切换到自己的线程查找；不阻塞线程，因为创建过程会触发用户回调，可能导致死锁
         // If the stream is being created, wait for the creation to finish and then find it in its own thread; do not block the thread,
