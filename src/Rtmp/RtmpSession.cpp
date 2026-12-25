@@ -340,10 +340,14 @@ void RtmpSession::doPlayResponse(const string &err,const std::function<void(bool
 
     //鉴权成功，查找媒体源并回复
     weak_ptr<RtmpSession> weak_self = static_pointer_cast<RtmpSession>(shared_from_this());
-    MediaSource::findAsync(_media_info, weak_self.lock(), [weak_self,cb](const MediaSource::Ptr &src){
+    // 等待流注册期间可能收到其他消息(例如SetBufferLength)并改变_now_stream_index，回复前需要还原
+    // Other messages (such as SetBufferLength) may be received and change _now_stream_index while waiting for the stream, so restore it before replying
+    auto now_stream_index = _now_stream_index;
+    MediaSource::findAsync(_media_info, weak_self.lock(), [weak_self, cb, now_stream_index](const MediaSource::Ptr &src){
         auto rtmp_src = dynamic_pointer_cast<RtmpMediaSource>(src);
         auto strong_self = weak_self.lock();
         if(strong_self){
+            strong_self->_now_stream_index = now_stream_index;
             strong_self->sendPlayResponse("", rtmp_src);
         }
         cb(rtmp_src.operator bool());
