@@ -27,9 +27,11 @@
 #include "Network/Session.h"
 #include "Poller/EventPoller.h"
 #include "Record/MP4Muxer.h"
+#include "Thread/WorkThreadPool.h"
 #include "Thread/semaphore.h"
 #include "Util/File.h"
 #include "Util/NoticeCenter.h"
+#include "Util/TimeTicker.h"
 #include "Util/logger.h"
 
 using namespace std;
@@ -193,6 +195,27 @@ void testConcurrent(const string &dir) {
     expect(playAll("missing.mp4", kPlayers) == kPlayers, "all players should succeed after the file is created");
 }
 
+// 关闭全部流并等待工作线程中的任务结束，防止程序退出时仍在读取文件
+// Close all streams and wait for the tasks in the work threads, so that no file is being read when the program exits
+void closeAll() {
+    for (Ticker ticker; ticker.elapsedTime() < 10 * 1000; usleep(10 * 1000)) {
+        bool empty = true;
+        MediaSource::for_each_media([&](const MediaSource::Ptr &src) {
+            empty = false;
+            try {
+                src->getOwnerPoller()->async([src]() { src->close(true); });
+            } catch (std::exception &) {
+                // 正在关闭
+                // Already closing
+            }
+        });
+        if (empty) {
+            break;
+        }
+    }
+    WorkThreadPool::Instance().for_each([](const TaskExecutor::Ptr &executor) { executor->sync([]() {}); });
+}
+
 } // namespace
 
 int main() {
@@ -218,6 +241,7 @@ int main() {
         cerr << "test_mp4_vod_concurrent failed: " << ex.what() << endl;
         ret = -1;
     }
+    closeAll();
     NoticeCenter::Instance().delListener(&s_not_found);
     File::delete_file(root);
     return ret;
