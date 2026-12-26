@@ -47,6 +47,7 @@ set(GATING_TESTS
   test_mp4_open_missing_file
   test_http_cookie_path_bounds
   test_media_source_tracks
+  test_mp4_vod_path_limit
   test_rtcp_xr_bounds
   test_rtcp_sdes_bounds
   test_rtmp_audio_bounds
