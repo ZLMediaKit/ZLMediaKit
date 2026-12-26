@@ -40,6 +40,7 @@ find_package(PCAP QUIET)
 # candidates: test_vp9_rtp currently fails and will be added once fixed; test_rtcp_nack is built
 # only with WebRTC enabled and is not verified yet.
 set(GATING_TESTS
+  test_api_secret
   test_av1_rtmp
   test_amf
   test_h26x_short_frame
