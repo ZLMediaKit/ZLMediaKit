@@ -208,6 +208,11 @@ void RtspSession::handleReq_Options(const Parser &parser) {
 }
 
 void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
+    if (_is_player) {
+        sendRtspResponse("455 Method Not Valid in This State");
+        throw SockException(Err_shutdown, "ANNOUNCE is not allowed after DESCRIBE");
+    }
+    _is_pusher = true;
     auto full_url = parser.fullUrl();
     _content_base = full_url;
     if (end_with(full_url, ".sdp")) {
@@ -224,7 +229,12 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
         throw SockException(Err_shutdown, StrPrinter << err << ":" << full_url);
     }
 
-    auto onRes = [this, parser, full_url](const string &err, const ProtocolOption &option) {
+    // 等待鉴权结果期间，可能收到其他流的请求，必须使用发起鉴权时的媒体信息
+    // The request of another stream may be received while waiting for the authentication result, so the media info at the time
+    // of the authentication must be used
+    auto media_info = _media_info;
+    auto onRes = [this, parser, full_url, media_info](const string &err, const ProtocolOption &option) {
+        _media_info = media_info;
         if (!err.empty()) {
             sendRtspResponse("401 Unauthorized", { "Content-Type", "text/plain" }, err);
             shutdown(SockException(Err_shutdown, StrPrinter << "401 Unauthorized:" << err));
@@ -391,6 +401,11 @@ void RtspSession::emitOnPlay(){
 }
 
 void RtspSession::handleReq_Describe(const Parser &parser) {
+    if (_is_pusher) {
+        sendRtspResponse("455 Method Not Valid in This State");
+        throw SockException(Err_shutdown, "DESCRIBE is not allowed after ANNOUNCE");
+    }
+    _is_player = true;
     //该请求中的认证信息
     auto authorization = parser["Authorization"];
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
@@ -787,6 +802,12 @@ void RtspSession::handleReq_Setup(const Parser &parser) {
     }
         break;
     case Rtsp::RTP_MULTICAST: {
+        if (_is_pusher) {
+            // 组播会发送_media_info对应的流，只能用于播放
+            // Multicast sends the stream of _media_info, it can only be used to play
+            send_UnsupportedTransport();
+            throw SockException(Err_shutdown, "multicast is not supported when publishing");
+        }
         if(!_multicaster){
             _multicaster = RtpMultiCaster::get(*this, get_local_ip(), _media_info, _multicast_ip, _multicast_video_port, _multicast_audio_port);
             if (!_multicaster) {
