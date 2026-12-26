@@ -423,6 +423,16 @@ void HlsDemuxer::start(const EventPoller::Ptr &poller, TrackListener *listener) 
     }, poller);
 }
 
+bool HlsDemuxer::addTrack(const Track::Ptr &track) {
+    if (track->getTrackType() == TrackVideo && _delegate.getTracks(false).size() > 1 && _delegate.getTrack(TrackVideo, false)) {
+        // 放开上限只是为了保留全部音频；已有两个track时不再接收其他视频，否则它没有数据时会拖慢就绪
+        // The limit is raised only to keep all the audios; no more videos are accepted once there are two tracks, otherwise the
+        // readiness is delayed if the extra video has no data
+        return false;
+    }
+    return _delegate.addTrack(track);
+}
+
 void HlsDemuxer::pushTask(std::function<void()> task) {
     int64_t stamp = 0;
     if (!_frame_cache.empty()) {

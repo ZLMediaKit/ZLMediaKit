@@ -112,6 +112,35 @@ void testDemuxer(const EventPoller::Ptr &poller) {
     expect(listener.frames == "258 256 300 257 ", "unexpected order of cached frames: " + listener.frames);
 }
 
+// 多余的视频不会被转发，没有数据时不应等待它
+// The extra video is not forwarded, so it should not be waited for when it has no data
+void testExtraVideo(const EventPoller::Ptr &poller) {
+    Listener listener;
+    auto demuxer = std::make_shared<HlsDemuxer>();
+    listener.demuxer = demuxer.get();
+    demuxer->start(poller, &listener);
+    vector<Track::Ptr> tracks = { makeTrack(CodecH264, 256), makeTrack(CodecG711A, 257), makeTrack(CodecH264, 258), makeTrack(CodecG711A, 259) };
+    for (auto &track : tracks) {
+        demuxer->addTrack(track);
+    }
+    demuxer->addTrackCompleted();
+    for (auto i : { 0, 1, 3 }) {
+        demuxer->inputFrame(makeFrame(tracks[i], 0));
+    }
+    expect(listener.completed, "should not wait for the extra video without data");
+    expect(dump(demuxer->getTracks()) == "v256 a257 a259 ", "unexpected tracks with an extra video: " + dump(demuxer->getTracks()));
+
+    // 前两个track都是视频时仍全部保留
+    // Both videos are kept if they are the first two tracks
+    demuxer = std::make_shared<HlsDemuxer>();
+    Listener videos_listener;
+    videos_listener.demuxer = demuxer.get();
+    demuxer->start(poller, &videos_listener);
+    demuxer->addTrack(tracks[0]);
+    demuxer->addTrack(tracks[2]);
+    expect(dump(demuxer->getTracks(false)) == "v256 v258 ", "unexpected tracks with two videos: " + dump(demuxer->getTracks(false)));
+}
+
 // 没有数据的静音音轨被移除后重新补上时，不应出现重复的track
 // The track should not be duplicated when a mute audio track without data is removed and added again
 void testMuteTrack(const EventPoller::Ptr &poller) {
@@ -315,6 +344,7 @@ int main() {
     poller->sync([&]() {
         try {
             testDemuxer(poller);
+            testExtraVideo(poller);
             testAudioOnly(poller);
             testEmptyAudio(poller);
             testMuteTrack(poller);

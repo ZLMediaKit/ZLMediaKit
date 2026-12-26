@@ -29,7 +29,7 @@ public:
 
     void start(const toolkit::EventPoller::Ptr &poller, TrackListener *listener);
     bool inputFrame(const Frame::Ptr &frame) override;
-    bool addTrack(const Track::Ptr &track) override { return _delegate.addTrack(track); }
+    bool addTrack(const Track::Ptr &track) override;
     void addTrackCompleted() override { _delegate.addTrackCompleted(); }
     void resetTracks() override { ((MediaSink &)_delegate).resetTracks(); _audio_index = -1; }
     std::vector<Track::Ptr> getTracks(bool ready = true) const override { return _delegate.getTracks(ready); }
