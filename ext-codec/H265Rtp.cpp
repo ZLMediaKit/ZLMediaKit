@@ -396,22 +396,26 @@ bool H265RtpEncoder::inputFrame(const Frame::Ptr &frame) {
         }
         inputFrame_l(frame, true);
     } else {
-        if (_last_frame) {
+        // 先切换缓存帧再打包, 保证打包异常时不会反复重试同一帧
+        // Swap the cached frame before packing so a packing error does not retry the same frame forever
+        auto last_frame = std::move(_last_frame);
+        _last_frame = Frame::getCacheAbleFrame(frame);
+        if (last_frame) {
             // 如果时间戳发生了变化，那么markbit才置true  [AUTO-TRANSLATED:19b68429]
             // If the timestamp changes, then markbit is set to true
-            inputFrame_l(_last_frame, _last_frame->pts() != frame->pts());
+            inputFrame_l(last_frame, last_frame->pts() != frame->pts());
         }
-        _last_frame = Frame::getCacheAbleFrame(frame);
     }
     return true;
 }
 
 void H265RtpEncoder::flush() {
-    if (_last_frame) {
+    auto last_frame = std::move(_last_frame);
+    _last_frame = nullptr;
+    if (last_frame) {
         // 如果时间戳发生了变化，那么markbit才置true  [AUTO-TRANSLATED:6b1d0fe0]
         // If the timestamp changes, then markbit is set to true
-        inputFrame_l(_last_frame, true);
-        _last_frame = nullptr;
+        inputFrame_l(last_frame, true);
     }
 }
 
