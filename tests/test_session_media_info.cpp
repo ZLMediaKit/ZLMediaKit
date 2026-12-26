@@ -10,6 +10,7 @@
 
 // 异步事件返回时，必须继续处理发起该事件时的流，而不是会话最新的流
 // When an asynchronous event returns, the stream which emitted the event must be handled, instead of the latest one of the session
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <map>
@@ -95,8 +96,9 @@ public:
         lock_guard<mutex> lck(_mtx);
         _data.append(buf->data(), buf->size());
     }
-    void onConnect(const SockException &) override {}
+    void onConnect(const SockException &err) override { _connected = !err; }
     void onError(const SockException &) override {}
+    bool connected() const { return _connected; }
     bool received(const string &str) {
         lock_guard<mutex> lck(_mtx);
         return _data.find(str) != string::npos;
@@ -104,6 +106,7 @@ public:
 
 private:
     mutex _mtx;
+    atomic<bool> _connected { false };
     string _data;
 };
 
@@ -157,7 +160,9 @@ int readerCount(const string &stream) {
 shared_ptr<RawClient> connectTo(const EventPoller::Ptr &poller, uint16_t port) {
     auto client = make_shared<RawClient>(poller);
     client->startConnect("127.0.0.1", port);
-    expect(waitFor([&]() { return client->alive(); }), "connect to the server failed");
+    // 连接成功后才能发送数据，alive()在连接过程中也返回true
+    // Data can only be sent after being connected, alive() also returns true while connecting
+    expect(waitFor([&]() { return client->connected(); }), "connect to the server failed");
     return client;
 }
 
