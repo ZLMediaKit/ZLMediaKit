@@ -82,9 +82,9 @@ MP4FileIO::Reader MP4FileIO::createReader(){
 #endif
 
 void MP4FileDisk::openFile(const char *file, const char *mode) {
-    // 创建文件  [AUTO-TRANSLATED:bd145ed5]
-    // Create a file
-    auto fp = File::create_file(file, mode);
+    // 读模式("r"开头)要求文件已存在，直接打开；写模式才创建文件及其所在目录
+    // Read modes ("r...") require an existing file, so just open it; only write modes create the file and its directories
+    auto fp = mode[0] == 'r' ? fopen(file, mode) : File::create_file(file, mode);
     if(!fp){
         throw std::runtime_error(string("打开文件失败:") + file);
     }

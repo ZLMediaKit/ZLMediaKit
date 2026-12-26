@@ -44,6 +44,7 @@ set(GATING_TESTS
   test_amf
   test_hls_cookie_data
   test_hls_master_playlist
+  test_mp4_open_missing_file
   test_http_cookie_path_bounds
   test_media_source_tracks
   test_rtcp_xr_bounds
