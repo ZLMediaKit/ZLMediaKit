@@ -280,7 +280,31 @@ API_EXPORT uint64_t API_CALL mk_media_source_get_create_stamp(const mk_media_sou
 API_EXPORT int API_CALL mk_media_source_is_recording(const mk_media_source ctx,int type) {
     assert(ctx);
     MediaSource *src = (MediaSource *)ctx;
-    return src->isRecording((Recorder::type)type);
+    // ctx可能是mk_media_source_find2返回的借用指针：持有强引用跨越派发与执行，
+    // 防止任务执行前归属线程释放流的最后一个引用导致野指针
+    // Retain a strong reference across dispatch and completion: ctx may be a borrowed pointer
+    // from mk_media_source_find2, and the owner poller may drop the last source owner between
+    // enqueue and execution of the queued task.
+    std::shared_ptr<MediaSource> strong_src;
+    try {
+        strong_src = src->shared_from_this();
+    } catch (std::exception &ex) {
+        // 流已销毁，借用指针失效  [AUTO-TRANSLATED:mkir0]
+        // The source is gone, the borrowed pointer is stale
+        WarnL << ex.what();
+        return 0;
+    }
+    int flag = 0;
+    // isRecording读取录制器指针，必须在归属poller线程执行，避免与close等操作竞争
+    // isRecording reads recorder pointers; it must run on the owner poller thread to avoid racing close() etc.
+    try {
+        src->getOwnerPoller()->sync([&]() { flag = strong_src->isRecording((Recorder::type)type); });
+    } catch (std::exception &ex) {
+        // listener已销毁，流正在关闭
+        // The listener is gone, the stream is being torn down
+        WarnL << ex.what();
+    }
+    return flag;
 }
 
 API_EXPORT int API_CALL mk_media_source_get_bytes_speed(const mk_media_source ctx) {
@@ -299,18 +323,77 @@ API_EXPORT uint64_t API_CALL mk_media_source_get_alive_second(const mk_media_sou
 API_EXPORT int API_CALL mk_media_source_close(const mk_media_source ctx,int force){
     assert(ctx);
     MediaSource *src = (MediaSource *)ctx;
-    return src->close(force);
+    // ctx可能是mk_media_source_find2返回的借用指针：持有强引用跨越派发与执行，
+    // 防止任务执行前归属线程释放流的最后一个引用导致野指针
+    // Retain a strong reference across dispatch and completion: ctx may be a borrowed pointer
+    // from mk_media_source_find2, and the owner poller may drop the last source owner between
+    // enqueue and execution of the queued task.
+    std::shared_ptr<MediaSource> strong_src;
+    try {
+        strong_src = src->shared_from_this();
+    } catch (std::exception &ex) {
+        // 流已销毁，借用指针失效
+        // The source is gone, the borrowed pointer is stale
+        WarnL << ex.what();
+        return 0;
+    }
+    int flag = 0;
+    // close()就地销毁MultiMediaSourceMuxer中的rtmp/rtsp/ts/fmp4/hls等协议muxer，
+    // 必须切换到归属poller线程执行；在第三方线程调用会与归属线程的帧数据管线产生竞态，
+    // 导致野指针崩溃（上游WebApi的close_streams与无人观看自动关闭均先切换线程）
+    // close() destroys the protocol muxers held by MultiMediaSourceMuxer in place; it must run on
+    // the owner poller thread. Calling it from a foreign thread races the owner's frame pipeline
+    // and crashes with use-after-free. Upstream itself always hops first (WebApi close_streams,
+    // none-reader auto-close). sync() executes inline when already on the owner poller.
+    try {
+        src->getOwnerPoller()->sync([&]() { flag = strong_src->close(force); });
+    } catch (std::exception &ex) {
+        // listener已销毁，流正在关闭
+        // The listener is gone, the stream is being torn down
+        WarnL << ex.what();
+    }
+    return flag;
 }
 API_EXPORT int API_CALL mk_media_source_seek_to(const mk_media_source ctx,uint32_t stamp){
     assert(ctx);
     MediaSource *src = (MediaSource *)ctx;
-    return src->seekTo(stamp);
+    // 与mk_media_source_close一致：持有强引用跨越派发与执行
+    // Same as mk_media_source_close: retain a strong reference across dispatch and completion
+    std::shared_ptr<MediaSource> strong_src;
+    try {
+        strong_src = src->shared_from_this();
+    } catch (std::exception &ex) {
+        WarnL << ex.what();
+        return 0;
+    }
+    int flag = 0;
+    // seekTo可能修改点播播放器状态，切换到归属poller线程执行，与WebApi的seek行为一致
+    // seekTo mutates on-demand player state; hop to the owner poller, matching the WebApi seek behavior
+    try {
+        src->getOwnerPoller()->sync([&]() { flag = strong_src->seekTo(stamp); });
+    } catch (std::exception &ex) {
+        WarnL << ex.what();
+    }
+    return flag;
 }
 
 API_EXPORT void API_CALL mk_media_source_set_speed(const mk_media_source ctx, float speed) {
     assert(ctx);
     MediaSource *src = (MediaSource *)ctx;
     src->getOwnerPoller()->async([=]() mutable {  src->speed(speed); });
+}
+
+API_EXPORT mk_thread API_CALL mk_media_source_get_owner_thread(const mk_media_source ctx) {
+    assert(ctx);
+    MediaSource *src = (MediaSource *)ctx;
+    try {
+        return (mk_thread)src->getOwnerPoller().get();
+    } catch (std::exception &ex) {
+        // listener已销毁
+        // The listener is gone
+        WarnL << ex.what();
+        return nullptr;
+    }
 }
 
 API_EXPORT void API_CALL mk_media_source_start_send_rtp(const mk_media_source ctx, const char *dst_url, uint16_t dst_port, const char *ssrc, int con_type, on_mk_media_source_send_rtp_result cb, void *user_data) {
@@ -379,7 +462,26 @@ API_EXPORT void API_CALL mk_media_source_start_send_rtp4(const mk_media_source c
 API_EXPORT int API_CALL mk_media_source_stop_send_rtp(const mk_media_source ctx){
     assert(ctx);
     MediaSource *src = (MediaSource *) ctx;
-    return src->stopSendRtp("");
+    // 与mk_media_source_close一致：持有强引用跨越派发与执行
+    // Same as mk_media_source_close: retain a strong reference across dispatch and completion
+    std::shared_ptr<MediaSource> strong_src;
+    try {
+        strong_src = src->shared_from_this();
+    } catch (std::exception &ex) {
+        WarnL << ex.what();
+        return 0;
+    }
+    int flag = 0;
+    // stopSendRtp修改_rtp_sender表，而start_send_rtp的成功回调在归属poller线程插入该表，
+    // 必须切换线程执行，否则产生数据竞争（上游WebApi的stopSendRtp同样先切换线程）
+    // stopSendRtp mutates the _rtp_sender map while the start_send_rtp completion path inserts
+    // into it on the owner poller; hop to the owner poller (as the WebApi stopSendRtp does)
+    try {
+        src->getOwnerPoller()->sync([&]() { flag = strong_src->stopSendRtp(""); });
+    } catch (std::exception &ex) {
+        WarnL << ex.what();
+    }
+    return flag;
 }
 
 API_EXPORT void API_CALL mk_media_source_find(const char *schema,
