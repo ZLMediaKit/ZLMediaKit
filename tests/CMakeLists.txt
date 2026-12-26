@@ -46,6 +46,7 @@ set(GATING_TESTS
   test_hls_master_playlist
   test_mp4_open_missing_file
   test_http_cookie_path_bounds
+  test_mp4_multi_audio_track
   test_media_source_tracks
   test_mp4_vod_path_limit
   test_rtcp_xr_bounds

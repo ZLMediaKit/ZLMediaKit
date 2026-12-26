@@ -59,12 +59,25 @@ int MP4Demuxer::getAllTracks() {
     return mov_reader_getinfo(_mov_reader.get(),&s_on_track,this);
 }
 
+int MP4Demuxer::makeTrackIndex(TrackType type) const {
+    // 不同mp4文件的track_id不会完全一致，因此以"同类型的第几个track"生成index，确保多文件时能互相对应且同类型的多个track不冲突
+    // The track_id differs between mp4 files, so the index is made from the ordinal of the track within its type,
+    // which matches the tracks of multiple files and keeps multiple tracks of the same type distinct
+    int index = type;
+    for (auto &pr : _tracks) {
+        if (pr.second->getTrackType() == type) {
+            index += TrackMax;
+        }
+    }
+    return index;
+}
+
 void MP4Demuxer::onVideoTrack(uint32_t track, uint8_t object, int width, int height, const void *extra, size_t bytes) {
     auto video = Factory::getTrackByCodecId(getCodecByMovId(object));
     if (!video) {
         return;
     }
-    video->setIndex(track);
+    video->setIndex(makeTrackIndex(TrackVideo));
     _tracks.emplace(track, video);
     if (extra && bytes) {
         video->setExtraData((uint8_t *)extra, bytes);
@@ -76,7 +89,7 @@ void MP4Demuxer::onAudioTrack(uint32_t track, uint8_t object, int channel_count,
     if (!audio) {
         return;
     }
-    audio->setIndex(track);
+    audio->setIndex(makeTrackIndex(TrackAudio));
     _tracks.emplace(track, audio);
     if (extra && bytes) {
         audio->setExtraData((uint8_t *)extra, bytes);
@@ -176,7 +189,7 @@ Frame::Ptr MP4Demuxer::makeFrame(uint32_t track_id, Buffer::Ptr buf, int64_t pts
         }
     }
     if (ret) {
-        ret->setIndex(track_id);
+        ret->setIndex(it->second->getIndex());
         it->second->inputFrame(ret);
     }
     return ret;
@@ -238,10 +251,7 @@ void MultiMP4Demuxer::openMP4(const string &files_string, const string &root_dir
     CHECK(!_demuxers.empty());
     _it = _demuxers.begin();
     for (auto &track : _it->second->getTracks(false)) {
-        auto clone_track(track->clone());
-        clone_track->setIndex(clone_track->getTrackType());
-        _tracks.emplace(clone_track->getIndex(), clone_track);
-        DebugL << "track index: " << track->getIndex() << " -> " << clone_track->getIndex();
+        _tracks.emplace(track->getIndex(), track->clone());
     }
 }
 
@@ -264,15 +274,21 @@ int64_t MultiMP4Demuxer::seekTo(int64_t stamp_ms) {
 }
 
 Frame::Ptr MultiMP4Demuxer::readFrame(bool &keyFrame, bool &eof) {
+    if (_it == _demuxers.end()) {
+        // 上次已经读到最后一个文件的结尾
+        // The end of the last file was already reached
+        keyFrame = false;
+        eof = true;
+        return nullptr;
+    }
     for (;;) {
         auto ret = _it->second->readFrame(keyFrame, eof);
         if (ret) {
-            ret->setIndex(ret->getTrackType());
+            auto ret2 = std::make_shared<FrameStamp>(ret);
+            ret2->setStamp(_it->first + ret->dts(), _it->first + ret->pts());
+            ret = std::move(ret2);
             auto it = _tracks.find(ret->getIndex());
             if (it != _tracks.end()) {
-                auto ret2 = std::make_shared<FrameStamp>(ret);
-                ret2->setStamp(_it->first + ret->dts(), _it->first + ret->pts());
-                ret = std::move(ret2);
                 it->second->inputFrame(ret);
             }
         }
