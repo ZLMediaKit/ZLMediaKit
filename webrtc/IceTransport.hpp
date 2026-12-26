@@ -361,7 +361,7 @@ protected:
     virtual void processResponse(const StunPacket::Ptr& packet, const Pair::Ptr& pair);
     virtual bool processChannelData(const uint8_t* data, size_t len, const Pair::Ptr& pair);
     virtual StunPacket::Authentication checkRequestAuthentication(const StunPacket::Ptr& packet, const Pair::Ptr& pair);
-    StunPacket::Authentication checkResponseAuthentication(const StunPacket::Ptr& request, const StunPacket::Ptr& packet, const Pair::Ptr& pair);
+    StunPacket::Authentication checkResponseAuthentication(const StunPacket::Ptr& request, const StunPacket::Ptr& packet);
     void processUnauthorizedResponse(const StunPacket::Ptr& response, const StunPacket::Ptr& request, const Pair::Ptr& pair, MsgHandler handler);
     virtual void handleBindingRequest(const StunPacket::Ptr& packet, const Pair::Ptr& pair);
     virtual void handleChannelData(uint16_t channel_number, const char* data, size_t len, const Pair::Ptr& pair) {};

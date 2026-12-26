@@ -244,19 +244,16 @@ StunPacket::Authentication IceTransport::checkRequestAuthentication(const StunPa
     return ret;
 }
 
-StunPacket::Authentication IceTransport::checkResponseAuthentication(const StunPacket::Ptr& request, const StunPacket::Ptr& packet, const Pair::Ptr& pair) {
+// STUN 只有请求才能回复错误；不合格的响应直接丢弃，不能再对其回复
+// Only a STUN request can be answered with an error, so an unacceptable response is just dropped
+StunPacket::Authentication IceTransport::checkResponseAuthentication(const StunPacket::Ptr& request, const StunPacket::Ptr& packet) {
     if (!packet->hasAttribute(StunAttribute::Type::FINGERPRINT)) {
-        sendUnauthorizedResponse(packet, pair);
         return StunPacket::Authentication::UNAUTHORIZED;
     }
 #if 0
     DebugL << "peer_ufrag: "  << request->getPeerUfrag() << ", peer_password: "  << request->getPeerPassword();
 #endif
-    auto ret = packet->checkAuthentication(request->getPeerUfrag(), request->getPeerPassword());
-    if (ret != StunPacket::Authentication::OK) {
-        sendUnauthorizedResponse(packet, pair);
-    }
-    return ret;
+    return packet->checkAuthentication(request->getPeerUfrag(), request->getPeerPassword());
 }
 
 void IceTransport::processResponse(const StunPacket::Ptr& packet, const Pair::Ptr& pair) {
@@ -280,7 +277,7 @@ void IceTransport::processResponse(const StunPacket::Ptr& packet, const Pair::Pt
         return;
     }
 
-    if (StunPacket::Authentication::OK != checkResponseAuthentication(request, packet, pair)) {
+    if (StunPacket::Authentication::OK != checkResponseAuthentication(request, packet)) {
         WarnL << "checkRequestAuthentication fail: " << packet->dumpString();
         return;
     }
@@ -1533,7 +1530,7 @@ void IceAgent::handleGatheringCandidateResponse(const StunPacket::Ptr& packet, c
     auto srflx = packet->getAttribute<StunAttrXorMappedAddress>();
     if (!srflx) {
         WarnL << "Binding request missing XOR_MAPPED_ADDRESS attribute";
-        sendErrorResponse(packet, pair, StunAttrErrorCode::Code::BadRequest);
+        return;
     }
 
     CandidateInfo candidate;
@@ -1583,7 +1580,7 @@ void IceAgent::handleConnectivityCheckResponse(const StunPacket::Ptr& packet, co
     auto srflx = packet->getAttribute<StunAttrXorMappedAddress>();
     if (!srflx) {
         WarnL << "Binding request missing XOR_MAPPED_ADDRESS attribute";
-        sendErrorResponse(packet, pair, StunAttrErrorCode::Code::BadRequest);
+        return;
     }
 
     if (!pair->_relayed_addr) {
@@ -1639,7 +1636,7 @@ void IceAgent::handleNominatedResponse(const StunPacket::Ptr& packet, const Pair
     auto srflx = packet->getAttribute<StunAttrXorMappedAddress>();
     if (!srflx) {
         WarnL << "Binding request missing XOR_MAPPED_ADDRESS attribute";
-        sendErrorResponse(packet, pair, StunAttrErrorCode::Code::BadRequest);
+        return;
     }
 
     onCompleted(pair);
@@ -1659,7 +1656,7 @@ void IceAgent::handleAllocateResponse(const StunPacket::Ptr& packet, const Pair:
     auto srflx = packet->getAttribute<StunAttrXorMappedAddress>();
     if (!srflx) {
         WarnL << "Binding request missing XOR_MAPPED_ADDRESS attribute";
-        sendErrorResponse(packet, pair, StunAttrErrorCode::Code::BadRequest);
+        return;
     }
 
 #if 0
@@ -1677,7 +1674,7 @@ void IceAgent::handleAllocateResponse(const StunPacket::Ptr& packet, const Pair:
     auto relay = packet->getAttribute<StunAttrXorRelayedAddress>();
     if (!relay) {
         WarnL << "Binding request missing XOR_RELAYED_ADDRESS attribute";
-        sendErrorResponse(packet, pair, StunAttrErrorCode::Code::BadRequest);
+        return;
     }
 
     CandidateInfo candidate;
