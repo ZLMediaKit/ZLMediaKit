@@ -29,9 +29,9 @@ public:
 
     void start(const toolkit::EventPoller::Ptr &poller, TrackListener *listener);
     bool inputFrame(const Frame::Ptr &frame) override;
-    bool addTrack(const Track::Ptr &track) override { return _delegate.addTrack(track); }
+    bool addTrack(const Track::Ptr &track) override;
     void addTrackCompleted() override { _delegate.addTrackCompleted(); }
-    void resetTracks() override { ((MediaSink &)_delegate).resetTracks(); }
+    void resetTracks() override { ((MediaSink &)_delegate).resetTracks(); _audio_index = -1; }
     std::vector<Track::Ptr> getTracks(bool ready = true) const override { return _delegate.getTracks(ready); }
     // 返回已进入媒体消费链的 frame 数，用于 HTTP-TS 输入健康检查。
     // Return the number of frames entering the media pipeline for HTTP-TS health checks.
@@ -51,6 +51,10 @@ private:
     MediaSinkDelegate _delegate;
     std::deque<std::pair<int64_t, std::function<void()> > > _frame_cache;
     uint64_t _input_frame_count = 0;
+    // 就绪前首个有数据的音频及其首帧时间戳
+    // The first audio with data before it is ready, and the timestamp of its first frame
+    int _audio_index = -1;
+    uint64_t _audio_stamp = 0;
 };
 
 class HlsPlayer: public  HttpClientImp, public PlayerBase, public HlsParser {

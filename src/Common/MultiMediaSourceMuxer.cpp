@@ -9,6 +9,7 @@
 */
 
 #include <math.h>
+#include <unordered_map>
 #include "Common/config.h"
 #include "MultiMediaSourceMuxer.h"
 #include "Thread/WorkThreadPool.h"
@@ -68,7 +69,7 @@ public:
             setCurrentStamp(frame->dts());
             resetTimer(EventPoller::getCurrentPoller());
         }
-        auto &last_dts = _last_dts[frame->getTrackType()];
+        auto &last_dts = _last_dts[frame->getIndex()];
         if (last_dts > frame->dts()) {
             WarnL << "Dts decrease: " << last_dts << "->" << frame->dts()
                   << ", flush paced sender cache: " << _cache.size();
@@ -154,7 +155,7 @@ private:
 private:
     uint32_t _paced_sender_ms;
     uint64_t _virtual_pos = 0;
-    uint64_t _last_dts[2] = {0, 0};
+    std::unordered_map<int/*track index*/, uint64_t> _last_dts;
     OnFrame _cb;
     Ticker _ticker;
     Timer::Ptr _timer;

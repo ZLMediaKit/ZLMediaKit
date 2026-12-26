@@ -8,6 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
 #include "MediaSink.h"
 #include "Common/config.h"
 #include "Extension/Factory.h"
@@ -50,6 +51,8 @@ bool MediaSink::addTrack(const Track::Ptr &track_in) {
         WarnL << "Already add a same track: " << track->getIndex() << ", codec: " << track->getCodecName();
         return false;
     }
+    _track_order.erase(std::remove(_track_order.begin(), _track_order.end(), index), _track_order.end());
+    _track_order.emplace_back(index);
     _ticker.resetTime();
     _audio_add = track->getTrackType() == TrackAudio ? true : _audio_add;
     _track_ready_callback[index] = [this, track]() { onTrackReady(track); };
@@ -82,6 +85,7 @@ void MediaSink::resetTracks() {
     _mute_audio_maker = nullptr;
     _ticker.resetTime();
     _track_map.clear();
+    _track_order.clear();
     _frame_unread.clear();
     _track_ready_callback.clear();
 }
@@ -120,20 +124,8 @@ void MediaSink::checkTrackIfReady() {
 
     // 等待音频超时时间
     GET_CONFIG(uint32_t, kWaitAudioTrackDataMS, General::kWaitAudioTrackDataMS);
-    if (_max_track_size > 1) {
-        for (auto it = _track_map.begin(); it != _track_map.end();) {
-            if (it->second.first->getTrackType() == TrackAudio && _ticker.elapsedTime() > kWaitAudioTrackDataMS && !it->second.second) {
-                // 音频超时且完全没收到音频数据，忽略音频
-                auto index = it->second.first->getIndex();
-                WarnL << "Audio track index " << index << " codec " << it->second.first->getCodecName() << " receive no data for long "
-                      << _ticker.elapsedTime() << "ms. Ignore it!";
-                it = _track_map.erase(it);
-                _max_track_size -= 1;
-                _track_ready_callback.erase(index);
-            } else {
-                ++it;
-            }
-        }
+    if (_ticker.elapsedTime() > kWaitAudioTrackDataMS) {
+        eraseEmptyAudio();
     }
 
     if (!_all_track_ready) {
@@ -173,6 +165,30 @@ void MediaSink::checkTrackIfReady() {
             return;
         }
     }
+}
+
+void MediaSink::eraseEmptyAudio() {
+    if (_max_track_size <= 1) {
+        return;
+    }
+    for (auto it = _track_map.begin(); it != _track_map.end();) {
+        if (it->second.first->getTrackType() == TrackAudio && !it->second.second) {
+            // 完全没收到音频数据，忽略音频
+            auto index = it->second.first->getIndex();
+            WarnL << "Audio track index " << index << " codec " << it->second.first->getCodecName() << " receive no data for long "
+                  << _ticker.elapsedTime() << "ms. Ignore it!";
+            it = _track_map.erase(it);
+            _max_track_size -= 1;
+            _track_ready_callback.erase(index);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void MediaSink::ignoreEmptyAudio() {
+    eraseEmptyAudio();
+    checkTrackIfReady();
 }
 
 void MediaSink::addTrackCompleted() {
@@ -219,13 +235,16 @@ void MediaSink::emitAllTrackReady() {
 
         // 全部Track就绪，我们一次性把之前的帧输出  [AUTO-TRANSLATED:2431422b]
         // All Tracks are ready, we output all the previous frames at once
-        for (auto &pr : _frame_unread) {
-            if (_track_map.find(pr.first) == _track_map.end()) {
-                // 该Track已经被移除  [AUTO-TRANSLATED:d44bf74e]
-                // The Track has been removed
+        // rtmp/rtsp只支持一个音频且取最先就绪的，因此按添加顺序输出，确保选中首个音频
+        // rtmp/rtsp only support one audio and take the first ready one, so output in the order of adding to make it the first audio
+        for (auto index : _track_order) {
+            auto it = _frame_unread.find(index);
+            if (it == _frame_unread.end() || _track_map.find(index) == _track_map.end()) {
+                // 该Track没有缓存或已经被移除
+                // The Track has no cache or has been removed
                 continue;
             }
-            pr.second.for_each([&](const Frame::Ptr &frame) { MediaSink::inputFrame(frame); });
+            it->second.for_each([&](const Frame::Ptr &frame) { MediaSink::inputFrame(frame); });
         }
         _frame_unread.clear();
     } else {
@@ -246,11 +265,12 @@ void MediaSink::onAllTrackReady_l() {
 
 vector<Track::Ptr> MediaSink::getTracks(bool ready) const {
     vector<Track::Ptr> ret;
-    for (auto &pr : _track_map) {
-        if (ready && !pr.second.first->ready()) {
+    for (auto index : _track_order) {
+        auto it = _track_map.find(index);
+        if (it == _track_map.end() || (ready && !it->second.first->ready())) {
             continue;
         }
-        ret.emplace_back(pr.second.first);
+        ret.emplace_back(it->second.first);
     }
     return ret;
 }
@@ -317,6 +337,10 @@ bool MediaSink::addMuteAudioTrack() {
     audio->setIndex(MUTE_AUDIO_INDEX);
     audio->setExtraData(ADTS_CONFIG, 2);
     _track_map[MUTE_AUDIO_INDEX] = std::make_pair(audio, true);
+    // 上级补的静音音轨index相同，可能因没有数据被移除过，防止重复
+    // The mute audio added by the upstream has the same index and may have been removed for no data, avoid duplicates
+    _track_order.erase(std::remove(_track_order.begin(), _track_order.end(), MUTE_AUDIO_INDEX), _track_order.end());
+    _track_order.emplace_back(MUTE_AUDIO_INDEX);
     audio->addDelegate([this](const Frame::Ptr &frame) { return onTrackFrame(frame); });
     _mute_audio_maker = std::make_shared<MuteAudioMaker>();
     _mute_audio_maker->addDelegate([audio](const Frame::Ptr &frame) { return audio->inputFrame(frame); });

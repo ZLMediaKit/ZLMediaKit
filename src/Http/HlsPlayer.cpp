@@ -405,6 +405,9 @@ size_t HlsPlayer::getRecvTotalBytes() {
 void HlsDemuxer::start(const EventPoller::Ptr &poller, TrackListener *listener) {
     _frame_cache.clear();
     _delegate.setTrackListener(listener);
+    // ts支持多track，默认上限会丢弃后面的track(可能包含视频)
+    // ts supports multiple tracks, the default limit would drop the later ones (possibly the video)
+    _delegate.setMaxTrackCount(16);
 
     // 每50毫秒执行一次  [AUTO-TRANSLATED:e32f2140]
     // Execute once every 50 milliseconds
@@ -418,6 +421,16 @@ void HlsDemuxer::start(const EventPoller::Ptr &poller, TrackListener *listener) 
         strong_self->onTick();
         return true;
     }, poller);
+}
+
+bool HlsDemuxer::addTrack(const Track::Ptr &track) {
+    if (track->getTrackType() == TrackVideo && _delegate.getTracks(false).size() > 1 && _delegate.getTrack(TrackVideo, false)) {
+        // 放开上限只是为了保留全部音频；已有两个track时不再接收其他视频，否则它没有数据时会拖慢就绪
+        // The limit is raised only to keep all the audios; no more videos are accepted once there are two tracks, otherwise the
+        // readiness is delayed if the extra video has no data
+        return false;
+    }
+    return _delegate.addTrack(track);
 }
 
 void HlsDemuxer::pushTask(std::function<void()> task) {
@@ -434,7 +447,29 @@ bool HlsDemuxer::inputFrame(const Frame::Ptr &frame) {
     // To avoid the track preparation time being too long, all frames are directly consumed before it is ready
     // In order to avoid the track preparation time is too long, so before it is ready, all frames are consumed directly
     if (!_delegate.isAllTrackReady()) {
+        // 没有视频时解复用器不会通知track添加完毕；ts先有节目表再有数据，因此收到数据时已有多个track即认为添加完毕，
+        // 单track时仍等待wait_add_track_ms，防止后续还有视频
+        // The demuxer does not notify the completion without video; the program map of ts comes before the data, so the tracks are
+        // considered complete if there are already several ones when data arrives, a single track still waits for wait_add_track_ms
+        bool completed = _delegate.getTracks(false).size() > 1;
+        // 先输入帧，防止该track因较晚才有数据被忽略
+        // Input the frame first, so that its track is not ignored for having data late
         _delegate.inputFrame(frame);
+        if (completed && !_delegate.isAllTrackReady()) {
+            _delegate.addTrackCompleted();
+        }
+        if (!_delegate.isAllTrackReady() && frame->getTrackType() == TrackAudio) {
+            // 切片或文件的数据远快于播放速度到达，因此按某个音频的数据时长(而不是等待时长)判断其他音频是否没有数据
+            // The data of segments or files arrives much faster than playback, so whether the other audios have no data is determined
+            // by the data duration of one audio instead of the waiting time
+            GET_CONFIG(uint32_t, kWaitAudioTrackDataMS, General::kWaitAudioTrackDataMS);
+            if (_audio_index == -1) {
+                _audio_index = frame->getIndex();
+                _audio_stamp = frame->dts();
+            } else if (_audio_index == frame->getIndex() && frame->dts() > _audio_stamp + kWaitAudioTrackDataMS) {
+                _delegate.ignoreEmptyAudio();
+            }
+        }
         return true;
     }
 
