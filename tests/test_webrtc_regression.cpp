@@ -12,10 +12,14 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "Common/Parser.h"
 #include "Common/strCoding.h"
 #include "Http/HttpClient.h"
+#include "Network/Socket.h"
+#include "Poller/EventPoller.h"
+#include "../webrtc/IceTransport.hpp"
 #include "../webrtc/Sdp.h"
 
 using namespace std;
@@ -194,6 +198,42 @@ void testPlayCameraStreamWithoutFmtpParams() {
     expect(video->plan[0].codec == "H264", "answer should select H264");
 }
 
+class TestIceAgent : public RTC::IceAgent {
+public:
+    explicit TestIceAgent(const toolkit::EventPoller::Ptr &poller)
+        : IceAgent(nullptr, Implementation::Full, Role::Controlling, "localUfrag", "localPassword1234567890", poller) {}
+
+    using IceAgent::processResponse;
+    using IceAgent::sendRequest;
+
+    void sendSocketData(const toolkit::Buffer::Ptr &, const Pair::Ptr &, bool) override {}
+};
+
+// transaction id 是可能含有 0 的随机字节，每个请求都必须收到自己的响应
+// A transaction id is random bytes that may contain zeros, every request must get its own response
+void testIceTransactionIdWithZeroByte() {
+    using RTC::StunPacket;
+    const string password = "peerPassword1234567890";
+    auto agent = make_shared<TestIceAgent>(toolkit::EventPollerPool::Instance().getPoller());
+    string answered;
+    vector<StunPacket::Ptr> responses;
+    for (const char *id : { "\0aaaaaaaaaaa", "\0bbbbbbbbbbb" }) {
+        auto request = make_shared<StunPacket>(StunPacket::Class::REQUEST, StunPacket::Method::BINDING, id);
+        request->setPeerPassword(password);
+        agent->sendRequest(request, nullptr, [&answered, id](const StunPacket::Ptr &, const RTC::IceTransport::Pair::Ptr &) { answered += id[1]; });
+
+        auto response = request->createSuccessResponse();
+        response->setPassword(password);
+        response->serialize();
+        responses.emplace_back(StunPacket::parse((const uint8_t *)response->data(), response->size()));
+    }
+    // 响应的到达顺序与请求相反
+    // The responses arrive in the reverse order of the requests
+    agent->processResponse(responses[1], nullptr);
+    agent->processResponse(responses[0], nullptr);
+    expect(answered == "ba", "every STUN request should get its own response");
+}
+
 } // namespace
 
 int main() {
@@ -202,6 +242,7 @@ int main() {
         testDeleteWebrtcLocationQueryRoundTrip();
         testFmtpWithoutParameters();
         testPlayCameraStreamWithoutFmtpParams();
+        testIceTransactionIdWithZeroByte();
         cout << "test_webrtc_regression passed" << endl;
         return 0;
     } catch (const exception &ex) {
