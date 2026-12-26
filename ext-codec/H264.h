@@ -43,13 +43,11 @@ public:
     }
 
     bool keyFrame() const override {
-        auto nal_ptr = (uint8_t *) this->data() + this->prefixSize();
-        return H264_TYPE(*nal_ptr) == NAL_IDR && decodeAble();
+        return naluType() == NAL_IDR && decodeAble();
     }
 
     bool configFrame() const override {
-        auto nal_ptr = (uint8_t *) this->data() + this->prefixSize();
-        switch (H264_TYPE(*nal_ptr)) {
+        switch (naluType()) {
             case NAL_SPS:
             case NAL_PPS: return true;
             default: return false;
@@ -57,8 +55,7 @@ public:
     }
 
     bool dropAble() const override {
-        auto nal_ptr = (uint8_t *) this->data() + this->prefixSize();
-        switch (H264_TYPE(*nal_ptr)) {
+        switch (naluType()) {
             case NAL_SEI:
             case NAL_AUD: return true;
             default: return false;
@@ -66,11 +63,23 @@ public:
     }
 
     bool decodeAble() const override {
+        if (this->size() < this->prefixSize() + 2) {
+            // 至少需要1字节nalu头和1字节slice数据才能判断
+            // At least 1 byte of nalu header and 1 byte of slice data are required
+            return false;
+        }
         auto nal_ptr = (uint8_t *) this->data() + this->prefixSize();
         auto type = H264_TYPE(*nal_ptr);
         // 多slice情况下, first_mb_in_slice 表示其为一帧的开始  [AUTO-TRANSLATED:80e88e88]
         // // In the case of multiple slices, first_mb_in_slice indicates the start of a frame
         return type >= NAL_B_P && type <= NAL_IDR && (nal_ptr[1] & 0x80);
+    }
+
+private:
+    // 获取nalu类型，没有nalu数据时返回-1
+    // Get the nalu type, return -1 if there is no nalu data
+    int naluType() const {
+        return this->size() > this->prefixSize() ? H264_TYPE(this->data()[this->prefixSize()]) : -1;
     }
 };
 
