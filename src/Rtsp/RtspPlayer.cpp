@@ -377,7 +377,9 @@ void RtspPlayer::handleResSETUP(const Parser &parser, unsigned int track_idx) {
             pRtcpSockRef = createSocket();
             // 目前组播仅支持ipv4  [AUTO-TRANSLATED:8215bfd2]
             // Currently, multicast only supports IPv4
-            if (!pRtcpSockRef->bindUdpSock(0, "0.0.0.0")) {
+            // 随机端口不能开启端口复用，否则可能与其他socket共用同一个端口
+            // Port reuse must be disabled for a random port, otherwise it may share the port with another socket
+            if (!pRtcpSockRef->bindUdpSock(0, "0.0.0.0", false)) {
                 // 分配端口失败  [AUTO-TRANSLATED:59ecd25d]
                 // Port allocation failed
                 throw runtime_error("open udp socket failed");
