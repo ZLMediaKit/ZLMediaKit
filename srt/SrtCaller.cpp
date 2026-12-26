@@ -86,7 +86,10 @@ void SrtCaller::onConnect() {
     //DebugL;
 
     _socket = Socket::createSocket(_poller, false);
-    _socket->bindUdpSock(0, _url._addr.ss_family == AF_INET ? "0.0.0.0" : "::");
+    // 随机端口不能开启端口复用，否则系统可能分配其他socket正在使用的端口，导致互相收走对方的数据
+    // Port reuse must be disabled for a random port, otherwise the system may allocate a port used by another socket, and they
+    // would receive the data of each other
+    _socket->bindUdpSock(0, _url._addr.ss_family == AF_INET ? "0.0.0.0" : "::", false);
     _socket->bindPeerAddr((struct sockaddr *)&_url._addr, 0, true);
 
     weak_ptr<SrtCaller> weak_self = shared_from_this();
