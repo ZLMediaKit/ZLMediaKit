@@ -19,19 +19,22 @@ static bool setSecret(const char *value) {
 }
 
 int main() {
-    const std::string configured = "from-file";
-    if (!setSecret(nullptr) || API::resolveSecret(configured) != configured) {
+    if (!setSecret(nullptr) || !API::readEnvSecret().empty()) {
         return 1;
     }
-    if (!setSecret("from-env") || API::resolveSecret(configured) != "from-env"
-        || API::resolveSecret("reloaded") != "from-env") {
+    if (!setSecret("") || !API::readEnvSecret().empty()) {
         return 2;
     }
-    if (!setSecret("") || API::resolveSecret("reloaded") != "reloaded") {
+    if (!setSecret(API::kDefaultSecret) || !API::readEnvSecret().empty()) {
         return 3;
     }
-    if (!setSecret(API::kDefaultSecret) || API::resolveSecret(configured) != configured) {
+    const std::string configured = "from-file";
+    if (!setSecret("from-env") || API::resolveSecret(configured) != "from-env") {
         return 4;
+    }
+    // The environment is read once, so later changes are ignored.
+    if (!setSecret("changed") || API::resolveSecret(configured) != "from-env") {
+        return 5;
     }
     return 0;
 }

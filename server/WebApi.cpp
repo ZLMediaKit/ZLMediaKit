@@ -802,7 +802,7 @@ static constexpr size_t kLoginedCookieLifeSeconds = 24 * 3600;
 template <typename T>
 void check_secret(toolkit::SockInfo &sender, mediakit::HttpSession::KeyValue &headerOut, const HttpAllArgs<T> &allArgs, Json::Value &val) {
     GET_CONFIG(std::string, configured_secret, API::kSecret);
-    const auto api_secret = API::resolveSecret(configured_secret);
+    const auto &api_secret = API::resolveSecret(configured_secret);
 
     auto ip = sender.get_peer_ip();
     if (!HttpFileManager::isIPAllowed(ip)) {
@@ -2547,7 +2547,7 @@ void installWebApi() {
 
         CHECK_ARGS("digest");
         GET_CONFIG(std::string, configured_secret, API::kSecret);
-        const auto api_secret = API::resolveSecret(configured_secret);
+        const auto &api_secret = API::resolveSecret(configured_secret);
 
         auto unlogin_cookie = HttpCookieManager::Instance().getCookie(kUnLoginCookieName, allArgs.getParser().getHeader());
         // MD5("zlmediakit:"+${secret}+":" +${cookie})

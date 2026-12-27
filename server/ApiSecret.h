@@ -18,12 +18,14 @@ namespace API {
 
 constexpr char kDefaultSecret[] = "035c73f7-bb6b-4889-a715-d9eb2d1925cc";
 
-inline std::string resolveSecret(const std::string &configured) {
+inline std::string readEnvSecret() {
     const char *env = std::getenv("ZLM_API_SECRET");
-    if (env && *env && std::strcmp(env, kDefaultSecret) != 0) {
-        return env;
-    }
-    return configured;
+    return env && std::strcmp(env, kDefaultSecret) != 0 ? env : "";
+}
+
+inline const std::string &resolveSecret(const std::string &configured) {
+    static const std::string env_secret = readEnvSecret();
+    return env_secret.empty() ? configured : env_secret;
 }
 
 } // namespace API
