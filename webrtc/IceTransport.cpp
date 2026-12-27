@@ -262,7 +262,7 @@ StunPacket::Authentication IceTransport::checkResponseAuthentication(const StunP
 void IceTransport::processResponse(const StunPacket::Ptr& packet, const Pair::Ptr& pair) {
     // TraceL;
 
-    auto it = _response_handlers.find(packet->getTransactionId().data());
+    auto it = _response_handlers.find(packet->getTransactionId());
     if (it == _response_handlers.end()) {
         WarnL << "not support stun transaction_id ignore: " << packet->dumpString(true);
         return;
@@ -415,7 +415,7 @@ void IceTransport::sendErrorResponse(const StunPacket::Ptr& packet, const Pair::
 
 void IceTransport::sendRequest(const StunPacket::Ptr& packet, const Pair::Ptr& pair, MsgHandler handler) {
     // TraceL;
-    _response_handlers.emplace(packet->getTransactionId().data(), RequestInfo(packet, std::move(handler), pair));
+    _response_handlers.emplace(packet->getTransactionId(), RequestInfo(packet, std::move(handler), pair));
     sendPacket(packet, pair);
 }
 
