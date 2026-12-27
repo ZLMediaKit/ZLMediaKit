@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
  *
  * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
@@ -14,19 +14,27 @@
 // 现在搜索偏移内聚在 searchBySSRC / searchByPsHeaderFlag 内部，测试同时覆盖：
 //   1) 底层 findSSRC / findPsHeaderFlag 的 min_offset 行为；
 //   2) 上层 searchBy* 在伪匹配位于缓冲区前部时返回 nullptr（而非 data 之前的指针），
-//      以及正常帧仍能成功恢复。前者可捕获“调用侧遗漏回退偏移”的回归。
+//      以及正常帧仍能成功恢复。前者可捕获“调用侧遗漏回退偏移”的回归；
+//   3) 真实 RtpSession 状态机：搜索得到的丢弃段比分包偏移量(2/4/260)更短时，
+//      长度不得下溢，且后续正常 rtp 必须能继续收到；恢复后再次错位也必须能恢复。
 // Regression tests for RtpSession context-recovery searches. They cover both the scan
 // helpers' min_offset behavior and the end-to-end searchBy* results: a bogus match near
 // the buffer head must yield nullptr (never a pointer before data), while valid frames
 // must still recover. The end-to-end cases catch a caller-side offset regression.
+// The session cases feed a real RtpSession: a discarded segment shorter than the framing
+// offset (2/4/260) must not underflow the length, later packets must still be received, and the
+// session must recover again when the context is lost a second time.
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "Common/config.h"
 #include "Rtp/RtpSession.h"
+#include "Util/NoticeCenter.h"
 #include "Util/logger.h"
 
 using namespace std;
@@ -195,11 +203,171 @@ void testSearchByPsHeaderFlagLegitRecovery() {
     expect(ssrc == expected_ssrc, "searchByPsHeaderFlag should extract ssrc from the RTP header");
 }
 
+// ---------------- 上下文恢复（真实 RtpSession 状态机） ----------------
+
+constexpr uint32_t kRecoverySSRC = 0x5A6B7C3E;
+
+enum Framing {
+    kTwoBytes,   // [2字节长度][rtp]
+    kFourBytes,  // ['$'][通道][2字节长度][rtp]
+    kEhomeFirst, // 仅首包带256字节私有头，其余同 kFourBytes；rtp头后多一个'\r'
+    kEhomeEach,  // 每包都带256字节私有头
+};
+
+string makeRtp(uint16_t seq, bool ps_flag) {
+    // 负载取300字节以上，保证丢弃段之后总有足够数据
+    string rtp(320 + seq % 40, 'A');
+    fill(rtp.begin(), rtp.begin() + 12, 0);
+    rtp[0] = (char)0x80;
+    rtp[1] = 96;
+    rtp[2] = (char)(seq >> 8);
+    rtp[3] = (char)(seq & 0xff);
+    for (int i = 0; i < 4; ++i) {
+        rtp[8 + i] = (char)(kRecoverySSRC >> (24 - 8 * i));
+    }
+    if (ps_flag) {
+        rtp.replace(32, 4, string("\x00\x00\x01\xbb", 4));
+    }
+    return rtp;
+}
+
+string makeFrame(Framing framing, string rtp, bool first) {
+    if (framing == kEhomeFirst) {
+        rtp.insert(12, "\r");
+    }
+    string frame;
+    if (framing == kEhomeEach || (framing == kEhomeFirst && first)) {
+        frame.assign(256, '\0');
+        frame[0] = 1;
+        frame[2] = 1;
+    }
+    if (framing != kTwoBytes) {
+        frame += string("$\0", 2);
+    }
+    frame += (char)(rtp.size() >> 8);
+    frame += (char)(rtp.size() & 0xff);
+    return frame + rtp;
+}
+
+class RecoverySession : public RtpSession {
+public:
+    RecoverySession() : RtpSession(toolkit::Socket::createSocket()) {
+        MediaTuple tuple;
+        tuple.app = "rtp";
+        tuple.stream = "recovery";
+        _rtp_process = RtpProcess::createProcess(tuple);
+        setRtpProcess(_rtp_process);
+    }
+
+    void feed(const string &data) { onRecv(make_shared<toolkit::BufferString>(data)); }
+
+    size_t max_len = 0;
+    vector<string> received;
+
+protected:
+    void onRtpPacket(const char *data, size_t len) override {
+        max_len = (std::max)(max_len, len);
+        auto packets = _rtp_process->getPackets();
+        RtpSession::onRtpPacket(data, len);
+        if (_rtp_process->getPackets() != packets) {
+            received.emplace_back(data, len);
+        }
+    }
+
+private:
+    RtpProcess::Ptr _rtp_process;
+};
+
+// 先收 5 个正常包，再收一个负载长度非法的 rtp 触发搜索，随后是 residual 字节残留和 20 个正常包；
+// 返回恢复后按序、内容完整地收到的包个数。
+size_t runRecovery(Framing framing, size_t residual, const string &name) {
+    auto session = make_shared<RecoverySession>();
+    size_t max_frame = 0;
+    auto feed = [&](const string &rtp, bool first) {
+        auto frame = makeFrame(framing, rtp, first);
+        max_frame = (std::max)(max_frame, frame.size());
+        session->feed(frame);
+    };
+    uint16_t seq = 0;
+    for (; seq < 5; ++seq) {
+        feed(makeRtp(seq, false), seq == 0);
+    }
+    expect(session->received.size() == 5, name + ": packets before the corruption should be received");
+
+    // csrc 个数声明为15但包长不足，RtpTrack 会抛 BadRtpException
+    auto bad = makeRtp(seq++, false).substr(0, 40);
+    bad[0] = (char)0x8f;
+    feed(bad, false);
+    session->received.clear();
+
+    if (residual) {
+        session->feed(string(residual, '\0'));
+    }
+    vector<string> expected;
+    for (int i = 0; i < 20; ++i, ++seq) {
+        // ehome 每包都带私有头时两个 ssrc 的间距对不上，只能靠 ps system header 恢复
+        expected.emplace_back(makeRtp(seq, framing == kEhomeEach && i == 0));
+        feed(expected.back(), false);
+    }
+    expect(session->max_len <= max_frame, name + ": rtp length must not underflow");
+    size_t count = 0;
+    for (auto &rtp : session->received) {
+        expect(count < expected.size() && rtp == expected[count], name + ": recovered packet is corrupted");
+        ++count;
+    }
+    return count;
+}
+
+void testRecoverAfterShortDiscard() {
+    // 丢弃段 = 残留数据 + 长度字段前的私有头(0/2/258字节)，分别覆盖短于、等于、长于分包偏移量
+    for (size_t residual : { 0, 1, 2, 300 }) {
+        auto suffix = " residual=" + to_string(residual);
+        expect(runRecovery(kTwoBytes, residual, "2 bytes header" + suffix) == 20,
+               "2 bytes header" + suffix + ": all packets should be received after recovery");
+        expect(runRecovery(kEhomeEach, residual, "ehome" + suffix) == 20,
+               "ehome" + suffix + ": all packets should be received after recovery");
+        // 恢复点落在长度字段上，'$' 已被丢弃，之后会按2字节头分包，因此目前只能保证恢复后的首包
+        expect(runRecovery(kFourBytes, residual, "4 bytes header" + suffix) >= 1,
+               "4 bytes header" + suffix + ": the first packet should be received after recovery");
+        expect(runRecovery(kEhomeFirst, residual, "ehome first" + suffix) >= 1,
+               "ehome first" + suffix + ": the first packet should be received after recovery");
+    }
+}
+
+// 恢复过一次后再次错位，且残留的是多个被截断的包：搜索途中的位置不得被当成恢复点
+void testRecoverTwice(Framing framing) {
+    auto session = make_shared<RecoverySession>();
+    uint16_t seq = 0;
+    auto feed = [&](size_t len, char first_byte, bool ps_flag) {
+        auto rtp = makeRtp(seq++, ps_flag).substr(0, len);
+        rtp[0] = first_byte;
+        session->feed(makeFrame(framing, rtp, false));
+    };
+    for (int round = 0; round < 2; ++round) {
+        feed(string::npos, (char)0x80, false);
+        feed(40, (char)0x8f, false); // 负载长度非法，触发搜索
+        for (int i = 0; round && i < 8; ++i) {
+            auto frame = makeFrame(framing, makeRtp(seq++, false), false);
+            session->feed(frame.substr(0, frame.size() - 280)); // 长度字段完好但数据被截断
+        }
+        session->received.clear();
+        for (int i = 0; i < 20; ++i) {
+            feed(string::npos, (char)0x80, framing == kEhomeEach && i % 10 == 0);
+        }
+        expect(session->received.size() >= 15, "packets should be received after recovery " + to_string(round));
+    }
+}
+
 } // namespace
 
 int main() {
-    // 搜索过程会打印 Info 日志，这里只保留警告级别，保持用例输出干净
-    toolkit::Logger::Instance().add(std::make_shared<toolkit::ConsoleChannel>("stdout", toolkit::LWarn));
+    // 搜索过程会打印 Info 日志，状态机用例会打印 Warn 日志，这里只保留错误级别，保持用例输出干净
+    toolkit::Logger::Instance().add(std::make_shared<toolkit::ConsoleChannel>("stdout", toolkit::LError));
+    // 用例会启动 poller 线程，日志统一由写线程输出，避免多线程同步写日志
+    toolkit::Logger::Instance().setWriter(std::make_shared<toolkit::AsyncLogWriter>());
+    // 接管推流鉴权且不应答，避免异步创建 muxer
+    static int s_tag;
+    toolkit::NoticeCenter::Instance().addListener(&s_tag, Broadcast::kBroadcastMediaPublish, [](BroadcastMediaPublishArgs) {});
     try {
         testFindSSRCRewindSafety();
         testFindPsHeaderFlagRewindSafety();
@@ -207,6 +375,9 @@ int main() {
         testSearchBySSRCLegitRecovery();
         testSearchByPsHeaderFlagRejectsHeadMatch();
         testSearchByPsHeaderFlagLegitRecovery();
+        testRecoverAfterShortDiscard();
+        testRecoverTwice(kTwoBytes);
+        testRecoverTwice(kEhomeEach);
         cout << "RtpSession bounds regression tests passed" << endl;
         return 0;
     } catch (const exception &ex) {

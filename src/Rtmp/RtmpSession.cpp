@@ -137,8 +137,13 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
     _media_info.parse(_media_info.getUrl());
 
     auto now_stream_index = _now_stream_index;
-    auto on_res = [this, token, now_stream_index](const string &err, const ProtocolOption &option) {
+    // 等待鉴权结果期间，可能收到其他流的请求，必须使用发起鉴权时的媒体信息
+    // The request of another stream may be received while waiting for the authentication result, so the media info at the time
+    // of the authentication must be used
+    auto media_info = _media_info;
+    auto on_res = [this, token, now_stream_index, media_info](const string &err, const ProtocolOption &option) {
         _now_stream_index = now_stream_index;
+        _media_info = media_info;
         if (!err.empty()) {
             sendStatus({ "level", "error",
                          "code", "NetStream.Publish.BadAuth",
@@ -340,10 +345,12 @@ void RtmpSession::doPlayResponse(const string &err,const std::function<void(bool
 
     //鉴权成功，查找媒体源并回复
     weak_ptr<RtmpSession> weak_self = static_pointer_cast<RtmpSession>(shared_from_this());
-    MediaSource::findAsync(_media_info, weak_self.lock(), [weak_self,cb](const MediaSource::Ptr &src){
+    auto media_info = _media_info;
+    MediaSource::findAsync(media_info, weak_self.lock(), [weak_self,cb,media_info](const MediaSource::Ptr &src){
         auto rtmp_src = dynamic_pointer_cast<RtmpMediaSource>(src);
         auto strong_self = weak_self.lock();
         if(strong_self){
+            strong_self->_media_info = media_info;
             strong_self->sendPlayResponse("", rtmp_src);
         }
         cb(rtmp_src.operator bool());
@@ -360,17 +367,21 @@ void RtmpSession::doPlay(AMFDecoder &dec){
         }
     }));
     auto now_stream_index = _now_stream_index;
-    Broadcast::AuthInvoker invoker = [weak_self, token, now_stream_index](const string &err) {
+    // 与推流一致，必须使用发起鉴权时的媒体信息
+    // Same as publishing, the media info at the time of the authentication must be used
+    auto media_info = _media_info;
+    Broadcast::AuthInvoker invoker = [weak_self, token, now_stream_index, media_info](const string &err) {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
             return;
         }
-        strong_self->async([weak_self, err, token, now_stream_index]() {
+        strong_self->async([weak_self, err, token, now_stream_index, media_info]() {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
                 return;
             }
             strong_self->_now_stream_index = now_stream_index;
+            strong_self->_media_info = media_info;
             strong_self->doPlayResponse(err, [token](bool) {});
         });
     };

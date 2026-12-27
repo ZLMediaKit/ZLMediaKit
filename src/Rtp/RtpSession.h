@@ -43,6 +43,7 @@ protected:
     // Received RTP callback
     void onRtpPacket(const char *data, size_t len) override;
     // RtpSplitter override
+    ssize_t onRecvHeader(const char *data, size_t len) override;
     const char *onSearchPacketTail(const char *data, size_t len) override;
     // 搜寻SSRC，min_offset 保证匹配点前有足够字节供回退  [AUTO-TRANSLATED:2cfec2e1]
     // Search for SSRC, min_offset ensures enough bytes are available before the match to rewind

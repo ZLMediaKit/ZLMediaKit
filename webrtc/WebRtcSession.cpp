@@ -32,7 +32,9 @@ static string getUserName(const char *buf, size_t len) {
     // 收到binding request请求  [AUTO-TRANSLATED:eff4d773]
     // Received binding request
     auto vec = split(packet->getUsername(), ":");
-    return vec[0];
+    // split会丢弃空片段，结果可能为空数组，取下标前必须判空
+    // split drops empty segments and may return an empty vector, so check it before indexing
+    return vec.empty() ? "" : vec[0];
 }
 
 EventPoller::Ptr WebRtcSession::queryPoller(const Buffer::Ptr &buffer) {
