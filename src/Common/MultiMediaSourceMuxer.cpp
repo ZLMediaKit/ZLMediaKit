@@ -592,6 +592,9 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
     auto tracks = getTracks(false);
     auto poller = getOwnerPoller(MediaSource::NullMediaSource());
     auto rtp_sender = std::make_shared<RtpSender>(poller);
+    // es只能发送一个音频，其他方式发送全部音频
+    // Only one audio can be sent in es mode, all the audios are sent in other modes
+    auto first_audio_index = args.data_type == MediaSourceEvent::SendRtpArgs::kRtpES ? _first_audio_index : nullptr;
 
     weak_ptr<MultiMediaSourceMuxer> weak_self = shared_from_this();
 
@@ -607,7 +610,7 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
         }
     });
 
-    rtp_sender->startSend(*this, args, [ssrc,ssrc_multi_send, weak_self, rtp_sender, cb, tracks, ring, poller](uint16_t local_port, const SockException &ex) mutable {
+    rtp_sender->startSend(*this, args, [ssrc,ssrc_multi_send, weak_self, rtp_sender, cb, tracks, ring, poller, first_audio_index](uint16_t local_port, const SockException &ex) mutable {
         cb(local_port, ex);
         auto strong_self = weak_self.lock();
         if (!strong_self || ex) {
@@ -620,7 +623,10 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
         rtp_sender->addTrackCompleted();
 
         auto reader = ring->attach(poller);
-        reader->setReadCB([rtp_sender](const Frame::Ptr &frame) {
+        reader->setReadCB([rtp_sender, first_audio_index](const Frame::Ptr &frame) {
+            if (first_audio_index && frame->getTrackType() == TrackAudio && frame->getIndex() != *first_audio_index) {
+                return;
+            }
             rtp_sender->inputFrame(frame);
         });
 
@@ -780,6 +786,11 @@ void MultiMediaSourceMuxer::onAllTrackReady() {
     if (listener) {
         listener->onAllTrackReady();
     }
+
+#if defined(ENABLE_RTPPROXY)
+    auto audio = getTrack(TrackAudio);
+    *_first_audio_index = audio ? audio->getIndex() : -1;
+#endif // ENABLE_RTPPROXY
 
     createGopCacheIfNeed();
     Stamp *first = nullptr;

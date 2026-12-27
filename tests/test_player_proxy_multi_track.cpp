@@ -8,10 +8,11 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
-// 拉流代理多track回归用例(不连接网络)
-// Regression tests for multiple tracks in the player proxy (no network connection)
+// 拉流代理多track回归用例(仅使用本机网络，不连接外部网络)
+// Regression tests for multiple tracks in the player proxy (only the local network is used, no external network connection)
 
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -396,9 +397,135 @@ void testProxy(const EventPoller::Ptr &poller) {
     expect(dump(getSourceTracks("single")) == "v256 a257 a258 a259 ", "unexpected tracks with schema: " + dump(getSourceTracks("single")));
 }
 
+#if defined(ENABLE_RTPPROXY)
+// 按负载内容统计收到的rtp字节数
+// Counts the received rtp bytes by the payload
+struct RtpBytes {
+    mutex mtx;
+    map<uint8_t, size_t> bytes;
+
+    // 等待收到指定负载的4000字节
+    // Waits for 4000 bytes of the payload
+    bool wait(uint8_t payload) {
+        for (int i = 0; i < 1000; ++i) {
+            {
+                lock_guard<mutex> lck(mtx);
+                if (bytes[payload] >= 4000) {
+                    return true;
+                }
+            }
+            usleep(10 * 1000);
+        }
+        return false;
+    }
+
+    bool has(uint8_t payload) {
+        lock_guard<mutex> lck(mtx);
+        return bytes.count(payload) > 0;
+    }
+};
+
+// es方式只能发送一个音频，应始终为首个音频，重连后音频变化时也一样；ps方式发送全部音频
+// Only one audio can be sent in es mode, it should always be the first one, even if the audios are changed after reconnecting; all
+// the audios are sent in ps mode
+void testSendRtp(const EventPoller::Ptr &poller) {
+    ProtocolOption option;
+    option.enable_mp4 = option.enable_hls = option.enable_hls_fmp4 = option.enable_ts = option.enable_fmp4 = false;
+    vector<Socket::Ptr> socks;
+    std::shared_ptr<OfflinePlayerProxy> proxy;
+    onceToken token(nullptr, [&]() {
+        poller->sync([&]() {
+            proxy = nullptr;
+            socks.clear();
+        });
+    });
+
+    vector<Track::Ptr> tracks;
+    auto play = [&](const vector<int> &audios) {
+        tracks = { makeTrack(CodecH264, 256) };
+        for (auto index : audios) {
+            tracks.emplace_back(makeTrack(CodecG711A, index));
+        }
+        proxy->play("test://127.0.0.1/es.ts", tracks);
+    };
+    poller->sync([&]() {
+        proxy = std::make_shared<OfflinePlayerProxy>(MediaTuple { DEFAULT_VHOST, "live", "es", "" }, option, 0, poller);
+        play({ 257, 258 });
+    });
+    auto start = [&](MediaSourceEvent::SendRtpArgs::DataType type) {
+        auto received = std::make_shared<RtpBytes>();
+        auto sock = Socket::createSocket(poller, false);
+        socks.emplace_back(sock);
+        expect(sock->bindUdpSock(0, "127.0.0.1", false), "bind udp port failed");
+        sock->setOnRead([received](const Buffer::Ptr &buf, struct sockaddr *, int) {
+            lock_guard<mutex> lck(received->mtx);
+            for (size_t i = RtpPacket::kRtpHeaderSize; i < buf->size(); ++i) {
+                ++received->bytes[(uint8_t)buf->data()[i]];
+            }
+        });
+        MediaSourceEvent::SendRtpArgs args;
+        args.data_type = type;
+        args.con_type = MediaSourceEvent::SendRtpArgs::kUdpActive;
+        args.only_audio = true;
+        args.ssrc = to_string(socks.size());
+        args.dst_url = "127.0.0.1";
+        args.dst_port = sock->get_local_port();
+        semaphore sem;
+        string err;
+        poller->sync([&]() {
+            MediaSource::find(DEFAULT_VHOST, "live", "es")->startSendRtp(args, [&](uint16_t, const SockException &ex) {
+                err = ex ? ex.what() : "";
+                sem.post();
+            });
+        });
+        sem.wait();
+        expect(err.empty(), "start sending rtp failed: " + err);
+        return received;
+    };
+    auto es = start(MediaSourceEvent::SendRtpArgs::kRtpES);
+    auto ps = start(MediaSourceEvent::SendRtpArgs::kRtpPS);
+
+    uint64_t dts = 0;
+    uint8_t mark = 0;
+    // 每次每个音频的负载内容都不同，防止被之前的数据干扰
+    // The payload is different for each audio and each time, to avoid being disturbed by the previous data
+    auto check = [&](const string &message) {
+        mark += 0x10;
+        poller->sync([&]() {
+            // 后面的音频先到，发送1秒
+            // The later audio comes first, send 1 second
+            for (int i = 0; i < 50; ++i, dts += 20) {
+                for (auto pos = tracks.size() - 1; pos > 0; --pos) {
+                    string data(160, (char)(mark + pos));
+                    auto frame = Factory::getFrameFromPtr(CodecG711A, &data[0], data.size(), dts, dts);
+                    frame->setIndex(tracks[pos]->getIndex());
+                    tracks[pos]->inputFrame(frame);
+                }
+            }
+        });
+        expect(es->wait(mark + 1), "the first audio is not sent " + message);
+        // udp本地收发是有序的，此时混入的其他音频也已经收到
+        // Local udp packets are in order, so any other audio mixed in has been received too
+        expect(!es->has(mark + 2), "the other audio is also sent " + message);
+    };
+    auto replay = [&](const vector<int> &audios) { poller->sync([&]() { play(audios); }); };
+    check("at the beginning");
+    expect(ps->wait(mark + 1) && ps->wait(mark + 2), "all the audios should be sent in ps mode");
+    replay({ 258 });
+    check("after the first one is removed");
+    replay({ 258, 259 });
+    check("after another one is added");
+    replay({ 261, 262 });
+    check("after the indexes are changed");
+}
+#endif // defined(ENABLE_RTPPROXY)
+
 } // namespace
 
 int main() {
+    // 多个线程同时打印日志
+    // Logs are printed by several threads at the same time
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     mINI::Instance()[General::kResetWhenRePlay] = 0;
     int ret = -1;
     auto poller = EventPollerPool::Instance().getPoller();
@@ -411,10 +538,20 @@ int main() {
             testMuteTrack(poller);
             testProxy(poller);
             ret = 0;
-            cout << "test_player_proxy_multi_track passed" << endl;
         } catch (const exception &ex) {
             cerr << "test_player_proxy_multi_track failed: " << ex.what() << endl;
         }
     });
+#if defined(ENABLE_RTPPROXY)
+    try {
+        testSendRtp(poller);
+    } catch (const exception &ex) {
+        cerr << "test_player_proxy_multi_track failed: " << ex.what() << endl;
+        ret = -1;
+    }
+#endif // defined(ENABLE_RTPPROXY)
+    if (!ret) {
+        cout << "test_player_proxy_multi_track passed" << endl;
+    }
     return ret;
 }
