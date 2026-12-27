@@ -162,9 +162,9 @@ void PlayerProxy::setTranslationInfo() {
 }
 
 static int getMaxTrackSize(const std::string &url, const std::string &schema) {
-    if (url.find(".m3u8") != std::string::npos || url.find(".ts") != std::string::npos || schema == "hls" || schema == "ts") {
-        // hls和ts协议才开放多track支持  [AUTO-TRANSLATED:6c5f8f04]
-        // Only hls and ts protocols support multiple tracks
+    if (url.find(".m3u8") != std::string::npos || url.find(".ts") != std::string::npos || schema == "hls" || schema == "ts" || strncasecmp(url.data(), "srt://", 6) == 0) {
+        // hls、ts和srt协议才开放多track支持
+        // Only hls, ts and srt protocols support multiple tracks
         return 16;
     }
     return 2;

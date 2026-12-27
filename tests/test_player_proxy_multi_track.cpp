@@ -298,6 +298,11 @@ public:
     void play(const string &url, vector<Track::Ptr> tracks) {
         _tracks = std::move(tracks);
         PlayerProxy::play(url);
+        if (url.compare(0, 6, "srt://") == 0) {
+            // srt是异步连接的，直接当做播放成功
+            // The srt is connected asynchronously, regard it as a successful playback directly
+            onPlayResult(SockException());
+        }
         for (auto &track : _tracks) {
             track->inputFrame(makeFrame(track, 0));
         }
@@ -377,6 +382,12 @@ void testProxy(const EventPoller::Ptr &poller) {
     expect(dump(tracks) == "v256 a259 ", "unexpected single proxy tracks: " + dump(tracks));
     single->play("test://127.0.0.1/single", reversed);
     expect(getSourceTracks("single") == tracks, "single output tracks should be kept when tracks are not changed");
+
+    // srt同样支持多track
+    // Multiple tracks are also supported by srt
+    auto srt = std::make_shared<OfflinePlayerProxy>(MediaTuple { DEFAULT_VHOST, "live", "srt", "" }, option, 0, poller);
+    srt->play("srt://127.0.0.1:1/srt", makeTracks());
+    expect(dump(getSourceTracks("srt")) == "v256 a257 a258 a259 ", "unexpected srt proxy tracks: " + dump(getSourceTracks("srt")));
 
     // 通过schema指定协议时同样支持多track
     // Multiple tracks are also supported when the protocol is specified by schema
