@@ -199,7 +199,16 @@ uint64_t MP4Demuxer::getDurationMS() const {
 
 /////////////////////////////////////////////////////////////////////////////////
 
-void MultiMP4Demuxer::openMP4(const string &files_string) {
+// 把文件路径限制在root_dir目录内
+static string limitToRootDir(const string &file, string root_dir) {
+    if (root_dir.back() != '/') {
+        root_dir.push_back('/');
+    }
+    // 已经是root_dir内的完整路径时先去掉该前缀，其他路径一律视为相对root_dir的路径
+    return File::absolutePath(start_with(file, root_dir) ? file.substr(root_dir.size()) : file, root_dir);
+}
+
+void MultiMP4Demuxer::openMP4(const string &files_string, const string &root_dir) {
     std::vector<std::string> files;
     if (File::is_dir(files_string)) {
         File::scanDir(files_string, [&](const string &path, bool is_dir) {
@@ -211,6 +220,12 @@ void MultiMP4Demuxer::openMP4(const string &files_string) {
         std::sort(files.begin(), files.end());
     } else {
         files = split(files_string, ";");
+        if (!root_dir.empty()) {
+            // 拆分后才得到真正要打开的文件，所以必须在此处逐个限制目录
+            for (auto &file : files) {
+                file = limitToRootDir(file, root_dir);
+            }
+        }
     }
 
     uint64_t duration_ms = 0;

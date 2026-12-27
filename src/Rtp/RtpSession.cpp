@@ -90,17 +90,6 @@ void RtpSession::onRtpPacket(const char *data, size_t len) {
         return;
     }
     if (!_is_udp) {
-        if (_search_rtp) {
-            // 搜索上下文期间，数据丢弃  [AUTO-TRANSLATED:e0a3b407]
-            // Data discarded during context search
-            if (_search_rtp_finished) {
-                // 下个包开始就是正确的rtp包了  [AUTO-TRANSLATED:a73a3a61]
-                // The next packet is the correct rtp packet
-                _search_rtp_finished = false;
-                _search_rtp = false;
-            }
-            return;
-        }
         GET_CONFIG(uint32_t, rtpMaxSize, Rtp::kRtpMaxSize);
         if (len > 1024 * rtpMaxSize) {
             _search_rtp = true;
@@ -185,12 +174,30 @@ static size_t constexpr kSSRCOffset = 2 + 4 + 4;
 // The length between rtp length and ps system header is fixed to 20 (keyframe identifier)
 static size_t constexpr kPSHeaderOffset = 2 + 4 + 4 + 4 + 20;
 
+ssize_t RtpSession::onRecvHeader(const char *data, size_t len) {
+    if (!_search_rtp) {
+        return RtpSplitter::onRecvHeader(data, len);
+    }
+    // 搜索上下文期间，这一段是待丢弃的残余数据，不是完整的rtp包，不能按包解析
+    // While searching for the context, this segment is residual data to be discarded, not a complete rtp packet
+    if (_search_rtp_finished) {
+        // 下个包开始就是正确的rtp包了  [AUTO-TRANSLATED:a73a3a61]
+        // The next packet is the correct rtp packet
+        _search_rtp_finished = false;
+        _search_rtp = false;
+    }
+    return 0;
+}
+
 const char *RtpSession::onSearchPacketTail(const char *data, size_t len) {
     if (!_search_rtp) {
         // tcp上下文正常，不用搜索ssrc  [AUTO-TRANSLATED:cab86669]
         // Tcp context is normal, no need to search ssrc
         return RtpSplitter::onSearchPacketTail(data, len);
     }
+    // 每轮搜索都重新判定，避免沿用上一次恢复的结果
+    // Re-evaluate on every search so that the result of the previous recovery is never reused
+    _search_rtp_finished = false;
     const char *rtp_ptr = nullptr;
     if (!_process) {
         InfoL << "ssrc未获取到，无法通过ssrc恢复tcp上下文；尝试搜索PsSystemHeader恢复tcp上下文。";
