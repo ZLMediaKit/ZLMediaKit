@@ -11,16 +11,24 @@
 // 拉流代理多track回归用例(仅使用本机网络，不连接外部网络)
 // Regression tests for multiple tracks in the player proxy (only the local network is used, no external network connection)
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "Common/MultiMediaSourceMuxer.h"
 #include "Common/config.h"
 #include "Extension/Factory.h"
 #include "Http/HlsPlayer.h"
 #include "Player/PlayerProxy.h"
+#include "Record/MP4Demuxer.h"
+#include "Record/MP4Muxer.h"
+#include "Util/File.h"
 #include "ext-codec/H264.h"
 
 using namespace std;
@@ -120,10 +128,11 @@ void testDemuxer(const EventPoller::Ptr &poller) {
         demuxer->inputFrame(makeFrame(tracks[i], 0));
     }
     expect(listener.completed, "demuxer should be ready");
-    // track与缓存的帧都按添加顺序输出，确保只支持一个音频的协议选中首个音频
-    // Both the tracks and the cached frames are output in the order of adding, so that protocols with only one audio take the first audio
-    expect(dump(demuxer->getTracks()) == "a258 a256 a300 v257 ", "unexpected demuxer tracks: " + dump(demuxer->getTracks()));
-    expect(listener.frames == "258 256 300 257 ", "unexpected order of cached frames: " + listener.frames);
+    // track与缓存的帧都先输出视频，再按添加顺序输出音频，确保只支持一个音频的协议选中首个音频
+    // Both the tracks and the cached frames are output with the video first and then the audios in the order of adding, so that protocols
+    // with only one audio take the first audio
+    expect(dump(demuxer->getTracks()) == "v257 a258 a256 a300 ", "unexpected demuxer tracks: " + dump(demuxer->getTracks()));
+    expect(listener.frames == "257 258 256 300 ", "unexpected order of cached frames: " + listener.frames);
 }
 
 // 多余的视频不会被转发，没有数据时不应等待它
@@ -289,6 +298,251 @@ void testEmptyAudio(const EventPoller::Ptr &poller) {
         check("only invalid audio", { video, invalid }, { { invalid, 0, header }, { video, 0 }, { invalid, over, header }, { video, over } }, "v256 a65535 ");
     }
 }
+
+// 帧数据末尾写入媒体时间，据此计算每个track输出的时间戳与媒体时间之差，全部相等即为同步
+// The media time is written at the end of the frame, from which the difference between the output timestamp and the media time of each track
+// is calculated, and the tracks are synchronized if all of them are equal
+class StampChecker : public MediaSinkInterface {
+public:
+    struct Input {
+        // 媒体时间的范围
+        // The range of the media time
+        int start;
+        int end;
+        // 原始时间戳与媒体时间之差，从jump_at开始再加上jump
+        // The difference between the original timestamp and the media time, plus jump since jump_at
+        int base;
+        int jump_at;
+        int jump;
+        // 没有数据的track
+        // The tracks without data
+        vector<int> skip;
+    };
+
+    bool addTrack(const Track::Ptr &) override { return true; }
+    void resetTracks() override {}
+    bool inputFrame(const Frame::Ptr &frame) override {
+        if (frame->configFrame()) {
+            return true;
+        }
+        int64_t dts = frame->dts();
+        int64_t media = stoll(string(frame->data() + frame->size() - 8, 8), nullptr, 16);
+        auto name = "the timestamp of track " + to_string(frame->getIndex());
+        auto it = _outputs.emplace(frame->getIndex(), Output { dts - 1, media, 0 }).first;
+        auto &last = it->second;
+        expect(dts >= last.dts, name + " goes back");
+        last.frozen = dts == last.dts ? last.frozen + 1 : 0;
+        expect(last.frozen <= 5, name + " is frozen");
+        last.dts = dts;
+        last.media = media;
+        return true;
+    }
+
+    // 首个音频之后的音频提前ahead毫秒到达
+    // The audios after the first one arrive ahead milliseconds earlier
+    static void input(const vector<Track::Ptr> &tracks, int ahead, const Input &in, const function<void(const Frame::Ptr &)> &cb) {
+        for (int stamp = in.start - std::abs(ahead); stamp < in.end + std::abs(ahead); stamp += 20) {
+            int audios = 0;
+            for (auto &track : tracks) {
+                auto is_video = track->getTrackType() == TrackVideo;
+                auto media = stamp + (!is_video && audios++ ? ahead : 0);
+                if (media < in.start || media >= in.end || (is_video && media % 40)
+                    || std::find(in.skip.begin(), in.skip.end(), track->getIndex()) != in.skip.end()) {
+                    continue;
+                }
+                char mark[9];
+                snprintf(mark, sizeof(mark), "%08x", media);
+                auto data = (is_video ? string("\x00\x00\x00\x01\x65\x88\x84", 7) : string(152, '\x55')) + mark;
+                auto dts = in.base + media + (media >= in.jump_at ? in.jump : 0);
+                auto frame = Factory::getFrameFromPtr(track->getCodecId(), &data[0], data.size(), dts, dts);
+                frame->setIndex(track->getIndex());
+                cb(frame);
+            }
+        }
+    }
+
+    int64_t getStamp(int index) const { return _outputs.at(index).dts; }
+
+    void check(const vector<int> &indexes, const string &message) {
+        for (auto index : indexes) {
+            auto &output = _outputs.at(index);
+            auto &first = _outputs.at(indexes[0]);
+            auto diff = (output.dts - output.media) - (first.dts - first.media);
+            expect(std::abs(diff) <= 60, "track " + to_string(index) + " is not synchronized " + message + ": " + to_string(diff));
+        }
+    }
+
+private:
+    struct Output {
+        int64_t dts;
+        int64_t media;
+        int frozen;
+    };
+    map<int, Output> _outputs;
+};
+
+// 创建最多3个track的muxer，由checker检查输出的时间戳
+// Creates a muxer with up to 3 tracks, and the output timestamps are checked by the checker
+std::shared_ptr<MultiMediaSourceMuxer> makeStampMuxer(const std::shared_ptr<StampChecker> &checker, float dur_sec = 0.0f, int modify_stamp = ProtocolOption::kModifyStampRelative) {
+    NoticeCenter::Instance().addListener(checker.get(), Broadcast::kBroadcastCreateMuxer, [checker](BroadcastCreateMuxerArgs) { delegate = checker; });
+    onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(checker.get()); });
+    ProtocolOption option;
+    option.enable_mp4 = option.enable_hls = option.enable_hls_fmp4 = option.enable_ts = option.enable_fmp4 = false;
+    option.modify_stamp = modify_stamp;
+    option.max_track = 3;
+    return std::make_shared<MultiMediaSourceMuxer>(MediaTuple { DEFAULT_VHOST, "live", "stamp", "" }, dur_sec, option);
+}
+
+// 多个音频时，全部track应始终保持同步，不受数据到达的先后、时间戳跳变、中断以及重连的影响
+// With multiple audios, all the tracks should always be synchronized, regardless of the arrival order of the data, timestamp jumps,
+// interruptions and reconnections
+void testStampSync(bool video_first, int ahead) {
+    auto checker = std::make_shared<StampChecker>();
+    auto muxer = makeStampMuxer(checker);
+    vector<Track::Ptr> tracks;
+    auto start = [&](int audio, int audio2) {
+        tracks = { makeTrack(CodecG711A, audio), makeTrack(CodecG711A, audio2) };
+        tracks.insert(video_first ? tracks.begin() : tracks.end(), makeTrack(CodecH264, 256));
+        for (auto &track : tracks) {
+            muxer->addTrack(track);
+        }
+        muxer->addTrackCompleted();
+    };
+    int media = 0;
+    int base = 1000000;
+    auto input = [&](int jump = 0, const vector<int> &skip = {}) {
+        StampChecker::input(tracks, ahead, { media, media + 4000, base, media + 2000, jump, skip }, [&](const Frame::Ptr &frame) { muxer->inputFrame(frame); });
+        media += 4000;
+        base += jump;
+    };
+
+    start(257, 258);
+    input();
+    checker->check({ 256, 257, 258 }, "at the beginning");
+    for (auto jump : { 100000, -50000, -3000 }) {
+        input(jump);
+        checker->check({ 256, 257, 258 }, "after the timestamp jumps " + to_string(jump));
+        // 全部track的数据都结束后再跳变
+        // The timestamp jumps after the data of all the tracks ends
+        base += 1000;
+        input();
+        checker->check({ 256, 257, 258 }, "after the timestamp jumps slightly");
+    }
+    for (auto &skip : vector<vector<int>> { { 256 }, { 257 }, { 258 }, { 257, 258 } }) {
+        input(0, skip);
+        input();
+        checker->check({ 256, 257, 258 }, "after track " + to_string(skip[0]) + " is resumed");
+    }
+    // 重连后首个音频被移除，并新增一个音频
+    // The first audio is removed and another one is added after reconnection
+    muxer->resetTracks();
+    muxer->setMaxTrackCount(3);
+    start(258, 259);
+    input();
+    checker->check({ 256, 258, 259 }, "after reconnection");
+    input(0, { 258 });
+    input();
+    checker->check({ 256, 258, 259 }, "after the new first audio is resumed");
+}
+
+// 使用系统时间戳时，重连后应继续计时，不能回到0
+// When the system timestamp is used, the timing should continue after reconnection instead of going back to 0
+void testSystemStamp() {
+    auto checker = std::make_shared<StampChecker>();
+    auto muxer = makeStampMuxer(checker, 0.0f, ProtocolOption::kModifyStampSystem);
+    auto input = [&](int audio, int audio2) {
+        vector<Track::Ptr> tracks = { makeTrack(CodecH264, 256), makeTrack(CodecG711A, audio), makeTrack(CodecG711A, audio2) };
+        for (auto &track : tracks) {
+            muxer->addTrack(track);
+        }
+        muxer->addTrackCompleted();
+        StampChecker::input(tracks, 0, { 0, 200, 1000000, 0, 0, {} }, [&](const Frame::Ptr &frame) {
+            usleep(5 * 1000);
+            muxer->inputFrame(frame);
+        });
+    };
+    input(257, 258);
+    auto stamp = checker->getStamp(256);
+    expect(stamp >= 50, "unexpected system timestamp: " + to_string(stamp));
+    muxer->resetTracks();
+    muxer->setMaxTrackCount(3);
+    // StampChecker会检查时间戳不能回退
+    // StampChecker checks that the timestamps do not go back
+    input(258, 259);
+    for (auto index : { 256, 258, 259 }) {
+        expect(checker->getStamp(index) > stamp, "the system timestamp of track " + to_string(index) + " restarts after reconnection");
+    }
+}
+
+// 点播时应保持原始时间戳，不做同步
+// The original timestamps should be kept when playing back, without synchronization
+void testPlaybackStamp() {
+    auto checker = std::make_shared<StampChecker>();
+    auto muxer = makeStampMuxer(checker, 10.0f);
+    vector<Track::Ptr> tracks = { makeTrack(CodecH264, 256), makeTrack(CodecG711A, 257), makeTrack(CodecG711A, 258) };
+    for (auto &track : tracks) {
+        muxer->addTrack(track);
+    }
+    muxer->addTrackCompleted();
+    StampChecker::input(tracks, 660, { 0, 4000, 5000, 2000, 1000, {} }, [&](const Frame::Ptr &frame) { muxer->inputFrame(frame); });
+    for (auto &track : tracks) {
+        auto stamp = checker->getStamp(track->getIndex());
+        auto last = track->getTrackType() == TrackVideo ? 9960 : 9980;
+        expect(stamp == last, "the timestamp of track " + to_string(track->getIndex()) + " is changed when playing back: " + to_string(stamp));
+    }
+}
+
+#if defined(ENABLE_MP4)
+// 录制mp4时会再次同步时间戳，结果应相同
+// The timestamps are synchronized again when recording mp4, and the result should be the same
+void testMP4Stamp() {
+    auto file = exeDir() + "test_player_proxy_multi_track.mp4";
+    onceToken token(nullptr, [&]() { File::delete_file(file); });
+    for (auto video_first : { true, false }) {
+        vector<Track::Ptr> tracks = { makeTrack(CodecG711A, 257), makeTrack(CodecG711A, 258) };
+        tracks.insert(video_first ? tracks.begin() : tracks.end(), makeTrack(CodecH264, 256));
+        MP4Muxer muxer;
+        muxer.openMP4(file);
+        // 重置后之前的track已经释放，应重新同步
+        // The previous tracks are released after resetting, so they should be synchronized again
+        for (auto reset : { false, true }) {
+            if (reset) {
+                muxer.resetTracks();
+            }
+            for (auto &track : tracks) {
+                muxer.addTrack(track);
+            }
+            muxer.addTrackCompleted();
+        }
+        auto input = [&](int start, const vector<int> &skip) {
+            StampChecker::input(tracks, 660, { start, start + 4000, 1000000, 0, 0, skip }, [&](const Frame::Ptr &frame) { muxer.inputFrame(frame); });
+        };
+        input(0, {});
+        input(4000, { 257 });
+        input(8000, {});
+        muxer.closeMP4();
+
+        MP4Demuxer demuxer;
+        demuxer.openMP4(file);
+        // 读取时的index与录制时不同
+        // The indexes when reading are different from those when recording
+        vector<int> indexes;
+        for (auto &track : demuxer.getTracks(false)) {
+            indexes.emplace_back(track->getIndex());
+        }
+        expect(indexes.size() == tracks.size(), "unexpected number of tracks in the mp4 file");
+        StampChecker checker;
+        bool key = false, eof = false;
+        while (!eof) {
+            auto frame = demuxer.readFrame(key, eof);
+            if (frame) {
+                checker.inputFrame(frame);
+            }
+        }
+        checker.check(indexes, "in the mp4 file");
+    }
+}
+#endif // defined(ENABLE_MP4)
 
 // 使用不支持的url，把打开失败当做播放成功处理，从而不需要网络
 // Uses an unsupported url and handles the failure as a success, so that no network is needed
@@ -536,6 +790,15 @@ int main() {
             testAudioOnly(poller);
             testEmptyAudio(poller);
             testMuteTrack(poller);
+            for (auto ahead : { 0, 660, -660 }) {
+                testStampSync(true, ahead);
+                testStampSync(false, ahead);
+            }
+            testSystemStamp();
+            testPlaybackStamp();
+#if defined(ENABLE_MP4)
+            testMP4Stamp();
+#endif // defined(ENABLE_MP4)
             testProxy(poller);
             ret = 0;
         } catch (const exception &ex) {

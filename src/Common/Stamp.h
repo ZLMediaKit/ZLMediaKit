@@ -120,6 +120,13 @@ public:
     void syncTo(Stamp &other, int count = 1);
 
     /**
+     * 跟随同一个流中的另一个track，与它的相对时间戳之差始终等于原始时间戳之差，只调整自己
+     * Follow another track of the same stream, the difference of the relative timestamps is always that of the original timestamps, and only
+     * adjusts itself
+     */
+    void follow(Stamp &other);
+
+    /**
      * 是否允许时间戳回退
      * Whether to allow timestamp rollback
      
@@ -155,6 +162,24 @@ private:
     int64_t _last_pts_out = 0;
     toolkit::SmoothTicker _ticker;
     Stamp *_sync_master = nullptr;
+    Stamp *_follow = nullptr;
+    int64_t _follow_dts = 0;
+};
+
+/**
+ * 同步同一个流中多个track的时间戳，仅引用Stamp对象，不管理其生命周期
+ * Synchronizes the timestamps of the tracks in the same stream, it only references the Stamp objects and does not manage their life cycle
+ */
+class StampSync {
+public:
+    /**
+     * 首个视频和首个音频相互同步，其他track跟随同类型的首个track
+     * The first video and the first audio are synchronized with each other, and the others follow the first track of the same type
+     */
+    void addTrack(bool is_video, Stamp &stamp);
+
+private:
+    Stamp *_first[2] = { nullptr, nullptr };
 };
 
 // dts生成器，  [AUTO-TRANSLATED:d8a794a2]

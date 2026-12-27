@@ -711,13 +711,6 @@ std::shared_ptr<MultiMediaSourceMuxer> MultiMediaSourceMuxer::getMuxer(MediaSour
 }
 
 bool MultiMediaSourceMuxer::onTrackReady(const Track::Ptr &track) {
-    auto &stamp = _stamps[track->getIndex()];
-    if (_dur_sec > 0.01) {
-        // 点播  [AUTO-TRANSLATED:f0b0f74a]
-        // On-demand
-        stamp.setPlayBack();
-    }
-
     bool ret = false;
     if (_rtmp) {
         ret = _rtmp->addTrack(track) ? true : ret;
@@ -793,13 +786,28 @@ void MultiMediaSourceMuxer::onAllTrackReady() {
 #endif // ENABLE_RTPPROXY
 
     createGopCacheIfNeed();
-    Stamp *first = nullptr;
-    for (auto &pr : _stamps) {
-        if (!first) {
-            first = &pr.second;
-        } else {
-            pr.second.syncTo(*first);
+
+    // 重连后track可能变化，因此重新同步，并从之前最大的时间戳(包括系统时间戳的计时)继续
+    // The tracks may change after reconnection, so they are synchronized again and continue from the previous maximum timestamp, including
+    // the timing of the system timestamp
+    std::unordered_map<int, Stamp> last_stamps;
+    last_stamps.swap(_stamps);
+    Stamp init_stamp;
+    auto last = &init_stamp;
+    for (auto &pr : last_stamps) {
+        if (pr.second.getRelativeStamp() >= last->getRelativeStamp()) {
+            last = &pr.second;
         }
+    }
+    StampSync stamp_sync;
+    for (auto &track : getTracks(false)) {
+        auto &stamp = _stamps.emplace(track->getIndex(), *last).first->second;
+        stamp.reset();
+        // 点播  [AUTO-TRANSLATED:f0b0f74a]
+        // On-demand
+        stamp.setPlayBack(_dur_sec > 0.01);
+        stamp.setRelativeStamp(last->getRelativeStamp());
+        stamp_sync.addTrack(track->getTrackType() == TrackVideo, stamp);
     }
     if (_delegate) {
         _delegate->addTrackCompleted();

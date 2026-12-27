@@ -235,16 +235,13 @@ void MediaSink::emitAllTrackReady() {
 
         // 全部Track就绪，我们一次性把之前的帧输出  [AUTO-TRANSLATED:2431422b]
         // All Tracks are ready, we output all the previous frames at once
-        // rtmp/rtsp只支持一个音频且取最先就绪的，因此按添加顺序输出，确保选中首个音频
-        // rtmp/rtsp only support one audio and take the first ready one, so output in the order of adding to make it the first audio
-        for (auto index : _track_order) {
-            auto it = _frame_unread.find(index);
-            if (it == _frame_unread.end() || _track_map.find(index) == _track_map.end()) {
-                // 该Track没有缓存或已经被移除
-                // The Track has no cache or has been removed
-                continue;
+        // rtmp/rtsp只支持一个音频且取最先就绪的，因此按getTracks的顺序输出，确保选中首个音频
+        // rtmp/rtsp only support one audio and take the first ready one, so output in the order of getTracks to make it the first audio
+        for (auto &track : MediaSink::getTracks(false)) {
+            auto it = _frame_unread.find(track->getIndex());
+            if (it != _frame_unread.end()) {
+                it->second.for_each([&](const Frame::Ptr &frame) { MediaSink::inputFrame(frame); });
             }
-            it->second.for_each([&](const Frame::Ptr &frame) { MediaSink::inputFrame(frame); });
         }
         _frame_unread.clear();
     } else {
@@ -272,6 +269,9 @@ vector<Track::Ptr> MediaSink::getTracks(bool ready) const {
         }
         ret.emplace_back(it->second.first);
     }
+    // 视频排在音频之前
+    // The videos are before the audios
+    std::stable_partition(ret.begin(), ret.end(), [](const Track::Ptr &track) { return track->getTrackType() == TrackVideo; });
     return ret;
 }
 
