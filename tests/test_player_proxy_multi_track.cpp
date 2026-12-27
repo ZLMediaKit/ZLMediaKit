@@ -47,9 +47,12 @@ Track::Ptr makeTrack(CodecId codec, int index) {
     return track;
 }
 
-Frame::Ptr makeFrame(const Track::Ptr &track, uint64_t dts) {
+// 指定adts_header时，替换音频开头的数据
+// If adts_header is specified, the beginning of the audio data is replaced
+Frame::Ptr makeFrame(const Track::Ptr &track, uint64_t dts, const string &adts_header = "") {
     static string video("\x00\x00\x00\x01\x65\x88\x84\x00", 8);
-    static string audio(160, '\x55');
+    static string audio;
+    audio = adts_header + string(160 - adts_header.size(), '\x55');
     auto &data = track->getTrackType() == TrackVideo ? video : audio;
     auto frame = Factory::getFrameFromPtr(track->getCodecId(), &data[0], data.size(), dts, dts);
     frame->setIndex(track->getIndex());
@@ -87,6 +90,16 @@ struct Listener : public TrackListener {
     bool completed = false;
     string frames;
 };
+
+// 等待超过wait_audio_track_data_ms；框架的时钟不计入系统卡顿的时间，因此不能只用usleep
+// Waits for more than wait_audio_track_data_ms; the clock of the framework does not count the time when the system is stuck, so it can not
+// be done with usleep only
+void waitAudioTimeout() {
+    Ticker ticker;
+    while (ticker.elapsedTime() < mINI::Instance()[General::kWaitAudioTrackDataMS].as<uint64_t>() + 100) {
+        usleep(10 * 1000);
+    }
+}
 
 void testDemuxer(const EventPoller::Ptr &poller) {
     Listener listener;
@@ -153,7 +166,7 @@ void testMuteTrack(const EventPoller::Ptr &poller) {
     demuxer->addTrack(makeTrack(CodecG711A, 0xFFFF));
     demuxer->addTrackCompleted();
     demuxer->inputFrame(makeFrame(video, 0));
-    usleep((mINI::Instance()[General::kWaitAudioTrackDataMS].as<int>() + 100) * 1000);
+    waitAudioTimeout();
     demuxer->inputFrame(makeFrame(video, 40));
     expect(dump(demuxer->getTracks()) == "v256 a65535 ", "unexpected tracks with a mute audio: " + dump(demuxer->getTracks()));
 }
@@ -186,7 +199,7 @@ void testAudioOnly(const EventPoller::Ptr &poller) {
     for (auto &track : tracks) {
         demuxer->addTrack(track);
     }
-    usleep((mINI::Instance()[General::kWaitAudioTrackDataMS].as<int>() + 100) * 1000);
+    waitAudioTimeout();
     demuxer->inputFrame(makeFrame(tracks[1], 0));
     expect(late_listener.completed && dump(demuxer->getTracks()) == "a257 ", "unexpected tracks with a late first frame: " + dump(demuxer->getTracks()));
 
@@ -206,37 +219,74 @@ void setWaitAudioTrackData(int ms) {
     NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
 }
 
-// 切片或文件的数据到达很快，声明了但没有数据的音轨应按数据时长忽略，不能等到超时
-// The data of segments or files arrives fast, so the audio declared without data should be ignored by the data duration instead of
-// waiting for the timeout
+// 切片或文件的数据到达很快，没有数据或无法解析的音频应按数据时长忽略，不能等到超时
+// The data of segments or files arrives fast, so the audio without data or that can not be parsed should be ignored by the data
+// duration instead of waiting for the timeout
 void testEmptyAudio(const EventPoller::Ptr &poller) {
-    Listener listener;
-    auto demuxer = std::make_shared<HlsDemuxer>();
-    listener.demuxer = demuxer.get();
-    vector<Track::Ptr> tracks = { makeTrack(CodecH264, 256), makeTrack(CodecG711A, 257), makeTrack(CodecG711A, 258), makeTrack(CodecG711A, 259) };
-    demuxer->start(poller, &listener);
-    for (auto &track : tracks) {
-        demuxer->addTrack(track);
-    }
-    demuxer->addTrackCompleted();
-
     // 调大等待时长，确保不是因为超时而就绪
     // Increase the waiting time to make sure that it is not ready because of the timeout
     int old_ms = mINI::Instance()[General::kWaitAudioTrackDataMS];
     int wait_ms = 60 * 1000;
     setWaitAudioTrackData(wait_ms);
     onceToken token(nullptr, [old_ms]() { setWaitAudioTrackData(old_ms); });
-    demuxer->inputFrame(makeFrame(tracks[0], 0));
-    demuxer->inputFrame(makeFrame(tracks[1], 0));
-    // 视频可能比音频提前较多，不能作为判断依据；未超过等待时长的音轨应保留
-    // The video may be far ahead of the audio, so it is not a criterion; the audio within the waiting duration should be kept
-    demuxer->inputFrame(makeFrame(tracks[0], wait_ms * 5));
-    demuxer->inputFrame(makeFrame(tracks[1], wait_ms));
-    demuxer->inputFrame(makeFrame(tracks[2], wait_ms));
-    expect(!listener.completed, "should wait for the audio without data");
-    demuxer->inputFrame(makeFrame(tracks[1], wait_ms + 20));
-    expect(listener.completed, "should be ready when an audio has no data for long");
-    expect(dump(demuxer->getTracks()) == "v256 a257 a258 ", "unexpected tracks with an empty audio: " + dump(demuxer->getTracks()));
+
+    auto video = makeTrack(CodecH264, 256);
+    auto audio = makeTrack(CodecG711A, 257);
+    auto audio2 = makeTrack(CodecG711A, 258);
+    auto audio3 = makeTrack(CodecG711A, 259);
+    auto invalid = makeTrack(CodecAAC, 260);
+
+    struct Input {
+        Track::Ptr track;
+        uint64_t dts;
+        string adts_header;
+    };
+    // 采样率无效
+    // The sample rate is invalid
+    string bad_sample_rate("\xFF\xF1\x7C\x80\x14\x1F\xFC", 7);
+    // 长度超过实际数据
+    // The length exceeds the actual data
+    string bad_length("\xFF\xF1\x60\x80\x28\x1F\xFC", 7);
+    // 输入最后一帧前不应就绪，之后应就绪并得到指定的track
+    // It should not be ready before the last frame is input, and should be ready with the specified tracks after that
+    auto check = [&](const string &name, const vector<Track::Ptr> &tracks, const vector<Input> &inputs, const string &expected) {
+        Listener listener;
+        auto demuxer = std::make_shared<HlsDemuxer>();
+        listener.demuxer = demuxer.get();
+        demuxer->start(poller, &listener);
+        for (auto &track : tracks) {
+            demuxer->addTrack(track);
+        }
+        demuxer->addTrackCompleted();
+        for (auto &input : inputs) {
+            expect(!listener.completed, "ready too early: " + name);
+            demuxer->inputFrame(makeFrame(input.track, input.dts, input.adts_header));
+        }
+        expect(listener.completed, "not ready: " + name);
+        expect(dump(demuxer->getTracks()) == expected, "unexpected tracks, " + name + ": " + dump(demuxer->getTracks()));
+    };
+    uint64_t end = wait_ms, over = wait_ms + 20;
+    // 视频可能比音频提前较多，收到音频后才开始计时；未超过等待时长的音频应保留
+    // The video may be far ahead of the audio, so the timing starts after an audio is received; the audio within the waiting duration
+    // is kept
+    check("empty audio", { video, audio, audio2, audio3 },
+          { { video, 0 }, { video, end * 5 }, { audio, 0 }, { video, end * 6 }, { audio2, end }, { video, end * 7 }, { video, end * 7 + 20 } }, "v256 a257 a258 ");
+    // 上级整段输出每个音频的缓存时，后面的音频应保留
+    // The later audio is kept when the upstream outputs the whole cache of each audio in turn
+    check("burst cache", { video, audio, audio2 }, { { video, 0 }, { video, over }, { audio, 0 }, { audio, end }, { audio, over }, { audio2, 0 } }, "v256 a257 a258 ");
+    // 有数据的音频很快结束时，仍能就绪
+    // It can still be ready when the audio with data ends soon
+    check("short audio", { video, audio, audio2 }, { { audio, 0 }, { video, 0 }, { video, end }, { video, over } }, "v256 a257 ");
+    check("audio only", { audio, audio2 }, { { audio, 0 }, { audio, end }, { audio, over } }, "a257 ");
+    // 时间戳回绕后重新计时
+    // The timing restarts after the timestamp wraps around
+    check("wrap around", { video, audio, audio2 }, { { audio, 95443717 }, { video, 95443717 }, { video, 0 }, { video, end }, { video, over } }, "v256 a257 ");
+    // 无法解析的音频视为没有数据，全部音频都无法解析时补上静音音频
+    // The audio that can not be parsed is regarded as having no data, and the mute audio is added if no audio can be parsed
+    for (auto &header : { string(), bad_sample_rate, bad_length }) {
+        check("invalid audio", { video, audio, invalid }, { { invalid, 0, header }, { video, 0 }, { audio, 0 }, { invalid, end, header }, { video, over } }, "v256 a257 ");
+        check("only invalid audio", { video, invalid }, { { invalid, 0, header }, { video, 0 }, { invalid, over, header }, { video, over } }, "v256 a65535 ");
+    }
 }
 
 // 使用不支持的url，把打开失败当做播放成功处理，从而不需要网络

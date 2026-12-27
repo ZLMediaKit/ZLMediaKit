@@ -8,6 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
 #include "HlsPlayer.h"
 #include "Common/config.h"
 using namespace std;
@@ -441,6 +442,28 @@ void HlsDemuxer::pushTask(std::function<void()> task) {
     _frame_cache.emplace_back(std::make_pair(stamp, std::move(task)));
 }
 
+// 就绪前判断音频能否解析；aac没有有效的adts头时，输入后会抛异常而中断整路流，因此有其他track时当作该音频没有数据
+// Checks whether the audio can be parsed before it is ready; inputting an aac frame without a valid adts header would throw and break the
+// whole stream, so the audio is regarded as having no data if there are other tracks
+static bool isParsable(const vector<Track::Ptr> &tracks, const Frame::Ptr &frame) {
+    for (auto &track : tracks) {
+        if (track->getIndex() != frame->getIndex() || track->getTrackType() != TrackAudio || track->ready()) {
+            continue;
+        }
+        try {
+            // 克隆的track没有代理，不会输出帧
+            // The cloned track has no delegate, so no frame is output
+            auto clone = track->clone();
+            clone->inputFrame(frame);
+            return clone->ready();
+        } catch (const std::exception &ex) {
+            WarnL << "Parse audio track " << track->getCodecName() << " failed: " << ex.what();
+            return false;
+        }
+    }
+    return true;
+}
+
 bool HlsDemuxer::inputFrame(const Frame::Ptr &frame) {
     ++_input_frame_count;
     // 为了避免track准备时间过长, 因此在没准备好之前, 直接消费掉所有的帧  [AUTO-TRANSLATED:72b35430]
@@ -451,22 +474,25 @@ bool HlsDemuxer::inputFrame(const Frame::Ptr &frame) {
         // 单track时仍等待wait_add_track_ms，防止后续还有视频
         // The demuxer does not notify the completion without video; the program map of ts comes before the data, so the tracks are
         // considered complete if there are already several ones when data arrives, a single track still waits for wait_add_track_ms
-        bool completed = _delegate.getTracks(false).size() > 1;
+        auto tracks = _delegate.getTracks(false);
         // 先输入帧，防止该track因较晚才有数据被忽略
         // Input the frame first, so that its track is not ignored for having data late
-        _delegate.inputFrame(frame);
-        if (completed && !_delegate.isAllTrackReady()) {
+        if (tracks.size() == 1 || isParsable(tracks, frame)) {
+            _delegate.inputFrame(frame);
+        }
+        if (tracks.size() > 1 && !_delegate.isAllTrackReady()) {
             _delegate.addTrackCompleted();
         }
-        if (!_delegate.isAllTrackReady() && frame->getTrackType() == TrackAudio) {
-            // 切片或文件的数据远快于播放速度到达，因此按某个音频的数据时长(而不是等待时长)判断其他音频是否没有数据
-            // The data of segments or files arrives much faster than playback, so whether the other audios have no data is determined
-            // by the data duration of one audio instead of the waiting time
+        if (!_delegate.isAllTrackReady() && (frame->getTrackType() == TrackAudio || !_first_stamp.empty())) {
+            // 切片或文件的数据远快于播放速度到达，因此收到音频后，按数据时长(而不是等待时长)判断其他音频是否没有数据；上级可能整段输出
+            // 每个音频的缓存，因此有视频时只看视频的数据时长；时间戳回退时重新计时
+            // The data of segments or files arrives much faster than playback, so after an audio is received, whether the other audios
+            // have no data is determined by the data duration instead of the waiting time; the upstream may output the whole cache of
+            // each audio in turn, so only that of the video is used if there is one; restart if the timestamp goes back
             GET_CONFIG(uint32_t, kWaitAudioTrackDataMS, General::kWaitAudioTrackDataMS);
-            if (_audio_index == -1) {
-                _audio_index = frame->getIndex();
-                _audio_stamp = frame->dts();
-            } else if (_audio_index == frame->getIndex() && frame->dts() > _audio_stamp + kWaitAudioTrackDataMS) {
+            auto &first_stamp = _first_stamp.emplace(frame->getIndex(), frame->dts()).first->second;
+            first_stamp = std::min<uint64_t>(first_stamp, frame->dts());
+            if (frame->dts() > first_stamp + kWaitAudioTrackDataMS && (frame->getTrackType() == TrackVideo || !_delegate.getTrack(TrackVideo, false))) {
                 _delegate.ignoreEmptyAudio();
             }
         }

@@ -11,6 +11,7 @@
 #ifndef HTTP_HLSPLAYER_H
 #define HTTP_HLSPLAYER_H
 
+#include <unordered_map>
 #include "Player/PlayerBase.h"
 #include "HttpTSPlayer.h"
 #include "HlsParser.h"
@@ -31,7 +32,7 @@ public:
     bool inputFrame(const Frame::Ptr &frame) override;
     bool addTrack(const Track::Ptr &track) override;
     void addTrackCompleted() override { _delegate.addTrackCompleted(); }
-    void resetTracks() override { ((MediaSink &)_delegate).resetTracks(); _audio_index = -1; }
+    void resetTracks() override { ((MediaSink &)_delegate).resetTracks(); _first_stamp.clear(); }
     std::vector<Track::Ptr> getTracks(bool ready = true) const override { return _delegate.getTracks(ready); }
     // 返回已进入媒体消费链的 frame 数，用于 HTTP-TS 输入健康检查。
     // Return the number of frames entering the media pipeline for HTTP-TS health checks.
@@ -51,10 +52,9 @@ private:
     MediaSinkDelegate _delegate;
     std::deque<std::pair<int64_t, std::function<void()> > > _frame_cache;
     uint64_t _input_frame_count = 0;
-    // 就绪前首个有数据的音频及其首帧时间戳
-    // The first audio with data before it is ready, and the timestamp of its first frame
-    int _audio_index = -1;
-    uint64_t _audio_stamp = 0;
+    // 就绪前收到首个音频后，各track的首帧时间戳
+    // The first timestamp of each track since the first audio is received before it is ready
+    std::unordered_map<int, uint64_t> _first_stamp;
 };
 
 class HlsPlayer: public  HttpClientImp, public PlayerBase, public HlsParser {
