@@ -455,6 +455,11 @@ bool H265Track::ready() const {
 }
 
 bool H265Track::inputFrame(const Frame::Ptr &frame) {
+    if (frame->size() <= frame->prefixSize()) {
+        // 没有nalu数据，忽略该帧
+        // No nalu data, ignore this frame
+        return false;
+    }
     int type = H265_TYPE(frame->data()[frame->prefixSize()]);
     if (!frame->configFrame() && type != H265Frame::NAL_SEI_PREFIX && ready()) {
         return inputFrame_l(frame);
