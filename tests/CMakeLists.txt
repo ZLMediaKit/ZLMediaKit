@@ -55,9 +55,11 @@ set(GATING_TESTS
   test_rtp_session_bounds
   test_rtp_reassembly_bounds
   test_session_media_info
+  test_srt_caller_port
   test_srt_crypto_bounds
   test_sortor
   test_stun_attribute_bounds
+  test_ice_agent_response
   test_webrtc_regression
   test_webrtc_username_bounds)
 
@@ -73,14 +75,14 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
 
   if(NOT TARGET ZLMediaKit::WebRTC)
     # 暂时过滤掉依赖 WebRTC 的测试模块
-    if("${TEST_EXE_NAME}" MATCHES "test_rtcp_nack|test_webrtc_regression|test_turn_allocation|test_stun_attribute_bounds|test_webrtc_username_bounds")
+    if("${TEST_EXE_NAME}" MATCHES "test_rtcp_nack|test_webrtc_regression|test_turn_allocation|test_stun_attribute_bounds|test_webrtc_username_bounds|test_ice_agent_response")
       continue()
     endif()
   endif()
 
   if(NOT TARGET ZLMediaKit::SRT)
     # SRT 未开启时跳过依赖 srt 头的用例
-    if("${TEST_EXE_NAME}" MATCHES "test_srt_crypto_bounds")
+    if("${TEST_EXE_NAME}" MATCHES "test_srt_caller_port|test_srt_crypto_bounds")
       continue()
     endif()
   endif()
