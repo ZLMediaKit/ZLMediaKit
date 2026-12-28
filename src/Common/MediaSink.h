@@ -13,6 +13,7 @@
 
 #include <mutex>
 #include <memory>
+#include <vector>
 #include "Util/TimeTicker.h"
 #include "Extension/Frame.h"
 #include "Extension/Track.h"
@@ -129,6 +130,13 @@ public:
     void setMaxTrackCount(size_t i);
 
     /**
+     * 忽略到目前为止没有收到数据的音频track，用于已确定其不会再有数据时，不必继续等待
+     * Ignore the audio tracks that have not received any data so far, so that there is no need to keep waiting when it is certain
+     * that they will not have data
+     */
+    void ignoreEmptyAudio();
+
+    /**
      * 重置track
      * Reset track
      
@@ -233,6 +241,7 @@ private:
      * [AUTO-TRANSLATED:12e7c3e6]
      */
     void checkTrackIfReady();
+    void eraseEmptyAudio();
     void onAllTrackReady_l();
     /**
      * 添加aac静音轨道
@@ -257,6 +266,9 @@ private:
     std::unordered_map<int, toolkit::List<Frame::Ptr> > _frame_unread;
     std::unordered_map<int, std::function<void()> > _track_ready_callback;
     std::unordered_map<int, std::pair<Track::Ptr, bool/*got frame*/> > _track_map;
+    // 按添加顺序保存的track index，同类型有多个track时，先添加的排在前面
+    // Track indexes in the order they are added, so that the first added one comes first among the tracks of the same type
+    std::vector<int> _track_order;
 };
 
 

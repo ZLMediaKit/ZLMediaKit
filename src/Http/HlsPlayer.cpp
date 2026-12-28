@@ -8,6 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
 #include "HlsPlayer.h"
 #include "Common/config.h"
 using namespace std;
@@ -405,6 +406,9 @@ size_t HlsPlayer::getRecvTotalBytes() {
 void HlsDemuxer::start(const EventPoller::Ptr &poller, TrackListener *listener) {
     _frame_cache.clear();
     _delegate.setTrackListener(listener);
+    // ts支持多track，默认上限会丢弃后面的track(可能包含视频)
+    // ts supports multiple tracks, the default limit would drop the later ones (possibly the video)
+    _delegate.setMaxTrackCount(16);
 
     // 每50毫秒执行一次  [AUTO-TRANSLATED:e32f2140]
     // Execute once every 50 milliseconds
@@ -420,6 +424,16 @@ void HlsDemuxer::start(const EventPoller::Ptr &poller, TrackListener *listener) 
     }, poller);
 }
 
+bool HlsDemuxer::addTrack(const Track::Ptr &track) {
+    if (track->getTrackType() == TrackVideo && _delegate.getTracks(false).size() > 1 && _delegate.getTrack(TrackVideo, false)) {
+        // 放开上限只是为了保留全部音频；已有两个track时不再接收其他视频，否则它没有数据时会拖慢就绪
+        // The limit is raised only to keep all the audios; no more videos are accepted once there are two tracks, otherwise the
+        // readiness is delayed if the extra video has no data
+        return false;
+    }
+    return _delegate.addTrack(track);
+}
+
 void HlsDemuxer::pushTask(std::function<void()> task) {
     int64_t stamp = 0;
     if (!_frame_cache.empty()) {
@@ -428,13 +442,60 @@ void HlsDemuxer::pushTask(std::function<void()> task) {
     _frame_cache.emplace_back(std::make_pair(stamp, std::move(task)));
 }
 
+// 就绪前判断音频能否解析；aac没有有效的adts头时，输入后会抛异常而中断整路流，因此有其他track时当作该音频没有数据
+// Checks whether the audio can be parsed before it is ready; inputting an aac frame without a valid adts header would throw and break the
+// whole stream, so the audio is regarded as having no data if there are other tracks
+static bool isParsable(const vector<Track::Ptr> &tracks, const Frame::Ptr &frame) {
+    for (auto &track : tracks) {
+        if (track->getIndex() != frame->getIndex() || track->getTrackType() != TrackAudio || track->ready()) {
+            continue;
+        }
+        try {
+            // 克隆的track没有代理，不会输出帧
+            // The cloned track has no delegate, so no frame is output
+            auto clone = track->clone();
+            clone->inputFrame(frame);
+            return clone->ready();
+        } catch (const std::exception &ex) {
+            WarnL << "Parse audio track " << track->getCodecName() << " failed: " << ex.what();
+            return false;
+        }
+    }
+    return true;
+}
+
 bool HlsDemuxer::inputFrame(const Frame::Ptr &frame) {
     ++_input_frame_count;
     // 为了避免track准备时间过长, 因此在没准备好之前, 直接消费掉所有的帧  [AUTO-TRANSLATED:72b35430]
     // To avoid the track preparation time being too long, all frames are directly consumed before it is ready
     // In order to avoid the track preparation time is too long, so before it is ready, all frames are consumed directly
     if (!_delegate.isAllTrackReady()) {
-        _delegate.inputFrame(frame);
+        // 没有视频时解复用器不会通知track添加完毕；ts先有节目表再有数据，因此收到数据时已有多个track即认为添加完毕，
+        // 单track时仍等待wait_add_track_ms，防止后续还有视频
+        // The demuxer does not notify the completion without video; the program map of ts comes before the data, so the tracks are
+        // considered complete if there are already several ones when data arrives, a single track still waits for wait_add_track_ms
+        auto tracks = _delegate.getTracks(false);
+        // 先输入帧，防止该track因较晚才有数据被忽略
+        // Input the frame first, so that its track is not ignored for having data late
+        if (tracks.size() == 1 || isParsable(tracks, frame)) {
+            _delegate.inputFrame(frame);
+        }
+        if (tracks.size() > 1 && !_delegate.isAllTrackReady()) {
+            _delegate.addTrackCompleted();
+        }
+        if (!_delegate.isAllTrackReady() && (frame->getTrackType() == TrackAudio || !_first_stamp.empty())) {
+            // 切片或文件的数据远快于播放速度到达，因此收到音频后，按数据时长(而不是等待时长)判断其他音频是否没有数据；上级可能整段输出
+            // 每个音频的缓存，因此有视频时只看视频的数据时长；时间戳回退时重新计时
+            // The data of segments or files arrives much faster than playback, so after an audio is received, whether the other audios
+            // have no data is determined by the data duration instead of the waiting time; the upstream may output the whole cache of
+            // each audio in turn, so only that of the video is used if there is one; restart if the timestamp goes back
+            GET_CONFIG(uint32_t, kWaitAudioTrackDataMS, General::kWaitAudioTrackDataMS);
+            auto &first_stamp = _first_stamp.emplace(frame->getIndex(), frame->dts()).first->second;
+            first_stamp = std::min<uint64_t>(first_stamp, frame->dts());
+            if (frame->dts() > first_stamp + kWaitAudioTrackDataMS && (frame->getTrackType() == TrackVideo || !_delegate.getTrack(TrackVideo, false))) {
+                _delegate.ignoreEmptyAudio();
+            }
+        }
         return true;
     }
 

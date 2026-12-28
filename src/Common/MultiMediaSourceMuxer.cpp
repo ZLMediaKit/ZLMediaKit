@@ -9,6 +9,7 @@
 */
 
 #include <math.h>
+#include <unordered_map>
 #include "Common/config.h"
 #include "MultiMediaSourceMuxer.h"
 #include "Thread/WorkThreadPool.h"
@@ -68,7 +69,7 @@ public:
             setCurrentStamp(frame->dts());
             resetTimer(EventPoller::getCurrentPoller());
         }
-        auto &last_dts = _last_dts[frame->getTrackType()];
+        auto &last_dts = _last_dts[frame->getIndex()];
         if (last_dts > frame->dts()) {
             WarnL << "Dts decrease: " << last_dts << "->" << frame->dts()
                   << ", flush paced sender cache: " << _cache.size();
@@ -154,7 +155,7 @@ private:
 private:
     uint32_t _paced_sender_ms;
     uint64_t _virtual_pos = 0;
-    uint64_t _last_dts[2] = {0, 0};
+    std::unordered_map<int/*track index*/, uint64_t> _last_dts;
     OnFrame _cb;
     Ticker _ticker;
     Timer::Ptr _timer;
@@ -591,6 +592,9 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
     auto tracks = getTracks(false);
     auto poller = getOwnerPoller(MediaSource::NullMediaSource());
     auto rtp_sender = std::make_shared<RtpSender>(poller);
+    // es只能发送一个音频，其他方式发送全部音频
+    // Only one audio can be sent in es mode, all the audios are sent in other modes
+    auto first_audio_index = args.data_type == MediaSourceEvent::SendRtpArgs::kRtpES ? _first_audio_index : nullptr;
 
     weak_ptr<MultiMediaSourceMuxer> weak_self = shared_from_this();
 
@@ -606,7 +610,7 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
         }
     });
 
-    rtp_sender->startSend(*this, args, [ssrc,ssrc_multi_send, weak_self, rtp_sender, cb, tracks, ring, poller](uint16_t local_port, const SockException &ex) mutable {
+    rtp_sender->startSend(*this, args, [ssrc,ssrc_multi_send, weak_self, rtp_sender, cb, tracks, ring, poller, first_audio_index](uint16_t local_port, const SockException &ex) mutable {
         cb(local_port, ex);
         auto strong_self = weak_self.lock();
         if (!strong_self || ex) {
@@ -619,7 +623,10 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
         rtp_sender->addTrackCompleted();
 
         auto reader = ring->attach(poller);
-        reader->setReadCB([rtp_sender](const Frame::Ptr &frame) {
+        reader->setReadCB([rtp_sender, first_audio_index](const Frame::Ptr &frame) {
+            if (first_audio_index && frame->getTrackType() == TrackAudio && frame->getIndex() != *first_audio_index) {
+                return;
+            }
             rtp_sender->inputFrame(frame);
         });
 
@@ -704,13 +711,6 @@ std::shared_ptr<MultiMediaSourceMuxer> MultiMediaSourceMuxer::getMuxer(MediaSour
 }
 
 bool MultiMediaSourceMuxer::onTrackReady(const Track::Ptr &track) {
-    auto &stamp = _stamps[track->getIndex()];
-    if (_dur_sec > 0.01) {
-        // 点播  [AUTO-TRANSLATED:f0b0f74a]
-        // On-demand
-        stamp.setPlayBack();
-    }
-
     bool ret = false;
     if (_rtmp) {
         ret = _rtmp->addTrack(track) ? true : ret;
@@ -780,14 +780,34 @@ void MultiMediaSourceMuxer::onAllTrackReady() {
         listener->onAllTrackReady();
     }
 
+#if defined(ENABLE_RTPPROXY)
+    auto audio = getTrack(TrackAudio);
+    *_first_audio_index = audio ? audio->getIndex() : -1;
+#endif // ENABLE_RTPPROXY
+
     createGopCacheIfNeed();
-    Stamp *first = nullptr;
-    for (auto &pr : _stamps) {
-        if (!first) {
-            first = &pr.second;
-        } else {
-            pr.second.syncTo(*first);
+
+    // 重连后track可能变化，因此重新同步，并从之前最大的时间戳(包括系统时间戳的计时)继续
+    // The tracks may change after reconnection, so they are synchronized again and continue from the previous maximum timestamp, including
+    // the timing of the system timestamp
+    std::unordered_map<int, Stamp> last_stamps;
+    last_stamps.swap(_stamps);
+    Stamp init_stamp;
+    auto last = &init_stamp;
+    for (auto &pr : last_stamps) {
+        if (pr.second.getRelativeStamp() >= last->getRelativeStamp()) {
+            last = &pr.second;
         }
+    }
+    StampSync stamp_sync;
+    for (auto &track : getTracks(false)) {
+        auto &stamp = _stamps.emplace(track->getIndex(), *last).first->second;
+        stamp.reset();
+        // 点播  [AUTO-TRANSLATED:f0b0f74a]
+        // On-demand
+        stamp.setPlayBack(_dur_sec > 0.01);
+        stamp.setRelativeStamp(last->getRelativeStamp());
+        stamp_sync.addTrack(track->getTrackType() == TrackVideo, stamp);
     }
     if (_delegate) {
         _delegate->addTrackCompleted();

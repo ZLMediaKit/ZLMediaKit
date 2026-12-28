@@ -90,9 +90,6 @@ protected:
     virtual MP4FileIO::Writer createWriter() = 0;
 
 private:
-    void stampSync();
-
-private:
     bool _started = false;
     bool _have_video = false;
     MP4FileIO::Writer _mov_writter;
@@ -109,6 +106,7 @@ private:
         FrameMergerImp merger;
     };
     std::unordered_map<int, MP4Track> _tracks;
+    StampSync _stamp_sync;
 };
 
 class MP4Muxer : public MP4MuxerInterface{

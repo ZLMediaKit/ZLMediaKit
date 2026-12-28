@@ -89,6 +89,7 @@ void MP4MuxerInterface::resetTracks() {
     _have_video = false;
     _mov_writter = nullptr;
     _tracks.clear();
+    _stamp_sync = StampSync();
 }
 
 void MP4MuxerInterface::flush() {
@@ -159,17 +160,6 @@ bool MP4MuxerInterface::inputFrame(const Frame::Ptr &frame) {
     return true;
 }
 
-void MP4MuxerInterface::stampSync() {
-    Stamp *first = nullptr;
-    for (auto &pr : _tracks) {
-        if (!first) {
-            first = &pr.second.stamp;
-        } else {
-            pr.second.stamp.syncTo(*first);
-        }
-    }
-}
-
 bool MP4MuxerInterface::addTrack(const Track::Ptr &track) {
     if (_tracks.find(track->getIndex()) != _tracks.end()) {
         // 录制可能在所有track就绪前开始，此时已添加的track就绪后会再次添加，忽略之，否则会多出一个没有数据的track
@@ -228,7 +218,7 @@ bool MP4MuxerInterface::addTrack(const Track::Ptr &track) {
 
     // 尝试音视频同步  [AUTO-TRANSLATED:5f8b8040]
     // Try audio and video synchronization
-    stampSync();
+    _stamp_sync.addTrack(track->getTrackType() == TrackVideo, _tracks[track->getIndex()].stamp);
     return true;
 }
 

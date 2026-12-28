@@ -11,6 +11,7 @@
 #ifndef ZLMEDIAKIT_MULTIMEDIASOURCEMUXER_H
 #define ZLMEDIAKIT_MULTIMEDIASOURCEMUXER_H
 
+#include <atomic>
 #include "Common/Stamp.h"
 #include "Common/MediaSource.h"
 #include "Common/MediaSink.h"
@@ -248,6 +249,10 @@ private:
     std::weak_ptr<Listener> _track_listener;
 #if defined(ENABLE_RTPPROXY)
     std::unordered_multimap<std::string, std::tuple<RingType::RingReader::Ptr, std::weak_ptr<RtpSender>>> _rtp_sender;
+    // 首个音频的index，重连后可能改变；发送rtp的回调可能在其他线程执行，且可能晚于本对象释放，因此使用原子变量和智能指针
+    // The index of the first audio, it may change after reconnecting; the callback of sending rtp may run in another thread and
+    // outlive this object, so an atomic in a shared pointer is used
+    std::shared_ptr<std::atomic<int>> _first_audio_index = std::make_shared<std::atomic<int>>(-1);
 #endif // ENABLE_RTPPROXY
     FMP4MediaSourceMuxer::Ptr _fmp4;
     RtmpMediaSourceMuxer::Ptr _rtmp;

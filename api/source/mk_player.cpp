@@ -8,6 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <vector>
 #include "mk_player.h"
 #include "Util/logger.h"
 #include "Player/MediaPlayer.h"
@@ -69,12 +70,12 @@ public:
         // Play result
         if (_on_play) {
             auto cpp_tracks = _player->getTracks(false);
-            mk_track tracks[TrackMax] = {nullptr};
+            std::vector<mk_track> tracks(MAX(cpp_tracks.size(), (size_t)TrackMax), nullptr);
             int track_count = 0;
             for (auto &track : cpp_tracks) {
                 tracks[track_count++] = (mk_track) &track;
             }
-            _on_play(_on_play_data.get(), ex.getErrCode(), ex.what(), tracks, track_count);
+            _on_play(_on_play_data.get(), ex.getErrCode(), ex.what(), tracks.data(), track_count);
         }
     }
 
