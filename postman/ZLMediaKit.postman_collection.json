@@ -1710,7 +1710,7 @@
 							"key": "force",
 							"value": "0",
 							"disabled": true,
-							"description": "是否强制截取最新图片，开启后忽略expire_sec(仍须传入)，不返回缓存和默认图片，截图失败时返回错误码"
+							"description": "是否强制截取最新图片，开启后忽略expire_sec(仍须传入)，不使用也不更新缓存，截图失败时返回错误码"
 						}
 					]
 				}
