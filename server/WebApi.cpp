@@ -2262,6 +2262,9 @@ void installWebApi() {
         WebRtcPluginManager::Instance().negotiateSdp(session, type, *args, [invoker, offer, headerOut, location](const WebRtcInterface &exchanger) mutable {
             auto &handler = const_cast<WebRtcInterface &>(exchanger);
             try {
+                // 先生成answer，失败时不能返回Location(包含删除用的token)
+                // Generate the answer first, Location (with the token for deleting) must not be returned if it fails
+                auto answer = handler.getAnswerSdp(offer);
                 // Encode query params since transport id/token may contain '+' or '/'.
                 HttpArgs delete_args;
                 delete_args["id"] = exchanger.getIdentifier();
@@ -2270,7 +2273,7 @@ void installWebApi() {
                 // Set return type
                 headerOut["Content-Type"] = "application/sdp";
                 headerOut["Location"] = location + "?" + delete_args.make();
-                invoker(201, headerOut, handler.getAnswerSdp(offer));
+                invoker(201, headerOut, answer);
             } catch (std::exception &ex) {
                 headerOut["Content-Type"] = "text/plain";
                 invoker(406, headerOut, ex.what());
