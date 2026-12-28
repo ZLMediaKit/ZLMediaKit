@@ -55,6 +55,7 @@ set(GATING_TESTS
   test_rtmp_audio_bounds
   test_rtp_encoder_safety
   test_rtmp_play_stream_index
+  test_mp4_send_rtp_tail
   test_rtp_session_bounds
   test_rtp_reassembly_bounds
   test_session_media_info

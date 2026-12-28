@@ -226,7 +226,14 @@ void MP4Reader::startReadMP4(uint64_t sample_ms, bool ref_self, bool file_repeat
     if (ref_self) {
         _timer = std::make_shared<Timer>(timer_sec, [strong_self]() {
             lock_guard<recursive_mutex> lck(strong_self->_mtx);
-            return strong_self->readSample();
+            if (strong_self->readSample()) {
+                return true;
+            }
+            // 最后读取的帧还在异步分发，等其完成后再销毁，防止通过rtp发送时丢失文件末尾的数据
+            // The last frames read are still being dispatched asynchronously, destroy it after that, to avoid losing the data at the end of the
+            // file when sending by rtp
+            strong_self->_poller->async([strong_self]() {}, false);
+            return false;
         }, _poller);
     } else {
         weak_ptr<MP4Reader> weak_self = strong_self;
