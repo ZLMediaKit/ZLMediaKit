@@ -2132,6 +2132,27 @@ void installWebApi() {
         bool have_old_snap = false, res_old_snap = false;
         int expire_sec = allArgs["expire_sec"];
         auto scan_path = File::absolutePath(MD5(allArgs["url"]).hexdigest(), snap_root) + "/";
+        if (allArgs["force"]) {
+            // 强制截取最新图片，不使用也不修改缓存，截图失败时返回错误
+            // Force to take the latest screenshot, neither use nor change the cache, and return an error if it fails
+            auto force_snap = scan_path + makeRandStr(16) + ".tmp";
+            File::create_path(force_snap, 0777);
+            FFmpegSnap::makeSnap(allArgs["async"], allArgs["url"], force_snap, allArgs["timeout_sec"], [invoker, force_snap, headerOut, val](bool success, const string &err_msg) mutable {
+                auto data = success ? File::loadFile(force_snap) : string();
+                File::delete_file(force_snap);
+                if (data.empty()) {
+                    val["code"] = API::OtherFailed;
+                    val["msg"] = err_msg.empty() ? "make snap failed" : err_msg;
+                    invoker(200, headerOut, val.toStyledString());
+                    return;
+                }
+                StrCaseMap header;
+                header["Content-Type"] = HttpFileManager::getContentType(".jpeg");
+                invoker(200, header, data);
+            });
+            return;
+        }
+
         string new_snap = StrPrinter << scan_path << time(NULL) << ".jpeg";
 
         File::scanDir(scan_path, [&](const string &path, bool isDir) {
