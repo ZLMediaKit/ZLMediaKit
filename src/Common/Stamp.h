@@ -165,6 +165,13 @@ class DtsGenerator{
 public:
     bool getDts(uint64_t pts, uint64_t &dts);
 
+    /**
+     * 查询具有该pts的画面将得到的dts，不参与排序；用于SEI等不是画面但需要与画面dts一致的帧
+     * Query the dts that a picture with this pts would get, without taking part in the sorting. It is for the frames that are not pictures but need the
+     * same dts as the picture, such as SEI
+     */
+    uint64_t peekDts(uint64_t pts) const;
+
 private:
     bool getDts_l(uint64_t pts, uint64_t &dts);
 
