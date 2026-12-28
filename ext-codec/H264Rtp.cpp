@@ -232,7 +232,9 @@ void H264RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp, const H264Frame::Ptr
     if (frame->dropAble()) {
         // 不参与dts生成  [AUTO-TRANSLATED:dff3b747]
         // Not involved in dts generation
-        frame->_dts = frame->_pts;
+        // 但有B帧时也不能直接使用pts，否则dts会来回跳变
+        // But the pts can not be used directly if there are B-frames, otherwise the dts jumps back and forth
+        frame->_dts = _dts_generator.peekDts(frame->_pts);
     } else {
         // rtsp没有dts，那么根据pts排序算法生成dts  [AUTO-TRANSLATED:f37c17f3]
         // Rtsp does not have dts, so dts is generated according to the pts sorting algorithm
