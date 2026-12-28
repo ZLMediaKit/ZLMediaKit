@@ -314,7 +314,7 @@ void SdpParser::load(const string &sdp) {
         } else if (!track._samplerate && track._type == TrackAudio) {
             // some rtsp sdp no sample rate but has fmt config to parser get sample rate
             auto t = Factory::getTrackBySdp(track_ptr);
-            if (t) {
+            if (t && t->getTrackType() == TrackAudio) {
                 track._samplerate = std::static_pointer_cast<AudioTrack>(t)->getAudioSampleRate();
             }
         }
