@@ -255,6 +255,11 @@ void RtspPlayer::handleResDESCRIBE(const Parser &parser) {
     auto play_track = (TrackType)((int)(*this)[Client::kPlayTrack] - 1);
     if (play_track != TrackInvalid) {
         auto track = sdpParser.getTrack(play_track);
+        if (!track || play_track == TrackTitle) {
+            // 上游没有所选的track(或选择的不是音视频)，回报播放失败，由上层决定是否重试
+            // The upstream does not have the selected track (or it is neither audio nor video), report the failure and let the caller retry
+            throw std::runtime_error(StrPrinter << "sdp中没有所选的track:" << getTrackString(play_track));
+        }
         _sdp_track.emplace_back(track);
         auto title_track = sdpParser.getTrack(TrackTitle);
         sdp = (title_track ? title_track->toString() : "") + track->toString();
