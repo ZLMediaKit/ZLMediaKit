@@ -135,20 +135,21 @@ public:
     }
 
     bool addTrack(const Track::Ptr &track) override {
-        // 累加dash codecs属性, 在addTrackCompleted()中定稿
-        // 未ready的track没有extra data(AAC/H265的getExtraData会抛异常), 跳过
-        // Accumulate the dash codecs attribute, finalized in addTrackCompleted().
-        // A track that is not ready has no extra data (AAC/H265 getExtraData throws), skip it
-        if (track->ready()) {
-            auto cs = getDashCodecString(track);
-            if (!cs.empty()) {
-                if (!_dash_codecs.empty()) {
-                    _dash_codecs += ",";
-                }
-                _dash_codecs += cs;
-            }
+        if (!HlsRecorderBase<MP4MuxerMemory>::addTrack(track)) {
+            // 未ready、不支持或重复添加的track不在init.mp4中, 不能计入dash codecs属性
+            // A track that is not ready, not supported or already added is not in init.mp4, so it must not be in the dash codecs attribute
+            return false;
         }
-        return HlsRecorderBase<MP4MuxerMemory>::addTrack(track);
+        // 累加dash codecs属性, 在addTrackCompleted()中定稿
+        // Accumulate the dash codecs attribute, finalized in addTrackCompleted().
+        auto cs = getDashCodecString(track);
+        if (!cs.empty()) {
+            if (!_dash_codecs.empty()) {
+                _dash_codecs += ",";
+            }
+            _dash_codecs += cs;
+        }
+        return true;
     }
 
     void resetTracks() override {
