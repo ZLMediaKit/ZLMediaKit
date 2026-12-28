@@ -41,6 +41,7 @@ find_package(PCAP QUIET)
 # only with WebRTC enabled and is not verified yet.
 set(GATING_TESTS
   test_av1_rtmp
+  test_dts_generator
   test_amf
   test_h26x_short_frame
   test_rtp_sei_dts
