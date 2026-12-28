@@ -266,6 +266,9 @@ int start_main(int argc,char *argv[]) {
 #if !defined(_WIN32)
         pid_t pid = getpid();
         bool kill_parent_if_failed = true;
+        // 启动者可能忽略了该信号，此时waitpid无法获取子进程的退出状态，守护进程与截图都依赖它
+        // It may be ignored by the launcher, then waitpid can not get the exit status of child processes, which the daemon and snapshots rely on
+        signal(SIGCHLD, SIG_DFL);
         if (bDaemon) {
             // 启动守护进程  [AUTO-TRANSLATED:33b2c5be]
             // Start daemon process
