@@ -8,6 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
 #include "Stamp.h"
 
 // 时间戳最大允许跳变3秒，主要是防止网络抖动导致的跳变  [AUTO-TRANSLATED:144154de]
@@ -273,6 +274,20 @@ bool DtsGenerator::getDts(uint64_t pts, uint64_t &dts) {
     // Record the last pts
     _last_pts = pts;
     return ret;
+}
+
+uint64_t DtsGenerator::peekDts(uint64_t pts) const {
+    if (pts == _last_pts && _last_dts) {
+        // 与上一帧画面时间戳相同
+        // The same timestamp as the last picture
+        return _last_dts;
+    }
+    if (_sorter_max_size > 1 && _pts_sorter.size() >= _sorter_max_size) {
+        // 与getDts_l中有B帧时的算法一致
+        // The same algorithm as getDts_l if there are B-frames
+        return (std::min)(*_pts_sorter.begin() + _dts_pts_offset, pts);
+    }
+    return pts;
 }
 
 // 该算法核心思想是对pts进行排序，排序好的pts就是dts。  [AUTO-TRANSLATED:efb36e04]
