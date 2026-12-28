@@ -279,12 +279,19 @@ static Timer::Ptr g_keepalive_timer;
 static void reportServerKeepalive() {
     GET_CONFIG(bool, hook_enable, Hook::kEnable);
     GET_CONFIG(string, hook_server_keepalive, Hook::kOnServerKeepalive);
-    if (!hook_enable || hook_server_keepalive.empty()) {
-        return;
-    }
-
     GET_CONFIG(float, alive_interval, Hook::kAliveInterval);
-    g_keepalive_timer = std::make_shared<Timer>(alive_interval,[]() {
+
+    // 每秒检查一次是否到了保活间隔，这样修改相关配置后立即生效，无需重启
+    // Check once per second whether the keep-alive interval is reached, so the related configurations take effect immediately without a restart
+    Ticker ticker;
+    g_keepalive_timer = std::make_shared<Timer>(1.0f, [ticker]() mutable {
+        // 四舍五入到整秒，防止定时器的毫秒级误差导致晚一秒触发
+        // Rounded to a whole second, so that a deviation of milliseconds of the timer does not delay it by one second
+        auto seconds = (ticker.elapsedTime() + 500) / 1000;
+        if (seconds < alive_interval || alive_interval <= 0 || !hook_enable || hook_server_keepalive.empty()) {
+            return true;
+        }
+        ticker.resetTime();
         getStatisticJson([](const Value &data) mutable {
             ArgsType body;
             body["data"] = data;
