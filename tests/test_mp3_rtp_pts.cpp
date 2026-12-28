@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
  *
  * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
@@ -483,6 +483,126 @@ bool testSequenceGapDropsPartialFrame() {
     return true;
 }
 
+std::vector<unsigned char> makeAggregateStream(int frames) {
+    auto es = makeMP3Frame();
+    std::vector<unsigned char> stream;
+    stream.reserve(es.size() * frames);
+    for (int i = 0; i < frames; ++i) {
+        stream.insert(stream.end(), es.begin(), es.end());
+    }
+    return stream;
+}
+
+// 把一个连续的 MP3 ES 流切成固定大小的窗口，首包之后的窗口都不与帧边界对齐，
+// 模拟聚合 RTP 包(帧尾 + 若干完整帧 + 下一帧前缀)且始终没有 offset==0 的续包。
+// Slice a contiguous MP3 ES stream into fixed-size windows that are not aligned with frame
+// boundaries after the first packet, like an aggregated RTP stream whose nonzero offsets never reset.
+std::vector<RtpPacket::Ptr> makeAggregateStreamPackets(const std::vector<unsigned char> &stream, size_t packet_size) {
+    std::vector<RtpPacket::Ptr> packets;
+    uint16_t seq = 1;
+    for (size_t start = 0; start < stream.size(); start += packet_size, ++seq) {
+        auto remain = stream.size() - start;
+        auto len = remain < packet_size ? remain : packet_size;
+        auto frag_offset = (uint16_t)(start % kMP3FrameSize);
+        // 按字节时间给每个包递增的 RTP 时间戳(128kbps: 16000 字节/秒)，模拟连续的 RTP 时间戳。
+        // Assign increasing RTP timestamps per packet (16000 bytes/s at 128kbps), as a livestream would.
+        packets.emplace_back(makeRtp(stream.data() + start, len, frag_offset, false, 100 + start / 16, seq));
+    }
+    return packets;
+}
+
+bool testAggregateStreamLossRecoversWithoutOffsetZero() {
+    // 30 个 417 字节的帧，按 1000 字节切包：首包 offset 为 0，其余包的 offset 均非 0。
+    // 30 frames of 417 bytes in 1000-byte packets: only the first packet has a zero offset.
+    std::vector<unsigned char> stream = makeAggregateStream(30);
+    auto packets = makeAggregateStreamPackets(stream, 1000);
+    if (!check(packets.size() == 13, "the aggregate stream should produce 13 RTP packets") ||
+        !check(packets[1]->getPayload()[2] != 0 || packets[1]->getPayload()[3] != 0,
+               "packets after the first one should start in the middle of a frame")) {
+        return false;
+    }
+    for (size_t i = 2; i < packets.size(); ++i) {
+        if (!check(packets[i]->getPayload()[2] != 0 || packets[i]->getPayload()[3] != 0,
+                   "no aggregate packet after the first one should use offset 0")) {
+            return false;
+        }
+    }
+
+    // 无丢包基线：30 帧全部解出。
+    // Baseline without loss: all 30 frames are decoded.
+    MP3RtpDecoder intact_decoder;
+    std::vector<Frame::Ptr> intact_frames;
+    attach(intact_decoder, intact_frames);
+    for (auto &packet : packets) {
+        intact_decoder.inputRtp(packet);
+    }
+    if (!check(intact_frames.size() == 30, "intact aggregate stream should decode all 30 frames")) {
+        return false;
+    }
+
+    // 丢掉第 5 个包(seq 5，字节区间 [4000, 5000))：它包含第 9~11 帧的剩余部分，
+    // 后续包 seq 6 的 offset 为 413，并不为 0。恢复后应从第 12 帧(字节 5004)继续输出。
+    // Drop packet seq 5 (bytes [4000, 5000)): it holds the tail of frames 9~11. The next packet
+    // seq 6 has offset 413 (never resets to zero). Decoding must resume at frame 12 (byte 5004).
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+    for (size_t i = 0; i < packets.size(); ++i) {
+        if (i == 4) {
+            continue;
+        }
+        decoder.inputRtp(packets[i]);
+    }
+
+    if (!check(frames.size() == 27, "one lost aggregate packet should only lose the three damaged frames") ||
+        !check(frames[8]->dts() == 308, "last frame before the loss should be frame 8 at 308ms") ||
+        !check(frames[9]->dts() == 412, "first resumed frame should be frame 12 at 412ms") ||
+        !check(frames[26]->dts() == 856, "last resumed frame should be frame 29 at 856ms")) {
+        return false;
+    }
+    for (size_t i = 1; i < frames.size(); ++i) {
+        if (!check(frames[i]->dts() > frames[i - 1]->dts(), "decoded timestamps after recovery should keep increasing")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testResumeSkipsFalseSyncWordAfterLoss() {
+    MP3RtpDecoder decoder;
+    std::vector<Frame::Ptr> frames;
+    attach(decoder, frames);
+
+    // 建立丢包前的未完成帧状态。
+    // Establish a pending partial frame before the loss.
+    auto es = makeMP3Frame();
+    decoder.inputRtp(makeRtp(es.data(), 100, 0, false, 100, 1));
+
+    // 丢包后收到的负载以残缺帧的尾部开头，其中恰好出现了一个"可解析"的伪同步字(offset 0)，
+    // 但它的下一帧边界处并不是有效帧头；真正的帧从 offset 100 开始。
+    // The payload after the loss begins with the damaged tail and contains a parseable false sync
+    // word at offset 0 whose next boundary is invalid. The real frames start at offset 100.
+    std::vector<unsigned char> payload(100, 0x55);
+    payload[0] = 0xFF;
+    payload[1] = 0xFB;
+    payload[2] = 0x90;
+    payload[3] = 0x00;
+    payload.insert(payload.end(), es.begin(), es.end());
+    payload.insert(payload.end(), es.begin(), es.end());
+    // 以真实下一帧的前缀(含帧头)结尾，让恢复点之后的帧边界链能够被校验。
+    // End with the prefix (including its header) of the real next frame so the boundary chain validates.
+    payload.insert(payload.end(), es.begin(), es.begin() + 10);
+    decoder.inputRtp(makeRtp(payload.data(), payload.size(), 50, false, 300, 3));
+
+    if (!check(frames.size() == 2, "resync should skip the false sync word and emit the two complete frames") ||
+        !check(frames[0]->size() == kMP3FrameSize && frames[1]->size() == kMP3FrameSize,
+               "resumed frames should have the real MP3 frame size") ||
+        !check(frames[0]->dts() == 300 && frames[1]->dts() == 326, "resumed frames should be anchored at the resync timestamp")) {
+        return false;
+    }
+    return true;
+}
+
 bool testFragmentOffsetMismatch() {
     MP3RtpDecoder decoder;
     std::vector<Frame::Ptr> frames;
@@ -609,6 +729,7 @@ int main() {
         !testLargeFreeFormatFrame() || !testTrackDerivesSampleRateFromFrame() ||
         !testMediaSinkDerivesSampleRateBeforeReady() || !testAggregatePacketLargerThanCap() ||
         !testFragmentedPacket() || !testMarkerOnFirstFragment() || !testSequenceGapDropsPartialFrame() ||
+        !testAggregateStreamLossRecoversWithoutOffsetZero() || !testResumeSkipsFalseSyncWordAfterLoss() ||
         !testFragmentOffsetMismatch() || !testShortPayload() || !testInvalidFrameHeader() ||
         !testSdpAndPayloadType() || !testDynamicPayloadType() || !testGB28181Pt14() ||
         !testGB28181ProcessPt14()) {

@@ -132,6 +132,60 @@ static bool findNextMP3Frame(const char *data, size_t size, size_t offset, const
     return found;
 }
 
+static bool isSameMP3Stream(const MP3FrameInfo &lhs, const MP3FrameInfo &rhs) {
+    return lhs.version == rhs.version && lhs.layer == rhs.layer && lhs.sample_rate == rhs.sample_rate &&
+           lhs.channels == rhs.channels && lhs.free_format == rhs.free_format;
+}
+
+// 在从帧中间开始的数据中查找下一个可恢复的完整 MP3 帧。
+// 丢包后收到的续包(frag_offset != 0)可能以残缺帧的尾部和若干完整帧开头，需要跳过残缺部分。
+// 对常规帧要求其下一个帧边界处还能解析出同参数帧头，避免把帧数据里的伪同步字误判为帧起点；
+// free-format 帧没有长度字段，沿用 findNextMP3Frame 的双同步字校验。
+// Locate the next resumable MP3 frame in data that starts in the middle of a frame.
+// The head of a continuation packet (frag_offset != 0) after a loss may be the tail of a
+// damaged frame followed by complete frames. For regular frames, require a matching frame
+// header at the next boundary so a false sync word inside frame data is not accepted.
+static bool findMP3ResumePoint(const char *data, size_t size, size_t &resume) {
+    for (size_t i = 0; i + 4 <= size; ++i) {
+        MP3FrameInfo info;
+        if (!parseMP3FrameInfo((const uint8_t *)data + i, size - i, info)) {
+            continue;
+        }
+        if (info.free_format) {
+            size_t frame_size = 0;
+            if (!findNextMP3Frame(data, size, i, info, false, frame_size) || frame_size < 4) {
+                continue;
+            }
+            resume = i;
+            return true;
+        }
+        auto frame_size = info.frame_size;
+        if (frame_size < 4 || frame_size > kMaxMP3FrameSize || i + frame_size > size) {
+            continue;
+        }
+        if (i + frame_size + 4 <= size) {
+            MP3FrameInfo next;
+            if (!parseMP3FrameInfo((const uint8_t *)data + i + frame_size, size - i - frame_size, next) ||
+                !isSameMP3Stream(info, next)) {
+                continue;
+            }
+            // 若下一帧也完整落在本次负载中，再校验它之后的帧头，进一步排除伪同步字。
+            // If the following frame is also complete in this payload, check one more boundary as well.
+            if (!next.free_format && i + frame_size + next.frame_size + 4 <= size) {
+                MP3FrameInfo next_next;
+                if (!parseMP3FrameInfo((const uint8_t *)data + i + frame_size + next.frame_size,
+                                       size - i - frame_size - next.frame_size, next_next) ||
+                    !isSameMP3Stream(info, next_next)) {
+                    continue;
+                }
+            }
+        }
+        resume = i;
+        return true;
+    }
+    return false;
+}
+
 MP3RtpDecoder::MP3RtpDecoder() = default;
 
 bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
@@ -159,6 +213,10 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         _received_offset = 0;
     }
 
+    // 追加 ES 数据
+    auto data = (const char *)payload + MPEG12_HEADER_LEN;
+    size_t data_size = payload_size - MPEG12_HEADER_LEN;
+
     if (frag_offset == 0) {
         // frag_offset == 0 表示这是一个新帧(或完整帧)的开始。
         // frag_offset == 0 marks the beginning of a new (or complete) frame.
@@ -171,32 +229,37 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         _current_samples = 0;
         _received_offset = 0;
         _current_stamp = rtp->getStampMS();
-    } else {
+    } else if (_buffer.empty() || frag_offset != _received_offset) {
+        // 丢包、中途接入或偏移不连续时，收到的可能是某个残缺帧的续包(frag_offset != 0)。
+        // 聚合流中后续包可能一直以非零偏移开始，不能只等待 frag_offset == 0 的新帧。
+        // 丢弃残缺帧的剩余部分，在本次负载中寻找下一个可恢复的完整 MP3 帧边界。
+        // After loss / joining mid-stream, an incoming packet with a non-zero offset may be
+        // the tail of a frame we no longer have. Aggregated streams need not send another
+        // offset-zero packet, so skip the damaged tail and resume at the next frame boundary.
         if (_buffer.empty()) {
-            // frag_offset != 0 但 buffer 为空，说明丢了第一个分片包，丢弃。
-            // The first fragment was lost; drop the remainder.
             WarnL << "mp3 rtp first fragment lost:" << frag_offset;
-            _last_seq = seq;
-            _received_offset = 0;
-            return false;
-        }
-        if (frag_offset != _received_offset) {
-            // 分片偏移与已接收字节数不一致，数据不连续，丢弃当前帧。
-            // The fragment offset does not match the received byte count; drop the frame.
+        } else {
             WarnL << "mp3 rtp fragment offset mismatch:" << frag_offset << " != " << _received_offset;
-            _buffer.clear();
-            _current_samples = 0;
-            _received_offset = 0;
+        }
+        _buffer.clear();
+        _current_samples = 0;
+        _received_offset = 0;
+        size_t resume = 0;
+        if (!findMP3ResumePoint(data, data_size, resume)) {
             _last_seq = seq;
             return false;
         }
+        WarnL << "mp3 rtp resync dropped bytes:" << resume;
+        data += resume;
+        data_size -= resume;
+        // 以当前 RTP 时间戳作为恢复后第一帧的时间基准。
+        // Use this packet's timestamp as the base for the resumed frames.
+        _current_stamp = rtp->getStampMS();
     }
 
     _last_seq = seq;
 
-    // 追加 ES 数据
-    auto data_size = payload_size - MPEG12_HEADER_LEN;
-    _buffer.append((char *)payload + MPEG12_HEADER_LEN, data_size);
+    _buffer.append(data, data_size);
     _received_offset += data_size;
 
     // 一个 RTP 包可能包含多个完整 MP3 帧，逐帧解析并按帧长输出。
