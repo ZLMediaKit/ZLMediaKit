@@ -34,11 +34,11 @@ using namespace toolkit;
 namespace mediakit {
 
 HttpStringBody::HttpStringBody(string str) {
-    _str = std::move(str);
+    _str = std::make_shared<std::string>(std::move(str));
 }
 
 int64_t HttpStringBody::remainSize() {
-    return _str.size() - _offset;
+    return _str->size() - _offset;
 }
 
 Buffer::Ptr HttpStringBody::readData(size_t size) {
@@ -48,7 +48,9 @@ Buffer::Ptr HttpStringBody::readData(size_t size) {
         // No remaining bytes
         return nullptr;
     }
-    auto ret = std::make_shared<BufferString>(_str, _offset, size);
+    // 共享同一份内容，避免每次读取都复制整个字符串
+    // Share the same content, to avoid copying the whole string on each read
+    auto ret = std::make_shared<BufferOffset<std::shared_ptr<std::string>>>(_str, _offset, size);
     _offset += size;
     return ret;
 }

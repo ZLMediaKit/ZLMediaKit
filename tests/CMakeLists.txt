@@ -49,6 +49,7 @@ set(GATING_TESTS
   test_mp4_open_missing_file
   test_mp4_record_split
   test_http_cookie_path_bounds
+  test_http_string_body
   test_mp4_multi_audio_track
   test_media_source_tracks
   test_mp4_vod_path_limit
