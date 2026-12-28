@@ -294,6 +294,9 @@ void DtsGenerator::checkSorter(uint64_t pts) {
     if (_sorter_max_size && pts < (_sorter_max_size == 1 ? _last_max_pts : *_pts_sorter.begin())) {
         // pts比之前的都小，说明B帧比已知的多，或者时间戳回退了，重新统计B帧个数
         // The pts is smaller than the previous ones, so there are more B frames than known, or the timestamp has gone back. Count the B frames again
+        // 缓存里的旧pts已失效，否则重新统计后会被当作dts放出去，导致dts大幅回退
+        // The old pts in the cache are stale, otherwise they are released as dts after counting again, which makes the dts go back a lot
+        _pts_sorter.clear();
         _sorter_max_size = _count_sorter_max_size = 0;
     }
 
