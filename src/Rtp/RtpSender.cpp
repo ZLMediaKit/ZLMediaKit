@@ -10,6 +10,7 @@
 
 #if defined(ENABLE_RTPPROXY)
 #include "RtpSender.h"
+#include <stdexcept>
 #include "RtpSession.h"
 #include "Rtsp/RtspSession.h"
 #include "Thread/WorkThreadPool.h"
@@ -351,7 +352,11 @@ void RtpSender::resetTracks() {
 
 void RtpSender::flush() {
     if (_interface) {
-        _interface->flush();
+        try {
+            _interface->flush();
+        } catch (const std::length_error &ex) {
+            WarnL << "Skipping oversized buffered RTP frame: " << ex.what();
+        }
     }
 }
 
@@ -363,7 +368,15 @@ bool RtpSender::inputFrame(const Frame::Ptr &frame) {
     }
     // 连接成功后才做实质操作(节省cpu资源)  [AUTO-TRANSLATED:666253b3]
     // Perform the actual operation after the connection is successful (save CPU resources)
-    return _is_connect ? _interface->inputFrame(frame) : false;
+    if (!_is_connect) {
+        return false;
+    }
+    try {
+        return _interface->inputFrame(frame);
+    } catch (const std::length_error &ex) {
+        WarnL << "Skipping oversized RTP frame: " << ex.what();
+        return false;
+    }
 }
 
 void RtpSender::onSendRtpUdp(const toolkit::Buffer::Ptr &buf, bool check) {

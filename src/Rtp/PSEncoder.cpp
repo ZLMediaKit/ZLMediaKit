@@ -11,6 +11,7 @@
 #if defined(ENABLE_RTPPROXY)
 
 #include "PSEncoder.h"
+#include <limits>
 #include "Common/config.h"
 #include "Extension/CommonRtp.h"
 #include "Rtsp/RtspMuxer.h"
@@ -24,12 +25,19 @@ PSEncoderImp::PSEncoderImp(uint32_t ssrc, uint8_t payload_type, bool ps_or_ts) :
     _rtp_encoder = std::make_shared<CommonRtpEncoder>();
     auto video_mtu = s_video_mtu;
     if (!ps_or_ts) {
-        // 确保ts rtp负载部分长度是188的倍数  [AUTO-TRANSLATED:ad7aa6c0]
-        // Ensure the ts rtp payload length is a multiple of 188
-        video_mtu = RtpPacket::kRtpHeaderSize + (s_video_mtu - (s_video_mtu % 188));
-        if (video_mtu > s_video_mtu) {
-            video_mtu -= 188;
+        // 确保ts rtp负载部分长度是188的倍数，且落在合法RTP包长范围内
+        // Ensure the ts rtp payload length is a multiple of 188 within valid RTP packet bounds
+        constexpr uint32_t kTsPacketSize = 188;
+        constexpr uint32_t kMaxTsPayload =
+            ((std::numeric_limits<uint16_t>::max)() - RtpPacket::kRtpHeaderSize) / kTsPacketSize * kTsPacketSize;
+        uint32_t max_payload = s_video_mtu > RtpPacket::kRtpHeaderSize ? (s_video_mtu - RtpPacket::kRtpHeaderSize) : 0;
+        uint32_t ts_payload = (max_payload / kTsPacketSize) * kTsPacketSize;
+        if (ts_payload < kTsPacketSize) {
+            ts_payload = kTsPacketSize;
+        } else if (ts_payload > kMaxTsPayload) {
+            ts_payload = kMaxTsPayload;
         }
+        video_mtu = RtpPacket::kRtpHeaderSize + ts_payload;
     }
     _rtp_encoder->setRtpInfo(ssrc, video_mtu, 90000, payload_type);
     auto ring = std::make_shared<RtpRing::RingType>();

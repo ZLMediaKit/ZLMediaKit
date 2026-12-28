@@ -800,7 +800,13 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
             hdr_size += 4;
 
         /* payload max in one packet */
-        len = MIN(size, (int)getRtpInfo().getMaxSize() - hdr_size);
+        int max_payload = (int)getRtpInfo().getMaxSize();
+        if (hdr_size >= max_payload) {
+            av_log(s1, AV_LOG_ERROR, "RTP payload budget (%d) too small for JPEG header (%d). Aborted!\n",
+                   max_payload, hdr_size);
+            break;
+        }
+        len = MIN(size, max_payload - hdr_size);
 
         /* marker bit is last packet in frame */
         auto rtp_packet = getRtpInfo().makeRtp(TrackVideo, nullptr, len + hdr_size, size == len, pts);
