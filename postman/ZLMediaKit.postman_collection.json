@@ -1705,6 +1705,12 @@
 							"value": "0",
 							"disabled": true,
 							"description": "是否采用zlm内置播放器、解码器api异步截图，开启后截图速度提升但兼容性降低"
+						},
+						{
+							"key": "force",
+							"value": "0",
+							"disabled": true,
+							"description": "是否强制截取最新图片，开启后忽略expire_sec(仍须传入)，不返回缓存和默认图片，截图失败时返回错误码"
 						}
 					]
 				}

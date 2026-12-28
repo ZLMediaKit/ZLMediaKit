@@ -2131,6 +2131,9 @@ void installWebApi() {
 
         bool have_old_snap = false, res_old_snap = false;
         int expire_sec = allArgs["expire_sec"];
+        // 强制截取最新图片，不返回缓存和默认图片，截图失败时返回错误
+        // Force to take the latest screenshot, never return the cached or default one, and return an error if it fails
+        bool force = allArgs["force"];
         auto scan_path = File::absolutePath(MD5(allArgs["url"]).hexdigest(), snap_root) + "/";
         string new_snap = StrPrinter << scan_path << time(NULL) << ".jpeg";
 
@@ -2144,7 +2147,7 @@ void installWebApi() {
             // 找到截图  [AUTO-TRANSLATED:b784cfec]
             // Find screenshot
             auto tm = findSubString(path.data() + scan_path.size(), nullptr, ".jpeg");
-            if (atoll(tm.data()) + expire_sec < time(NULL)) {
+            if (force || atoll(tm.data()) + expire_sec < time(NULL)) {
                 // 截图已经过期，改名，以便再次请求时，可以返回老截图  [AUTO-TRANSLATED:94fac79b]
                 // Screenshot has expired, rename it so that it can be returned when requested again
                 rename(path.data(), new_snap.data());
@@ -2182,17 +2185,37 @@ void installWebApi() {
 
         // 启动FFmpeg进程，开始截图，生成临时文件，截图成功后替换为正式文件  [AUTO-TRANSLATED:7d589e3f]
         // Start the FFmpeg process, start taking screenshots, generate temporary files, replace them with formal files after successful screenshots
-        auto new_snap_tmp = new_snap + ".tmp";
-        FFmpegSnap::makeSnap(allArgs["async"], allArgs["url"], new_snap_tmp, allArgs["timeout_sec"], [invoker, allArgs, new_snap, new_snap_tmp](bool success, const string &err_msg) {
+        // 强制截图时可能同时有多个任务，因此临时文件名不能相同
+        // There may be several tasks at the same time when forced, so the names of the temporary files should be different
+        auto new_snap_tmp = new_snap + "." + makeRandStr(8) + ".tmp";
+        FFmpegSnap::makeSnap(allArgs["async"], allArgs["url"], new_snap_tmp, allArgs["timeout_sec"], [invoker, allArgs, new_snap, new_snap_tmp, force, headerOut, val](bool success, const string &err_msg) mutable {
+            string force_snap;
             if (!success) {
                 // 生成截图失败，可能残留空文件  [AUTO-TRANSLATED:c96a4468]
                 // Screenshot generation failed, there may be residual empty files
                 File::delete_file(new_snap_tmp);
             } else {
+                if (force) {
+                    // 正式文件可能被其他请求修改，或者返回仍在下载的老截图的文件缓存，因此直接读取本次的截图
+                    // The formal file may be changed by other requests, or hit the file cache of an old screenshot still being downloaded, so read
+                    // the screenshot of this time directly
+                    force_snap = File::loadFile(new_snap_tmp);
+                }
                 // 临时文件改成正式文件  [AUTO-TRANSLATED:eca24dfd]
                 // Temporary file changed to formal file
                 File::delete_file(new_snap);
                 rename(new_snap_tmp.data(), new_snap.data());
+            }
+            if (force) {
+                if (force_snap.empty()) {
+                    val["code"] = API::OtherFailed;
+                    val["msg"] = err_msg.empty() ? "make snap failed" : err_msg;
+                    invoker(200, headerOut, val.toStyledString());
+                } else {
+                    headerOut["Content-Type"] = HttpFileManager::getContentType(".jpeg");
+                    invoker(200, headerOut, force_snap);
+                }
+                return;
             }
             responseSnap(new_snap, allArgs.parser.getHeader(), invoker, err_msg);
         });
