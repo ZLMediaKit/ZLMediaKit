@@ -68,6 +68,7 @@ set(GATING_TESTS
   test_srt_caller_port
   test_srt_crypto_bounds
   test_sortor
+  test_sdp_parser
   test_stun_attribute_bounds
   test_ice_agent_response
   test_webrtc_regression
