@@ -301,7 +301,7 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
 
         auto frame = FrameImp::create();
         frame->_codec_id = CodecMP3;
-        frame->_dts = _current_stamp + (uint64_t)_current_samples * 1000 / info.sample_rate;
+        frame->_dts = _current_stamp + _current_samples * 1000 / info.sample_rate;
         frame->_pts = frame->_dts;
         frame->_buffer.assign(_buffer.data() + offset, frame_size);
         RtpCodec::inputFrame(frame);
