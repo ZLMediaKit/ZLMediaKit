@@ -63,6 +63,7 @@ set(GATING_TESTS
   test_mp4_send_rtp_tail
   test_rtp_session_bounds
   test_rtp_reassembly_bounds
+  test_mp4_vod_concurrent
   test_session_media_info
   test_srt_caller_port
   test_srt_crypto_bounds
