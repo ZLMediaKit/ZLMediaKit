@@ -8,6 +8,8 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <string>
+
 #include "mk_events.h"
 #include "Common/config.h"
 #include "Common/MediaSource.h"
@@ -77,12 +79,17 @@ API_EXPORT void API_CALL mk_events_listen(const mk_events *events){
 
         NoticeCenter::Instance().addListener(&s_tag,Broadcast::kBroadcastHttpBeforeAccess,[](BroadcastHttpBeforeAccessArgs){
             if(s_events.on_mk_http_before_access){
-                char path_c[4 * 1024] = {0};
-                strcpy(path_c,path.c_str());
+                size_t buf_size = path.size() + 1;
+                if (buf_size < 4 * 1024) {
+                    buf_size = 4 * 1024;
+                }
+                std::string path_c;
+                path_c.resize(buf_size);
+                memcpy(&path_c[0], path.c_str(), path.size());
                 s_events.on_mk_http_before_access((mk_parser) &parser,
-                                                  path_c,
+                                                  &path_c[0],
                                                   (mk_sock_info) &sender);
-                path = path_c;
+                path = path_c.c_str();
             }
         });
 

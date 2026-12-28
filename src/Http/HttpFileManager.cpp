@@ -59,6 +59,31 @@ struct HttpCookieAttachment {
     HlsCookieData::Ptr _hls_data;
 };
 
+string HttpFileManager::normalizeCookiePath(string path) {
+    // 授权目录统一以'/'结尾，避免"/pub"之类前缀误命中"/pub_secret"
+    // Normalize the authorized directory with a trailing '/' so "/pub" cannot match "/pub_secret".
+    if (!path.empty() && path.back() != '/') {
+        path.push_back('/');
+    }
+    return path;
+}
+
+bool HttpFileManager::isCookiePathMatch(const string &path, const string &cookie_path) {
+    // 兼容历史cookie：未记录授权目录时保持原有全局生效语义
+    // Keep the legacy global-scope behavior for cookies without a recorded path.
+    if (cookie_path.empty()) {
+        return true;
+    }
+    if (path == cookie_path) {
+        return true;
+    }
+    if (path.size() <= cookie_path.size()) {
+        return false;
+    }
+    return path.compare(0, cookie_path.size(), cookie_path) == 0 &&
+           (cookie_path.back() == '/' || path[cookie_path.size()] == '/');
+}
+
 const string &HttpFileManager::getContentType(const char *name) {
     return HttpConst::getHttpContentType(name);
 }
@@ -363,7 +388,7 @@ static void canAccessPath(Session &sender, const Parser &parser, const MediaInfo
 
     if (cookie) {
         auto& attach = cookie->getAttach<HttpCookieAttachment>();
-        if (path.find(attach._path) == 0) {
+        if (HttpFileManager::isCookiePathMatch(path, attach._path)) {
             // 上次cookie是限定本目录  [AUTO-TRANSLATED:a5c40abf]
             // The last cookie is limited to this directory
             if (attach._err_msg.empty()) {
@@ -418,9 +443,11 @@ static void canAccessPath(Session &sender, const Parser &parser, const MediaInfo
             }
 
             auto attach = std::make_shared<HttpCookieAttachment>();
+            // 授权路径统一补齐目录分隔符，避免同前缀兄弟目录越权
+            // Normalize the authorized path with a trailing '/' to prevent sibling-prefix bypass.
             // 记录用户能访问的路径  [AUTO-TRANSLATED:80a2ba33]
             // Record the paths that the user can access
-            attach->_path = cookie_path;
+            attach->_path = HttpFileManager::normalizeCookiePath(cookie_path);
             // 记录能否访问  [AUTO-TRANSLATED:972f6fc5]
             // Record whether access is allowed
             attach->_err_msg = err_msg;
@@ -829,6 +856,15 @@ void HttpResponseInvokerImp::responseFile(const StrCaseMap &requestHeader,
         auto iRangeEnd = atoll(findSubString(strRange.data(), "-", nullptr).data());
         auto fileSize = fileBody->remainSize();
         if (iRangeEnd == 0) {
+            iRangeEnd = fileSize - 1;
+        }
+        // 校验范围合法性，防止倒置区间经无符号回绕绕过 setRange 的检查
+        if (iRangeStart < 0 || iRangeEnd < iRangeStart || iRangeStart >= fileSize) {
+            httpHeader["Content-Range"] = StrPrinter << "bytes */" << fileSize << endl;
+            (*this)(416, httpHeader, string());
+            return;
+        }
+        if (iRangeEnd >= fileSize) {
             iRangeEnd = fileSize - 1;
         }
         // 设置文件范围  [AUTO-TRANSLATED:aa51fd28]

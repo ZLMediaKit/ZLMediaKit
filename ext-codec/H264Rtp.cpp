@@ -131,11 +131,17 @@ bool H264RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssiz
     auto nal_suffix = *ptr & (~0x1F);
     FuFlags *fu = (FuFlags *) (ptr + 1);
     if (fu->start_bit) {
+        if (!_fu_dropped) {
+            // 上一个FU尚未收到结束包,又来了新的起始包,按丢帧处理  
+            // A new start packet arrived before the previous FU completed, treat it as frame loss
+            _gop_dropped = true;
+        }
         // 该帧的第一个rtp包  [AUTO-TRANSLATED:a9581a23]
         // The first rtp packet of this frame
         _frame->_buffer.assign("\x00\x00\x00\x01", 4);
         _frame->_buffer.push_back(nal_suffix | fu->nal_type);
         _frame->_pts = stamp;
+        _fu_rtp_stamp = rtp->getStamp();
         _fu_dropped = false;
     }
 
@@ -145,17 +151,29 @@ bool H264RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssiz
         return false;
     }
 
-    if (!fu->start_bit && seq != (uint16_t) (_last_seq + 1)) {
-        // 中间的或末尾的rtp包，其seq必须连续，否则说明rtp丢包，那么该帧不完整，必须得丢弃  [AUTO-TRANSLATED:6953b332]
-        // The middle or end rtp packet, its seq must be continuous, otherwise it indicates that the rtp packet is lost, then the frame is incomplete and must be discarded
+    if (!fu->start_bit && (seq != (uint16_t) (_last_seq + 1) || rtp->getStamp() != _fu_rtp_stamp)) {
+        // 续包必须seq连续且RTP时间戳与起始包一致,否则说明该FU不完整  
+        // Continuation packets must be sequential and share the start packet's RTP timestamp
         _fu_dropped = true;
+        _gop_dropped = true;
+        _frame->_buffer.clear();
+        return false;
+    }
+
+    auto payload_len = (size_t) (size - 2);
+    if (payload_len > kMaxRtpReassemblySize || _frame->_buffer.size() > kMaxRtpReassemblySize - payload_len) {
+        // 限制单个NALU的重组大小,防止恶意分片导致内存无限增长  
+        // Cap reassembled NALU size to prevent unbounded heap growth
+        WarnL << "FU-A frame buffer exceeded max size limit, dropping incomplete frame";
+        _fu_dropped = true;
+        _gop_dropped = true;
         _frame->_buffer.clear();
         return false;
     }
 
     // 后面追加数据  [AUTO-TRANSLATED:248516e9]
     // Append data
-    _frame->_buffer.append((char *) ptr + 2, size - 2);
+    _frame->_buffer.append((char *) ptr + 2, payload_len);
 
     if (!fu->end_bit) {
         // 非末尾包  [AUTO-TRANSLATED:2e43ac3c]

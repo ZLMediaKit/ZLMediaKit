@@ -202,9 +202,17 @@ private:
     void getRtpTrackInfo(bool use_gop);
 
 private:
-    // 是否已经触发on_play事件  [AUTO-TRANSLATED:49c937ce]
-    // Whether the on_play event has been triggered
+    // 是否on_play鉴权已通过  [AUTO-TRANSLATED:49c937ce]
+    // Whether the on_play authentication has passed
     bool _emit_on_play = false;
+    // 是否on_play鉴权进行中  [AUTO-TRANSLATED:49c937cf]
+    // Whether the on_play authentication is in progress
+    bool _on_play_pending = false;
+    // 同一个连接只能播放或推流，否则推流请求会改变正在播放(鉴权)的流
+    // A connection can only be used to play or publish, otherwise the publish request would change the stream being played
+    // (authenticated)
+    bool _is_player = false;
+    bool _is_pusher = false;
     bool _send_sr_rtcp[2] = {true, true};
     // 断连续推延时  [AUTO-TRANSLATED:13ad578a]
     // Delay in continuous pushing

@@ -440,7 +440,10 @@ public:
         _data = BufferRaw::create();
         _data->assign((char *)buf, len);
         loadHeader();
-        assert(sub_type == HSExt::SRT_CMD_KMREQ || sub_type == HSExt::SRT_CMD_KMRSP);
+        if (sub_type != HSExt::SRT_CMD_KMREQ && sub_type != HSExt::SRT_CMD_KMRSP) {
+            WarnL << "not a key material packet, sub_type=" << sub_type;
+            return false;
+        }
         return KeyMaterial::loadFromData(buf + HEADER_SIZE, len - HEADER_SIZE);
     }
 

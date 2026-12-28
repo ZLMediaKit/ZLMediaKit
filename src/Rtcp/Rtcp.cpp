@@ -522,10 +522,21 @@ void RtcpSdes::net2Host(size_t size) {
     static const size_t kMinSize = sizeof(RtcpSdes) - sizeof(chunks);
     CHECK_MIN_SIZE(size, kMinSize);
     SdesChunk *ptr = &chunks;
+    const char *end = (const char *)this + size;
     int item_count = 0;
-    for (int i = 0; i < (int)report_count && (char *)(ptr) + SdesChunk::minSize() <= (char *)(this) + size; ++i) {
+    for (int i = 0; i < (int)report_count; ++i) {
+        // 剩余字节不足以容纳一个chunk的固定头部时,按实际可解析的个数修正
+        size_t available = (size_t)(end - (const char *)ptr);
+        if (available < SdesChunk::minSize()) {
+            break;
+        }
+        // txt_len决定的变长部分也必须完全落在包内,否则下游读取text时会越界
+        size_t chunk_bytes = ptr->totalBytes();
+        if (chunk_bytes > available) {
+            throw std::out_of_range(StrPrinter << "rtcp sdes chunk exceeds packet size: txt_len=" << (int)ptr->txt_len);
+        }
         ptr->net2Host();
-        ptr = (SdesChunk *)((char *)ptr + ptr->totalBytes());
+        ptr = (SdesChunk *)((char *)ptr + chunk_bytes);
         ++item_count;
     }
     CHECK_REPORT_COUNT(item_count);

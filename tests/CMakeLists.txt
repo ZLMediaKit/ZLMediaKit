@@ -42,14 +42,28 @@ find_package(PCAP QUIET)
 set(GATING_TESTS
   test_av1_rtmp
   test_amf
+  test_h26x_short_frame
   test_hls_cookie_data
+  test_hls_master_playlist
+  test_mp4_open_missing_file
+  test_http_cookie_path_bounds
   test_media_source_tracks
   test_mp3_rtp_pts
+  test_mp4_vod_path_limit
   test_rtcp_xr_bounds
+  test_rtcp_sdes_bounds
+  test_rtmp_audio_bounds
+  test_rtmp_play_stream_index
   test_rtp_session_bounds
+  test_rtp_reassembly_bounds
+  test_session_media_info
+  test_srt_caller_port
+  test_srt_crypto_bounds
   test_sortor
   test_stun_attribute_bounds
-  test_webrtc_regression)
+  test_ice_agent_response
+  test_webrtc_regression
+  test_webrtc_username_bounds)
 
 foreach(TEST_SRC ${TEST_SRC_LIST})
   get_filename_component(TEST_EXE_NAME ${TEST_SRC} NAME_WE)
@@ -63,7 +77,14 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
 
   if(NOT TARGET ZLMediaKit::WebRTC)
     # 暂时过滤掉依赖 WebRTC 的测试模块
-    if("${TEST_EXE_NAME}" MATCHES "test_rtcp_nack|test_webrtc_regression|test_turn_allocation|test_stun_attribute_bounds")
+    if("${TEST_EXE_NAME}" MATCHES "test_rtcp_nack|test_webrtc_regression|test_turn_allocation|test_stun_attribute_bounds|test_webrtc_username_bounds|test_ice_agent_response")
+      continue()
+    endif()
+  endif()
+
+  if(NOT TARGET ZLMediaKit::SRT)
+    # SRT 未开启时跳过依赖 srt 头的用例
+    if("${TEST_EXE_NAME}" MATCHES "test_srt_caller_port|test_srt_crypto_bounds")
       continue()
     endif()
   endif()

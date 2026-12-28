@@ -180,7 +180,8 @@ void RtmpPacket::clear() {
 }
 
 bool RtmpPacket::isVideoKeyFrame() const {
-    if (type_id != MSG_VIDEO) {
+    // 空包时 buffer[0] 会越界读，必须先校验长度
+    if (type_id != MSG_VIDEO || buffer.size() < 1) {
         return false;
     }
     RtmpFrameType frame_type;
@@ -197,9 +198,16 @@ bool RtmpPacket::isVideoKeyFrame() const {
 bool RtmpPacket::isConfigFrame() const {
     switch (type_id) {
         case MSG_AUDIO: {
+            if (buffer.size() < 1) {
+                return false;
+            }
             switch ((RtmpAudioCodec)getRtmpCodecId()) {
-                case RtmpAudioCodec::aac: return (RtmpAACPacketType)buffer[1] == RtmpAACPacketType::aac_config_header;
-                case RtmpAudioCodec::ex_header: return (RtmpPacketType)(buffer[0] & 0x0f) == RtmpPacketType::PacketTypeSequenceStart;
+                case RtmpAudioCodec::aac:
+                    // AAC 配置帧需要读取第二个字节(packet type)
+                    return buffer.size() >= 2 &&
+                           (RtmpAACPacketType)buffer[1] == RtmpAACPacketType::aac_config_header;
+                case RtmpAudioCodec::ex_header:
+                    return (RtmpPacketType)(buffer[0] & 0x0f) == RtmpPacketType::PacketTypeSequenceStart;
                 default: return false;
             }
         }
@@ -215,7 +223,9 @@ bool RtmpPacket::isConfigFrame() const {
             switch ((RtmpVideoCodec)getRtmpCodecId()) {
                 case RtmpVideoCodec::h265:
                 case RtmpVideoCodec::h264: {
-                    return (RtmpH264PacketType)buffer[1] == RtmpH264PacketType::h264_config_header;
+                    // H264/H265 配置帧需要读取第二个字节(packet type)
+                    return buffer.size() >= 2 &&
+                           (RtmpH264PacketType)buffer[1] == RtmpH264PacketType::h264_config_header;
                 }
                 default: return false;
             }
@@ -225,6 +235,9 @@ bool RtmpPacket::isConfigFrame() const {
 }
 
 int RtmpPacket::getRtmpCodecId() const {
+    if (buffer.size() < 1) {
+        return 0;
+    }
     switch (type_id) {
         case MSG_VIDEO: return (uint8_t)buffer[0] & 0x0F;
         case MSG_AUDIO: return (uint8_t)buffer[0] >> 4;
@@ -233,7 +246,7 @@ int RtmpPacket::getRtmpCodecId() const {
 }
 
 int RtmpPacket::getAudioSampleRate() const {
-    if (type_id != MSG_AUDIO) {
+    if (type_id != MSG_AUDIO || buffer.size() < 1) {
         return 0;
     }
     int flvSampleRate = ((uint8_t)buffer[0] & 0x0C) >> 2;
@@ -242,7 +255,7 @@ int RtmpPacket::getAudioSampleRate() const {
 }
 
 int RtmpPacket::getAudioSampleBit() const {
-    if (type_id != MSG_AUDIO) {
+    if (type_id != MSG_AUDIO || buffer.size() < 1) {
         return 0;
     }
     int flvSampleBit = ((uint8_t)buffer[0] & 0x02) >> 1;
@@ -251,7 +264,7 @@ int RtmpPacket::getAudioSampleBit() const {
 }
 
 int RtmpPacket::getAudioChannel() const {
-    if (type_id != MSG_AUDIO) {
+    if (type_id != MSG_AUDIO || buffer.size() < 1) {
         return 0;
     }
     int flvStereoOrMono = (uint8_t)buffer[0] & 0x01;

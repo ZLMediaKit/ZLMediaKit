@@ -286,6 +286,17 @@ public:
         return 0;
     }
 
+    // 仅当 key 仍由 ptr 对应实例占用时才删除，避免误删后来注册的同名服务
+    size_t erase(const std::string &key, const Type *ptr) {
+        std::lock_guard<std::recursive_mutex> lck(_mtx);
+        auto itr = _map.find(key);
+        if (itr != _map.end() && itr->second.get() == ptr) {
+            _map.erase(itr);
+            return 1;
+        }
+        return 0;
+    }
+
     size_t size() { 
         std::lock_guard<std::recursive_mutex> lck(_mtx);
         return _map.size();

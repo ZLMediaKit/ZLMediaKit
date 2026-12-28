@@ -43,6 +43,7 @@ private:
     bool _gop_dropped = false;
     bool _frame_drop = true;
     uint16_t _last_seq = 0;
+    uint32_t _fu_rtp_stamp = 0;
     VP9Frame::Ptr _frame;
     DtsGenerator _dts_generator;
 };

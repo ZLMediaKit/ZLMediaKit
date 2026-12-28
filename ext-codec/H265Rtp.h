@@ -61,6 +61,7 @@ private:
     bool _gop_dropped = false;
     bool _fu_dropped = true;
     uint16_t _last_seq = 0;
+    uint32_t _fu_rtp_stamp = 0;
     H265Frame::Ptr _frame;
     DtsGenerator _dts_generator;
 };

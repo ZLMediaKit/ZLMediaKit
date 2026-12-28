@@ -69,6 +69,9 @@ protected:
     void sendPacket(const Json::Value &body);
 
 private:
+    void clearRegistration();
+    bool isTourRegistered(const std::string &guest_id, const std::string &room_id) const;
+
     std::string _room_id; //
     std::unordered_map<std::string /*guest id*/, std::string /*peer_room_id*/> _tours;  //作为主叫
     std::unordered_map<std::string /*peer_guest_id*/, WebRtcSignalingSession::WeakPtr /*session*/> _guests; //作为被叫

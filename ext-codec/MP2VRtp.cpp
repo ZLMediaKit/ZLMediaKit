@@ -85,15 +85,23 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     auto es_data = payload + header_size;
     auto es_size = payload_size - header_size;
 
-    // 检查是否为新帧（时间戳变化）
-    if (!_frame->_buffer.empty() && stamp != _frame->_pts) {
+    auto rtp_stamp = rtp->getStamp();
+    bool stamp_changed = rtp_stamp != _frame_rtp_stamp;
+    // 检查是否为新帧（原始RTP时间戳变化）
+    if (!_frame->_buffer.empty() && stamp_changed) {
         // 时间戳变化，输出上一帧
         outputFrame(rtp);
+    }
+
+    if (_frame->_buffer.empty() && !stamp_changed && _drop_flag) {
+        // 当前帧已因丢包/超限被丢弃，忽略同一时间戳的剩余分片
+        return false;
     }
 
     if (_frame->_buffer.empty()) {
         // 新帧开始
         _frame->_pts = stamp;
+        _frame_rtp_stamp = rtp_stamp;
         _drop_flag = false;
         _picture_type = picture_type;
     }
@@ -109,8 +117,18 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         return false;
     }
 
+    auto es_size_t = (size_t) es_size;
+    if (es_size_t > kMaxRtpReassemblySize || _frame->_buffer.size() > kMaxRtpReassemblySize - es_size_t) {
+        // 限制单帧重组大小,防止恶意分片导致内存无限增长
+        WarnL << "MP2V frame buffer exceeded max size limit, dropping incomplete frame";
+        _drop_flag = true;
+        _gop_dropped = true;
+        _frame->_buffer.clear();
+        return false;
+    }
+
     // 追加 ES 数据
-    _frame->_buffer.append((char *)es_data, es_size);
+    _frame->_buffer.append((char *)es_data, es_size_t);
 
     // RTP mark bit 标识帧结束
     if (rtp->getHeader()->mark) {

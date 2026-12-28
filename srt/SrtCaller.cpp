@@ -86,7 +86,10 @@ void SrtCaller::onConnect() {
     //DebugL;
 
     _socket = Socket::createSocket(_poller, false);
-    _socket->bindUdpSock(0, _url._addr.ss_family == AF_INET ? "0.0.0.0" : "::");
+    // 随机端口不能开启端口复用，否则系统可能分配其他socket正在使用的端口，导致互相收走对方的数据
+    // Port reuse must be disabled for a random port, otherwise the system may allocate a port used by another socket, and they
+    // would receive the data of each other
+    _socket->bindUdpSock(0, _url._addr.ss_family == AF_INET ? "0.0.0.0" : "::", false);
     _socket->bindPeerAddr((struct sockaddr *)&_url._addr, 0, true);
 
     weak_ptr<SrtCaller> weak_self = shared_from_this();
@@ -686,15 +689,25 @@ void SrtCaller::handleHandshakeConclusion(SRT::HandshakePacket &pkt, struct sock
         }
     }
 
-    if (resp) {
-        _delay = std::max<uint16_t>(_delay, resp->recv_tsbpd_delay);
-        //DebugL << "flag " << resp->srt_flag;
-        //DebugL << "recv_tsbpd_delay " << resp->recv_tsbpd_delay;
-        //DebugL << "send_tsbpd_delay " << resp->send_tsbpd_delay;
+    if (!resp) {
+        WarnL << "handshake conclusion missing HS extension";
+        onResult(SockException(Err_other, "handshake fail, missing handshake extension"));
+        return;
     }
 
-    if (keyMaterial && _crypto) {
-        _crypto->loadFromKeyMaterial(keyMaterial);
+    _delay = std::max<uint16_t>(_delay, resp->recv_tsbpd_delay);
+    //DebugL << "flag " << resp->srt_flag;
+    //DebugL << "recv_tsbpd_delay " << resp->recv_tsbpd_delay;
+    //DebugL << "send_tsbpd_delay " << resp->send_tsbpd_delay;
+
+    if (_crypto) {
+        if (!keyMaterial || !_crypto->loadFromKeyMaterial(keyMaterial)) {
+            WarnL << "srt caller handshake crypto verification failed";
+            onResult(SockException(Err_other, "handshake fail, invalid key material"));
+            return;
+        }
+    } else if (keyMaterial) {
+        WarnL << "unexpected key material on unencrypted srt caller";
     }
 
     if (isPlayer()) {
@@ -894,8 +907,14 @@ void SrtCaller::handleKeyMaterialReqPacket(uint8_t *buf, int len, struct sockadd
     }
 
     KeyMaterialPacket::Ptr pkt = std::make_shared<KeyMaterialPacket>();
-    pkt->loadFromData(buf, len);
-    _crypto->loadFromKeyMaterial(pkt);
+    if (!pkt->loadFromData(buf, len)) {
+        WarnL << "malformed KMREQ packet, ignore";
+        return;
+    }
+    if (!_crypto->loadFromKeyMaterial(pkt)) {
+        WarnL << "invalid KMREQ key material, ignore";
+        return;
+    }
 
     //rsp
     pkt->sub_type = SRT::HSExt::SRT_CMD_KMRSP;

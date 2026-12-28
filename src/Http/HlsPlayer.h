@@ -106,6 +106,9 @@ private:
     bool onRedirectUrl(const std::string &url, bool temporary) override;
 
 private:
+    // 跟随主播放列表时使用的内部播放入口，不重置主播放列表深度
+    // Internal play entry used when following a master playlist; it does not reset the master depth.
+    void play_l(const std::string &url);
     void playDelay(float delay_sec = 0);
     float delaySecond();
     void fetchSegment();
@@ -141,6 +144,17 @@ private:
     // changed. We intentionally keep this lightweight and only track the
     // sequence number for live playlist refresh timing.
     bool _playlist_reload_changed = true;
+    // RFC 8216 Section 4.3.4.2: master playlist URIs must resolve to media
+    // playlists. Only one master -> media hop is allowed; the depth stays at 1
+    // after following a master, so nested or cyclic masters (including a media
+    // playlist that later turns back into a master on refresh) are rejected
+    // instead of spinning in a zero-delay fetch loop.
+    int _master_depth = 0;
+    // 解析失败原因，由 onParsed() 写入、onResponseCompleted() 读取，
+    // 避免异常从 parse()/onResponseCompleted() 穿透到网络回调。
+    // Parse failure reason written by onParsed() and read by onResponseCompleted()
+    // so exceptions do not escape parse()/onResponseCompleted() into network callbacks.
+    std::string _parse_err_msg;
 
 protected:
     size_t _recvtotalbytes = 0;

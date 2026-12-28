@@ -134,7 +134,7 @@ void RtmpDemuxer::inputRtmp(const RtmpPacket::Ptr &pkt) {
 
         case MSG_AUDIO: {
             if (!_try_get_audio_track) {
-                _try_get_audio_track = true;
+                // Retry until makeAudioTrack has created a usable decoder.
                 auto codec = AMFValue(pkt->getRtmpCodecId());
                 makeAudioTrack(codec, pkt->getAudioSampleRate(), pkt->getAudioChannel(), pkt->getAudioSampleBit(), 0);
             }

@@ -156,13 +156,30 @@ bool MP2ARtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         _last_seq = seq;
         _last_stamp = stamp;
         return false;
+    } else if (stamp != _last_stamp) {
+        // 分片包时间戳必须与首包一致，否则当前帧不完整，丢弃
+        WarnL << "mp2a rtp timestamp mismatch:" << _last_stamp << " -> " << stamp;
+        _frame->_buffer.clear();
+        _last_seq = seq;
+        _last_stamp = stamp;
+        return false;
+    }
+
+    auto es_size_t = (size_t) es_size;
+    if (es_size_t > kMaxRtpReassemblySize || _frame->_buffer.size() > kMaxRtpReassemblySize - es_size_t) {
+        // 限制单帧重组大小,防止恶意分片导致内存无限增长
+        WarnL << "MP2A frame buffer exceeded max size limit, dropping incomplete frame";
+        _frame->_buffer.clear();
+        _last_seq = seq;
+        _last_stamp = stamp;
+        return false;
     }
 
     _last_seq = seq;
     _last_stamp = stamp;
 
     // 追加 ES 数据
-    _frame->_buffer.append((char *)es_data, es_size);
+    _frame->_buffer.append((char *)es_data, es_size_t);
 
     // mark bit 表示帧的最后一个 RTP 包，立即输出
     if (rtp->getHeader()->mark) {

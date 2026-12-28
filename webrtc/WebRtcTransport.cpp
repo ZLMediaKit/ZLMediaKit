@@ -1556,11 +1556,11 @@ void WrappedRtxTrack::inputRtp(const char *buf, size_t len, uint64_t stamp_ms, R
     // 这里是rtx重传包  [AUTO-TRANSLATED:6efd3766]
     // This is the rtx retransmission packet
     //  https://datatracker.ietf.org/doc/html/rfc4588#section-4
-    auto payload = rtp->getPayloadData();
     auto size = rtp->getPayloadSize(len);
     if (size < 2) {
         return;
     }
+    auto payload = rtp->getPayloadData();
 
     // 前两个字节是原始的rtp的seq  [AUTO-TRANSLATED:c57ff92d]
     // The first two bytes are the original rtp seq
@@ -1594,11 +1594,11 @@ void WrappedRedTrack::inputRtp(const char *buf, size_t len, uint64_t stamp_ms, R
 
     // 解析RED块头，提取主块和冗余块
     // RFC 2198: payload = [RED headers...] [block data...]
-    auto *payload = rtp->getPayloadData();
     auto payload_size = rtp->getPayloadSize(len);
-    if (payload_size == 0) {
+    if (payload_size <= 0) {
         return;
     }
+    auto *payload = rtp->getPayloadData();
 
     // 解析所有块头，最后一个块头只有1字节（F=0）
     struct RedBlockInfo {

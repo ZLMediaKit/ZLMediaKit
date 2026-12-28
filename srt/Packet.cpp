@@ -170,6 +170,10 @@ uint16_t ControlPacket::getControlType(uint8_t *buf, size_t len) {
 }
 
 uint16_t ControlPacket::getSubType(uint8_t *buf, size_t len) {
+    if (!buf || len < 4) {
+        WarnL << "data size " << len << " less than control subtype header";
+        return 0;
+    }
     uint8_t *ptr = buf;
     uint16_t subtype = loadUint16(ptr + 2);
     return subtype;

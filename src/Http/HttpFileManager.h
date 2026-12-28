@@ -86,6 +86,18 @@ public:
      */
     static bool isIPAllowed(const std::string &ip);
 
+    /**
+     * 将cookie授权目录规范化为以'/'结尾，避免"/pub"与"/pub_secret"这类同前缀目录混淆
+     * Normalize the authorized directory with a trailing '/' to avoid confusing "/pub" with "/pub_secret".
+     */
+    static std::string normalizeCookiePath(std::string path);
+
+    /**
+     * 判断请求路径是否落在cookie授权目录内，按路径分量比较而非裸字符串前缀
+     * Check whether the request path is inside the cookie scope by path component instead of a raw string prefix.
+     */
+    static bool isCookiePathMatch(const std::string &path, const std::string &cookie_path);
+
 private:
     HttpFileManager() = delete;
     ~HttpFileManager() = delete;

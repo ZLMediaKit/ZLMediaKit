@@ -18,6 +18,10 @@
 
 namespace mediakit {
 
+// 防止恶意RTP流通过分片重组无限堆积内存; 单帧/单NALU的默认防御上限
+// Defensive cap for reassembled RTP frames/NALUs to prevent unbounded heap growth
+static constexpr size_t kMaxRtpReassemblySize = 16 * 1024 * 1024;
+
 class RtpRing {
 public:
     using Ptr = std::shared_ptr<RtpRing>;

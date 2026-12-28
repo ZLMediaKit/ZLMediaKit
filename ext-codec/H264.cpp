@@ -301,7 +301,7 @@ bool getAVCInfo(const string &strSps, int &iVideoWidth, int &iVideoHeight, float
 }
 
 static const char *memfind(const char *buf, ssize_t len, const char *subbuf, ssize_t sublen) {
-    for (auto i = 0; i < len - sublen; ++i) {
+    for (auto i = 0; i <= len - sublen; ++i) {
         if (memcmp(buf + i, subbuf, sublen) == 0) {
             return buf + i;
         }
@@ -319,7 +319,7 @@ void splitH264(
         if (next_start) {
             // 找到下一帧  [AUTO-TRANSLATED:7161f54a]
             // Find the next frame
-            if (*(next_start - 1) == 0x00) {
+            if (next_start != start && *(next_start - 1) == 0x00) {
                 // 这个是00 00 00 01开头  [AUTO-TRANSLATED:b0d79e9e]
                 // This starts with 00 00 00 01
                 next_start -= 1;
@@ -329,9 +329,13 @@ void splitH264(
                 // This starts with 00 00 01
                 next_prefix = 3;
             }
-            // 记得加上本帧prefix长度  [AUTO-TRANSLATED:8bde5d52]
-            // Remember to add the prefix length of this frame
-            cb(start - prefix, next_start - start + prefix, prefix);
+            // 连续起始码之间没有nalu数据，忽略
+            // No nalu data between consecutive start codes, ignore it
+            if (next_start != start) {
+                // 记得加上本帧prefix长度  [AUTO-TRANSLATED:8bde5d52]
+                // Remember to add the prefix length of this frame
+                cb(start - prefix, next_start - start + prefix, prefix);
+            }
             // 搜索下一帧末尾的起始位置  [AUTO-TRANSLATED:8976b719]
             // Search for the starting position of the end of the next frame
             start = next_start + next_prefix;
@@ -342,7 +346,9 @@ void splitH264(
         }
         // 未找到下一帧,这是最后一帧  [AUTO-TRANSLATED:58365453]
         // The next frame was not found, this is the last frame
-        cb(start - prefix, end - start + prefix, prefix);
+        if (start != end) {
+            cb(start - prefix, end - start + prefix, prefix);
+        }
         break;
     }
 }
@@ -401,6 +407,11 @@ bool H264Track::ready() const {
 }
 
 bool H264Track::inputFrame(const Frame::Ptr &frame) {
+    if (frame->size() <= frame->prefixSize()) {
+        // 没有nalu数据，忽略该帧
+        // No nalu data, ignore this frame
+        return false;
+    }
     using H264FrameInternal = FrameInternal<H264FrameNoCacheAble>;
     int type = H264_TYPE(frame->data()[frame->prefixSize()]);
     if ((type == H264Frame::NAL_B_P || type == H264Frame::NAL_IDR) && ready()) {
@@ -493,6 +504,11 @@ void H264Track::setExtraData(const uint8_t *data, size_t bytes) {
 #ifdef ENABLE_MP4
     struct mpeg4_avc_t avc;
     memset(&avc, 0, sizeof(avc));
+    // 第三方转换器把 SPS/PPS 存入固定 sizeof(avc.data) 缓冲区；入口限制输入长度，
+    // 使所有 NALU 净荷之和不可能超过该容量（非法数据由 assert 机制报错断链）。
+    // The third-party converter stores SPS/PPS in a fixed sizeof(avc.data) buffer;
+    // capping input here guarantees the total NALU payload cannot exceed that capacity.
+    CHECK(bytes <= sizeof(avc.data));
     if (mpeg4_avc_decoder_configuration_record_load(data, bytes, &avc) > 0) {
         std::vector<uint8_t> config(bytes * 2);
         int size = mpeg4_avc_to_nalu(&avc, config.data(), bytes * 2);

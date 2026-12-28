@@ -36,8 +36,8 @@ void SrtSession::onRecv(const Buffer::Ptr &buffer) {
         // Only allow finding transport once
         _find_transport = false;
         _transport = querySrtTransport(data, size, getPoller());
-        if (_transport) {
-            _transport->setSession(static_pointer_cast<Session>(shared_from_this()));
+        if (_transport && !_transport->setSession(static_pointer_cast<Session>(shared_from_this()))) {
+            _transport.reset();
         }
         InfoP(this);
     }
@@ -67,11 +67,13 @@ void SrtSession::onError(const SockException &err) {
     // Prevent mutual reference from causing non-release
     auto transport = std::move(_transport);
 
+#if 0
     // Only shut down the transport if this session is still the selected one;
     // otherwise a migrated session has already taken over and should not be affected.
     if (transport->getSession().get() != static_cast<Session *>(this)) {
         return;
     }
+#endif
 
     getPoller()->async(
         [transport, err] {

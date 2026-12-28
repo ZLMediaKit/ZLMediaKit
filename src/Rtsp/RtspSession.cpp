@@ -208,6 +208,11 @@ void RtspSession::handleReq_Options(const Parser &parser) {
 }
 
 void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
+    if (_is_player) {
+        sendRtspResponse("455 Method Not Valid in This State");
+        throw SockException(Err_shutdown, "ANNOUNCE is not allowed after DESCRIBE");
+    }
+    _is_pusher = true;
     auto full_url = parser.fullUrl();
     _content_base = full_url;
     if (end_with(full_url, ".sdp")) {
@@ -224,7 +229,12 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
         throw SockException(Err_shutdown, StrPrinter << err << ":" << full_url);
     }
 
-    auto onRes = [this, parser, full_url](const string &err, const ProtocolOption &option) {
+    // 等待鉴权结果期间，可能收到其他流的请求，必须使用发起鉴权时的媒体信息
+    // The request of another stream may be received while waiting for the authentication result, so the media info at the time
+    // of the authentication must be used
+    auto media_info = _media_info;
+    auto onRes = [this, parser, full_url, media_info](const string &err, const ProtocolOption &option) {
+        _media_info = media_info;
         if (!err.empty()) {
             sendRtspResponse("401 Unauthorized", { "Content-Type", "text/plain" }, err);
             shutdown(SockException(Err_shutdown, StrPrinter << "401 Unauthorized:" << err));
@@ -342,14 +352,35 @@ void RtspSession::emitOnPlay(){
         if (!strong_self) {
             return;
         }
+        if (!strong_self->_on_play_pending) {
+            //无在途鉴权，忽略重复回调或多个监听者重复返回的结果
+            return;
+        }
+        //鉴权结束，清除在途标志
+        strong_self->_on_play_pending = false;
         if (!err.empty()) {
             //播放url鉴权失败
             strong_self->sendRtspResponse("401 Unauthorized", {"Content-Type", "text/plain"}, err);
             strong_self->shutdown(SockException(Err_shutdown, StrPrinter << "401 Unauthorized:" << err));
             return;
         }
+        //鉴权通过后才置位，防止异步鉴权在途时被后续请求复用
+        strong_self->_emit_on_play = true;
         strong_self->onAuthSuccess();
     };
+
+    if (_emit_on_play) {
+        //已鉴权通过，直接放行
+        onAuthSuccess();
+        return;
+    }
+    if (_on_play_pending) {
+        //on_play鉴权在途，忽略重复请求，避免绕过异步鉴权结果
+        //此处绝不能执行onRes("")，否则等同于默认放行
+        DebugP(this) << "on_play authentication in progress, ignore duplicate request";
+        return;
+    }
+    _on_play_pending = true;
 
     Broadcast::AuthInvoker invoker = [weak_self, onRes](const string &err) {
         auto strong_self = weak_self.lock();
@@ -362,16 +393,19 @@ void RtspSession::emitOnPlay(){
     };
 
     //广播通用播放url鉴权事件
-    auto flag = _emit_on_play ? false : NOTICE_EMIT(BroadcastMediaPlayedArgs, Broadcast::kBroadcastMediaPlayed, _media_info, invoker, *this);
+    auto flag = NOTICE_EMIT(BroadcastMediaPlayedArgs, Broadcast::kBroadcastMediaPlayed, _media_info, invoker, *this);
     if (!flag) {
         //该事件无人监听,默认不鉴权
         onRes("");
     }
-    //已经鉴权过了
-    _emit_on_play = true;
 }
 
 void RtspSession::handleReq_Describe(const Parser &parser) {
+    if (_is_pusher) {
+        sendRtspResponse("455 Method Not Valid in This State");
+        throw SockException(Err_shutdown, "DESCRIBE is not allowed after ANNOUNCE");
+    }
+    _is_player = true;
     //该请求中的认证信息
     auto authorization = parser["Authorization"];
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
@@ -768,6 +802,12 @@ void RtspSession::handleReq_Setup(const Parser &parser) {
     }
         break;
     case Rtsp::RTP_MULTICAST: {
+        if (_is_pusher) {
+            // 组播会发送_media_info对应的流，只能用于播放
+            // Multicast sends the stream of _media_info, it can only be used to play
+            send_UnsupportedTransport();
+            throw SockException(Err_shutdown, "multicast is not supported when publishing");
+        }
         if(!_multicaster){
             _multicaster = RtpMultiCaster::get(*this, get_local_ip(), _media_info, _multicast_ip, _multicast_video_port, _multicast_audio_port);
             if (!_multicaster) {

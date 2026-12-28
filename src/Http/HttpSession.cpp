@@ -104,6 +104,24 @@ ssize_t HttpSession::onRecvHeader(const char *header, size_t len) {
 
     _parser.parse(header, len);
     CHECK(_parser.url()[0] == '/');
+
+    // RFC 9112 §6.1/§6.3: 拒绝携带 Transfer-Encoding 的请求。
+    // 服务端不支持 chunked 请求体；若同时携带 Content-Length，按 CL 截取后的
+    // 剩余字节会被 HttpRequestSplitter 当作下一条流水线请求，导致请求走私。
+    // 需遍历所有同名 header，因为 Parser 内部是 multimap，operator[] 仅返回首个值。
+    auto &headers = _parser.getHeader();
+    auto te_range = headers.equal_range("Transfer-Encoding");
+    if (te_range.first != te_range.second) {
+        auto cl_range = headers.equal_range("Content-Length");
+        int code = (cl_range.first != cl_range.second) ? 400 : 501;
+        WarnP(this) << "Reject http request with Transfer-Encoding, code=" << code;
+        sendResponse(code, true);
+        _parser.clear();
+        // 丢弃同一数据包中的剩余字节，防止 goto splitPacket 将其解析为新请求
+        _on_recv_body = [](const char *, size_t) { return true; };
+        return -1;
+    }
+
     _origin = _parser["Origin"];
 
     urlDecode(_parser);
@@ -396,18 +414,21 @@ bool HttpSession::checkLiveStream(const string &schema, const string &url_suffix
 
     // 解析带上协议+参数完整的url  [AUTO-TRANSLATED:5cdc7e68]
     // Parse the complete url with protocol + parameters
-    _media_info.parse(schema + "://" + _parser["Host"] + url);
+    // 等待鉴权结果期间，长连接可能收到其他流的请求，所以开始播放后才更新到_media_info
+    // The keep-alive connection may receive the request of another stream while waiting for the authentication result, so
+    // _media_info is only updated when the playback starts
+    MediaInfo media_info(schema + "://" + _parser["Host"] + url);
 
-    if (_media_info.app.empty() || _media_info.stream.empty()) {
+    if (media_info.app.empty() || media_info.stream.empty()) {
         // url不合法  [AUTO-TRANSLATED:9aad134e]
         // URL is invalid
         return false;
     }
 
     if (_is_websocket) {
-        _media_info.protocol = overSsl() ? "wss" : "ws";
+        media_info.protocol = overSsl() ? "wss" : "ws";
     } else {
-        _media_info.protocol = overSsl() ? "https" : "http";
+        media_info.protocol = overSsl() ? "https" : "http";
     }
 
     bool close_flag = !strcasecmp(_parser["Connection"].data(), "close");
@@ -415,7 +436,7 @@ bool HttpSession::checkLiveStream(const string &schema, const string &url_suffix
 
     // 鉴权结果回调  [AUTO-TRANSLATED:021df191]
     // Authentication result callback
-    auto onRes = [cb, weak_self, close_flag](const string &err) {
+    auto onRes = [cb, weak_self, close_flag, media_info](const string &err) {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
             // 本对象已经销毁  [AUTO-TRANSLATED:713e0f23]
@@ -432,7 +453,7 @@ bool HttpSession::checkLiveStream(const string &schema, const string &url_suffix
 
         // 异步查找直播流  [AUTO-TRANSLATED:7cde5dac]
         // Asynchronously find live stream
-        MediaSource::findAsync(strong_self->_media_info, strong_self, [weak_self, close_flag, cb](const MediaSource::Ptr &src) {
+        MediaSource::findAsync(media_info, strong_self, [weak_self, close_flag, cb, media_info](const MediaSource::Ptr &src) {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
                 // 本对象已经销毁  [AUTO-TRANSLATED:713e0f23]
@@ -444,6 +465,7 @@ bool HttpSession::checkLiveStream(const string &schema, const string &url_suffix
                 // Stream not found
                 strong_self->sendNotFound(close_flag);
             } else {
+                strong_self->_media_info = media_info;
                 strong_self->_is_live_stream = true;
                 // 触发回调  [AUTO-TRANSLATED:ae2ff258]
                 // Trigger callback
@@ -458,7 +480,7 @@ bool HttpSession::checkLiveStream(const string &schema, const string &url_suffix
         }
     };
 
-    auto flag = NOTICE_EMIT(BroadcastMediaPlayedArgs, Broadcast::kBroadcastMediaPlayed, _media_info, invoker, *this);
+    auto flag = NOTICE_EMIT(BroadcastMediaPlayedArgs, Broadcast::kBroadcastMediaPlayed, media_info, invoker, *this);
     if (!flag) {
         // 该事件无人监听,默认不鉴权  [AUTO-TRANSLATED:e1fbc6ae]
         // No one is listening to this event, no authentication by default

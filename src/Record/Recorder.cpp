@@ -11,6 +11,7 @@
 #include "Recorder.h"
 #include "Common/config.h"
 #include "Util/File.h"
+#include "Util/util.h"
 #include "Common/MediaSource.h"
 #include "MP4Recorder.h"
 #include "HlsRecorder.h"
@@ -21,6 +22,23 @@ using namespace std;
 using namespace toolkit;
 
 namespace mediakit {
+
+static void checkMediaName(const string &name, const char *field) {
+    if (name.empty() || name.find('\\') != string::npos || name.find('\0') != string::npos) {
+        throw invalid_argument(string("invalid media ") + field + ": " + name);
+    }
+    for (const auto &seg : split(name, "/")) {
+        if (seg == "." || seg == "..") {
+            throw invalid_argument(string("invalid media ") + field + ": " + name);
+        }
+    }
+}
+
+void MediaTuple::check() const {
+    checkMediaName(vhost, "vhost");
+    checkMediaName(app, "app");
+    checkMediaName(stream, "stream");
+}
 
 string Recorder::getRecordPath(Recorder::type type, const MediaTuple& tuple, const string &customized_path) {
     GET_CONFIG(bool, enableVhost, General::kEnableVhost);

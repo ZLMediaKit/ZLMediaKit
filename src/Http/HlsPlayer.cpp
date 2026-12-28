@@ -20,6 +20,14 @@ HlsPlayer::HlsPlayer(const EventPoller::Ptr &poller) {
 }
 
 void HlsPlayer::play(const string &url) {
+    // 外部播放入口：开启一条全新的播放链，重置主播放列表深度
+    // External play entry: start a fresh play chain and reset the master playlist depth.
+    _master_depth = 0;
+    play_l(url);
+}
+
+void HlsPlayer::play_l(const string &url) {
+    _parse_err_msg.clear();
     _play_result = false;
     _play_url = url;
     _last_sequence = -1;
@@ -258,15 +266,29 @@ bool HlsPlayer::onParsed(bool is_m3u8_inner, int64_t sequence, const map<int, ts
         // This is the m3u8 list, we play the highest definition sub-hls
         // This is the m3u8 list, we play the highest quality sub-hls
         if (ts_map.empty()) {
-            throw invalid_argument("empty sub hls list:" + getUrl());
+            _parse_err_msg = "empty sub hls list:" + getUrl();
+            WarnL << _parse_err_msg;
+            return false;
         }
+        // RFC 8216 Section 4.3.4.2: 主播放列表中的 URI 必须指向媒体播放列表，
+        // 不允许再次指向主播放列表。已经在跟随主播放列表时拒绝第二层嵌套，
+        // 防止自引用/互引用主播放列表形成零延时的 HTTP 请求风暴。
+        // RFC 8216 Section 4.3.4.2: URIs in a Master Playlist MUST identify Media
+        // Playlists, never another Master Playlist. Reject a second nesting level
+        // so cyclic/nested master playlists cannot spin in a zero-delay fetch loop.
+        if (_master_depth >= 1) {
+            _parse_err_msg = "nested master playlist not allowed:" + getUrl();
+            WarnL << _parse_err_msg;
+            return false;
+        }
+        _master_depth = 1;
         _timer.reset();
         weak_ptr<HlsPlayer> weak_self = static_pointer_cast<HlsPlayer>(shared_from_this());
         auto url = ts_map.rbegin()->second.url;
         getPoller()->async([weak_self, url]() {
             auto strong_self = weak_self.lock();
             if (strong_self) {
-                strong_self->play(url);
+                strong_self->play_l(url);
             }
         }, false);
     }
@@ -299,7 +321,16 @@ void HlsPlayer::onResponseCompleted(const SockException &ex) {
         return;
     }
     if (!HlsParser::parse(getUrl(), _m3u8)) {
-        teardown_l(SockException(Err_other, "parse m3u8 failed:" + _play_url));
+        auto err = _parse_err_msg.empty() ? ("parse m3u8 failed:" + _play_url) : _parse_err_msg;
+        teardown_l(SockException(Err_other, err));
+        return;
+    }
+    if (HlsParser::isM3u8Inner()) {
+        // 主播放列表: 子媒体播放列表已由 onParsed() 排队拉取。此处不能上报播放成功，
+        // 否则 PlayerProxy 会提前把失败次数清 0，使有限 retry_count 被绕过。
+        // Master playlist: the child media playlist fetch is already queued by onParsed().
+        // Do not report play success here, otherwise PlayerProxy would reset its
+        // failure count prematurely and bypass a finite retry_count.
         return;
     }
     // 如果有或取到新的切片, 那么就算成功, 应该重置失败次数  [AUTO-TRANSLATED:ae8dad10]

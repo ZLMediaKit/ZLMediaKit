@@ -129,6 +129,12 @@ protected:
      */
     void setContentLen(ssize_t content_len);
 
+    /**
+     * 获取协议解析最大缓存大小
+     * Get the max cache size for protocol parsing
+     */
+    size_t maxCacheSize() const { return _max_cache_size; };
+
 private:
     ssize_t _content_len = 0;
     size_t _max_cache_size = 0;

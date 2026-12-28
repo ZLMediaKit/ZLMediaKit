@@ -31,6 +31,15 @@ public:
     ~HttpChunkedSplitter() override { _onChunkData = nullptr; };
 
 protected:
+    /**
+     * 解析 chunk-size 字段（严格 1*HEXDIG，可选以 ';' 引导的 chunk-ext）
+     * @param data chunk 头数据，以 \r\n 结尾
+     * @param len 数据长度
+     * @param max_size chunk 数据部分的最大允许长度
+     * @return chunk 数据长度（不含尾部 \r\n）
+     */
+    static size_t parseChunkSize(const char *data, size_t len, size_t max_size);
+
     ssize_t onRecvHeader(const char *data,size_t len) override;
     void onRecvContent(const char *data,size_t len) override;
     const char *onSearchPacketTail(const char *data,size_t len) override;
