@@ -25,6 +25,8 @@
 
 #if defined(ENABLE_RTPPROXY)
 #include "Rtp/GB28181Process.h"
+#include "Rtp/RawEncoder.h"
+#include "ext-codec/G711.h"
 #endif
 
 using namespace mediakit;
@@ -686,6 +688,68 @@ bool testGB28181Pt14() {
 }
 
 #if defined(ENABLE_RTPPROXY)
+class RawEncoderProbe : public RawEncoderImp {
+public:
+    explicit RawEncoderProbe(uint8_t payload_type) : RawEncoderImp(1, payload_type, true) {}
+
+    void onRTP(toolkit::Buffer::Ptr rtp, bool) override {
+        packets.emplace_back(std::static_pointer_cast<RtpPacket>(rtp));
+    }
+
+    std::vector<RtpPacket::Ptr> packets;
+};
+
+bool testRawEncoderMp3UsesRtpClock() {
+    // PT 14 的 RTP 时钟固定为 90000，裸流发送端不能再用 MP3 的媒体采样率（44100/48000）打时间戳。
+    auto track = std::make_shared<MP3Track>(44100, 2);
+    RawEncoderProbe encoder(Rtsp::PT_MP3);
+    if (!check(encoder.addTrack(track), "RawEncoder should add an MP3 track")) {
+        return false;
+    }
+
+    auto es = makeMP3Frame();
+    for (int i = 0; i < 2; ++i) {
+        auto frame = FrameImp::create();
+        frame->_codec_id = CodecMP3;
+        frame->_dts = 1000 + i * 1000;
+        frame->_buffer.assign((const char *)es.data(), es.size());
+        encoder.inputFrame(frame);
+    }
+
+    return check(encoder.packets.size() >= 2, "raw MP3 encoder should emit RTP packets for both frames") &&
+           check(encoder.packets.front()->sample_rate == 90000,
+                 "raw MP3 RTP clock should be 90000 instead of the 44100 media sample rate") &&
+           check(encoder.packets.front()->getStamp() == 90000,
+                 "raw MP3 frame at 1000ms should have RTP timestamp 90000") &&
+           check(encoder.packets.back()->getStamp() == 180000,
+                 "raw MP3 frame at 2000ms should have RTP timestamp 180000") &&
+           check(encoder.packets.back()->getStampMS() == 2000,
+                 "raw MP3 RTP timestamp should still convert back to milliseconds");
+}
+
+bool testRawEncoderG711KeepsSampleRateClock() {
+    // 其他音频编码的 RTP 时钟仍沿用原采样率行为，不能被 MP3 的 90000 时钟改动影响。
+    auto track = std::make_shared<G711Track>(CodecG711A, 8000, 1, 16);
+    RawEncoderProbe encoder(Rtsp::PT_PCMA);
+    if (!check(encoder.addTrack(track), "RawEncoder should add a G711A track")) {
+        return false;
+    }
+
+    // 默认 100ms 一个 RTP 包：8000Hz、单声道、16bit 下每包 800 字节。两包共 100ms。
+    std::vector<char> pcm(1600, 0);
+    auto frame = FrameImp::create();
+    frame->_codec_id = CodecG711A;
+    frame->_dts = frame->_pts = 0;
+    frame->_buffer.assign(pcm.data(), pcm.size());
+    encoder.inputFrame(frame);
+
+    return check(encoder.packets.size() == 2, "G711A raw encoder should emit two 100ms RTP packets") &&
+           check(encoder.packets.front()->sample_rate == 8000,
+                 "G711A raw RTP clock should stay at the 8000 sample rate") &&
+           check(encoder.packets.back()->getStamp() == 800,
+                 "G711A frame at 100ms should keep RTP timestamp 800");
+}
+
 class FakeMediaSink : public MediaSinkInterface {
 public:
     bool addTrack(const Track::Ptr &track) override {
@@ -713,6 +777,14 @@ bool testGB28181ProcessPt14() {
            check(audio->getAudioSampleRate() == 44100, "GB28181Process PT 14 track sample rate should be 44100");
 }
 #else
+bool testRawEncoderMp3UsesRtpClock() {
+    return true;
+}
+
+bool testRawEncoderG711KeepsSampleRateClock() {
+    return true;
+}
+
 bool testGB28181ProcessPt14() {
     return true;
 }
@@ -732,6 +804,7 @@ int main() {
         !testAggregateStreamLossRecoversWithoutOffsetZero() || !testResumeSkipsFalseSyncWordAfterLoss() ||
         !testFragmentOffsetMismatch() || !testShortPayload() || !testInvalidFrameHeader() ||
         !testSdpAndPayloadType() || !testDynamicPayloadType() || !testGB28181Pt14() ||
+        !testRawEncoderMp3UsesRtpClock() || !testRawEncoderG711KeepsSampleRateClock() ||
         !testGB28181ProcessPt14()) {
         return 1;
     }
