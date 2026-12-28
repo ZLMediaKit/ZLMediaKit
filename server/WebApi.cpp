@@ -1176,16 +1176,32 @@ void installWebApi() {
         // Filter hit count
         int count_hit = 0;
         int count_closed = 0;
-        list<MediaSource::Ptr> media_list;
+        string skip_reason;
+        list<pair<MediaSource::Ptr, EventPoller::Ptr>> media_list;
         MediaSource::for_each_media([&](const MediaSource::Ptr &media) {
             ++count_hit;
-            media_list.emplace_back(media);
+            try {
+                // 关闭一个源后，同一路流其他协议的源也会失效，所以须在开始关闭前获取全部归属线程
+                // After a source is closed, the sources of the other protocols of the same stream become invalid too,
+                // so all the owner pollers must be got before closing any of them
+                media_list.emplace_back(media, media->getOwnerPoller());
+            } catch (std::exception &ex) {
+                // 该源正在关闭或尚未就绪，无法关闭，跳过；此时count_closed小于count_hit
+                // This source is being closed or is not ready yet, so it can not be closed and is skipped; count_closed is less than count_hit then
+                skip_reason = ex.what();
+            }
         }, allArgs["schema"], allArgs["vhost"], allArgs["app"], allArgs["stream"]);
 
         bool force = allArgs["force"].as<bool>();
-        for (auto &media : media_list) {
-            media->getOwnerPoller()->async([media, force]() { media->close(force); });
+        for (auto &pr : media_list) {
+            auto &media = pr.first;
+            pr.second->async([media, force]() { media->close(force); });
             ++count_closed;
+        }
+        if (count_closed < count_hit) {
+            // 每个请求只打印一行，避免同时关流时刷屏
+            // Only one line for each request, to avoid flooding the log when streams are closed by several requests at the same time
+            WarnL << "skipped " << count_hit - count_closed << " sources, one of them: " << skip_reason;
         }
         val["count_hit"] = count_hit;
         val["count_closed"] = count_closed;
