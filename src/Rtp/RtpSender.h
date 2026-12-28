@@ -94,6 +94,19 @@ public:
      */
     void setOnClose(std::function<void(const toolkit::SockException &ex)> on_close);
 
+    /**
+     * 析构时丢弃缓存的最后一帧，而不是发送出去
+     * Discard the cached last frame in the destructor instead of sending it
+     */
+    void discardLastFrame() { _discard_last_frame = true; }
+
+    /**
+     * 获取所属线程，即创建与析构时的线程，不受源流归属线程变更的影响；对讲时socket借自收流，其线程可能不同
+     * Get the thread in which this sender is created and destroyed, it does not change with the owning thread of the source;
+     * for the voice talk the socket is borrowed from the receiving, and its thread may be different
+     */
+    const toolkit::EventPoller::Ptr &getPoller() const { return _poller; }
+
     size_t getSendSpeed() const;
     size_t getRecvSpeed() const;
     size_t getRecvTotalBytes() const;
@@ -116,6 +129,7 @@ private:
 
 private:
     bool _is_connect = false;
+    bool _discard_last_frame = false;
     MediaSourceEvent::SendRtpArgs _args;
     toolkit::Socket::Ptr _socket_rtp;
     toolkit::Socket::Ptr _socket_rtcp;

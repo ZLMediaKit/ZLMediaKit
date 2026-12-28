@@ -276,6 +276,12 @@ MultiMediaSourceMuxer::MultiMediaSourceMuxer(const MediaTuple& tuple, float dur_
     NOTICE_EMIT(BroadcastCreateMuxerArgs, Broadcast::kBroadcastCreateMuxer, _delegate, *this);
 }
 
+MultiMediaSourceMuxer::~MultiMediaSourceMuxer() {
+#if defined(ENABLE_RTPPROXY)
+    removeRtpSender("");
+#endif // ENABLE_RTPPROXY
+}
+
 void MultiMediaSourceMuxer::setMediaListener(const std::weak_ptr<MediaSourceEvent> &listener) {
     setDelegate(listener);
 
@@ -604,7 +610,7 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
             // The owning thread may change
             strong_self->getOwnerPoller(MediaSource::NullMediaSource())->async([=]() {
                 WarnL << "stream:" << strong_self->shortUrl() << " stop send rtp:" << ssrc << ", reason:" << ex;
-                strong_self->_rtp_sender.erase(ssrc);
+                strong_self->removeRtpSender(ssrc);
                 NOTICE_EMIT(BroadcastSendRtpStoppedArgs, Broadcast::kBroadcastSendRtpStopped, *strong_self, ssrc, ex);
             });
         }
@@ -634,7 +640,9 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
         // The owning thread may change
         strong_self->getOwnerPoller(MediaSource::NullMediaSource())->async([=]() {
             if (!ssrc_multi_send) {
-                strong_self->_rtp_sender.erase(ssrc);
+                // 新的发送者已开始发送(gop缓存)
+                // The new sender has already started with the gop cache
+                strong_self->removeRtpSender(ssrc, true);
             }
             std::weak_ptr<RtpSender> sender = rtp_sender;
             strong_self->_rtp_sender.emplace(ssrc, make_tuple(reader, sender));
@@ -645,18 +653,31 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
 #endif//ENABLE_RTPPROXY
 }
 
+#if defined(ENABLE_RTPPROXY)
+size_t MultiMediaSourceMuxer::removeRtpSender(const string &ssrc, bool replaced) {
+    auto range = ssrc.empty() ? std::make_pair(_rtp_sender.begin(), _rtp_sender.end()) : _rtp_sender.equal_range(ssrc);
+    size_t count = 0;
+    for (auto it = range.first; it != range.second; ++it, ++count) {
+        // 发送者在其所属线程析构时才发送最后一帧。如果不是当前线程(源流的归属线程已变更，或在其他线程销毁源流)，析构会延后，
+        // 那时可能已用相同ssrc重新发送，最后一帧会插入到新的流中间，因此丢弃
+        // The sender sends its last frame when it is destroyed in its own thread. If that is not the current thread (the owning thread of
+        // the source has changed, or the source is destroyed in another thread), it is destroyed later. The sending may have been restarted
+        // with the same ssrc by then, and the last frame would be inserted into the new stream, so it is discarded
+        auto sender = std::get<1>(it->second).lock();
+        if (sender && (replaced || !sender->getPoller()->isCurrentThread())) {
+            sender->discardLastFrame();
+        }
+    }
+    _rtp_sender.erase(range.first, range.second);
+    return count;
+}
+#endif // ENABLE_RTPPROXY
+
 bool MultiMediaSourceMuxer::stopSendRtp(const string &ssrc) {
 #if defined(ENABLE_RTPPROXY)
-    if (ssrc.empty()) {
-        // 关闭全部  [AUTO-TRANSLATED:ffaadfda]
-        // Close all
-        auto size = _rtp_sender.size();
-        _rtp_sender.clear();
-        return size;
-    }
-    // 关闭特定的  [AUTO-TRANSLATED:2286322a]
-    // Close specific
-    return _rtp_sender.erase(ssrc);
+    // ssrc为空则关闭全部，否则关闭特定的
+    // Close all if ssrc is empty, otherwise close the specific one
+    return removeRtpSender(ssrc) > 0;
 #else
     return false;
 #endif//ENABLE_RTPPROXY
@@ -701,7 +722,7 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
     _hls = nullptr;
     _hls_fmp4 = nullptr;
 #if defined(ENABLE_RTPPROXY)
-    _rtp_sender.clear();
+    removeRtpSender("");
 #endif // ENABLE_RTPPROXY
     return true;
 }

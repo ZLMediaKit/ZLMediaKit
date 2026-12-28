@@ -47,6 +47,12 @@ public:
      */
     bool inputFrame(const Frame::Ptr &frame) override;
 
+    /**
+     * 输出打包器缓存的最后一帧
+     * Output the last frame cached by the rtp encoder
+     */
+    void flush() override;
+
 protected:
     // rtp打包后回调  [AUTO-TRANSLATED:61f5159b]
     // Callback after RTP packaging

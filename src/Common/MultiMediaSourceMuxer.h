@@ -51,6 +51,7 @@ public:
     };
 
     MultiMediaSourceMuxer(const MediaTuple& tuple, float dur_sec = 0.0,const ProtocolOption &option = ProtocolOption());
+    ~MultiMediaSourceMuxer() override;
 
     /**
      * 设置事件监听器
@@ -233,6 +234,19 @@ protected:
 
 private:
     void createGopCacheIfNeed();
+#if defined(ENABLE_RTPPROXY)
+    /**
+     * 移除rtp发送者
+     * @param ssrc 为空时移除全部
+     * @param replaced 是否已被相同ssrc的新发送者替换，是则不再发送最后一帧
+     * @return 移除的个数
+     * Remove the rtp senders
+     * @param ssrc All of them are removed if it is empty
+     * @param replaced Whether they have been replaced by a new sender with the same ssrc, if so their last frame is not sent
+     * @return The number of the removed senders
+     */
+    size_t removeRtpSender(const std::string &ssrc, bool replaced = false);
+#endif // ENABLE_RTPPROXY
     std::shared_ptr<MediaSinkInterface> makeRecorder(Recorder::type type);
 
 private:

@@ -1,0 +1,411 @@
+﻿/*
+ * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
+ *
+ * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
+ *
+ * Use of this source code is governed by MIT-like license that can be found in the
+ * LICENSE file in the root of the source tree. All contributing project authors
+ * may be found in the AUTHORS file in the root of the source tree.
+ */
+
+// rtp发送停止时最后一帧回归用例
+// 覆盖:
+// 1. 以es/ps/ts、udp/tcp发送视频时，停止发送后，缓存的最后一帧应发送出去，且不能触发发送中断事件。
+// 2. 以相同ssrc重新发送时，旧的最后一帧不能插入到新的流中间：不停止直接重新发送；源流的归属线程变更后，停止发送、关闭或销毁源流，再重新发送。
+// 3. 限制源流接收时，停止发送后不能再暂停源流。
+// Regression test for the last frame when the rtp sending stops:
+// 1. For es/ps/ts by udp/tcp, the last video frame in the cache should be sent, and the event of the interrupted sending must not be triggered.
+// 2. If the sending is restarted with the same ssrc, the last frame of the old one must not be inserted into the new stream: restarted
+//    without being stopped, and restarted after the owning thread of the source has changed and the sending is stopped, or the source is closed or destroyed.
+// 3. If the receiving of the source is limited, the source must not be paused any more when the sending stops.
+
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <iostream>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "Common/MultiMediaSourceMuxer.h"
+#include "Common/config.h"
+#include "Extension/Factory.h"
+#include "Network/Socket.h"
+#include "Rtp/RtpSender.h"
+#include "ext-codec/H264.h"
+
+using namespace std;
+using namespace toolkit;
+using namespace mediakit;
+
+#if defined(ENABLE_RTPPROXY)
+namespace {
+
+using SendRtpArgs = MediaSourceEvent::SendRtpArgs;
+
+static constexpr int kFrameCount = 10;
+
+// 直接测试RtpSender，没有对应的媒体源
+// RtpSender is tested directly, without a media source
+class NoMuxerEvent : public MediaSourceEvent {
+public:
+    std::shared_ptr<MultiMediaSourceMuxer> getMuxer(MediaSource &) const override { return nullptr; }
+};
+
+template <typename Func>
+void waitFor(const Func &func, const string &message) {
+    for (int i = 0; i < 1000; ++i) {
+        if (func()) {
+            return;
+        }
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    throw runtime_error("timeout: " + message);
+}
+
+// 每帧内容为帧序号
+// Each frame is filled with its index
+void inputFrames(MediaSinkInterface &sink, const Track::Ptr &track, int begin, int end, size_t size = 3000) {
+    for (int i = begin; i < end; ++i) {
+        // 仅首帧为关键帧
+        // Only the first frame is a key frame
+        string data(i ? "\x00\x00\x00\x01\x41" : "\x00\x00\x00\x01\x65", 5);
+        data.append(size, (char)(0x80 + i % 100));
+        auto frame = Factory::getFrameFromPtr(CodecH264, data.data(), data.size(), i * 40, i * 40);
+        frame->setIndex(track->getIndex());
+        sink.inputFrame(frame);
+    }
+}
+
+void test(SendRtpArgs::DataType data_type, SendRtpArgs::ConType con_type) {
+    auto name = "data_type=" + to_string((int)data_type) + ", con_type=" + to_string((int)con_type);
+    auto poller = EventPollerPool::Instance().getPoller();
+
+    // 记录收到的最后一个字节，也就是最后一帧的序号
+    // Records the last byte received, which is the index of the last frame
+    atomic<int> last_byte { -1 };
+    auto on_read = [&](Buffer::Ptr &buf, struct sockaddr *, int) { last_byte = (uint8_t)buf->data()[buf->size() - 1]; };
+    auto receiver = Socket::createSocket(poller);
+    Socket::Ptr peer;
+    if (con_type == SendRtpArgs::kUdpActive) {
+        // 不重用端口，否则系统可能分配其他进程正在使用的端口
+        // Do not reuse the port, otherwise the system may assign one that is being used by another process
+        if (!receiver->bindUdpSock(0, "127.0.0.1", false)) {
+            throw runtime_error("bind udp port failed");
+        }
+        receiver->setOnRead(on_read);
+    } else {
+        receiver->setOnAccept([&](Socket::Ptr &sock, shared_ptr<void> &) {
+            peer = sock;
+            peer->setOnRead(on_read);
+        });
+        if (!receiver->listen(0, "127.0.0.1")) {
+            throw runtime_error("listen tcp port failed");
+        }
+    }
+
+    SendRtpArgs args;
+    args.data_type = data_type;
+    args.con_type = con_type;
+    args.ssrc = "1";
+    args.dst_url = "127.0.0.1";
+    args.dst_port = receiver->get_local_port();
+    // 停止发送时接收rtcp早已超时
+    // The rtcp has already timed out when the sending stops
+    args.udp_rtcp_timeout = true;
+    args.rtcp_timeout_ms = 50;
+
+    atomic<bool> closed { false };
+    promise<SockException> connected;
+    auto sender = std::make_shared<RtpSender>(poller);
+    sender->setOnClose([&](const SockException &) { closed = true; });
+    poller->async([&]() {
+        sender->startSend(NoMuxerEvent(), args, [&](uint16_t, const SockException &ex) { connected.set_value(ex); });
+    });
+    auto future = connected.get_future();
+    if (future.wait_for(chrono::seconds(10)) != future_status::ready) {
+        throw runtime_error("timeout: connect, " + name);
+    }
+    auto ex = future.get();
+    if (ex) {
+        throw runtime_error("connect failed: " + string(ex.what()) + ", " + name);
+    }
+
+    poller->sync([&]() {
+        auto track = Factory::getTrackByCodecId(CodecH264);
+        sender->addTrack(track);
+        sender->addTrackCompleted();
+        inputFrames(*sender, track, 0, kFrameCount);
+    });
+    this_thread::sleep_for(chrono::milliseconds(100));
+    poller->sync([&]() {
+        closed = false;
+        sender = nullptr;
+    });
+    waitFor([&]() { return last_byte == 0x80 + kFrameCount - 1; }, "the last frame is not received, " + name);
+
+    // 等待发送中断事件(如果有)，并在所属线程释放对象
+    // Wait for the event of the interrupted sending (if any) and release the objects in their own thread
+    poller->async([]() {}, false);
+    poller->sync([&]() {
+        peer = nullptr;
+        receiver = nullptr;
+    });
+    if (closed) {
+        throw runtime_error("the sending is reported as interrupted when it is stopped, " + name);
+    }
+}
+
+// 只有视频的直播源
+// A live source with only video
+class LiveSource : public MediaSourceEvent, public std::enable_shared_from_this<LiveSource> {
+public:
+    LiveSource() {
+        ProtocolOption option;
+        option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = option.enable_rtmp = option.enable_ts = option.enable_fmp4 = false;
+        option.enable_rtsp = true;
+        option.add_mute_audio = false;
+        // 不修改时间戳
+        // Do not modify the timestamps
+        option.modify_stamp = 0;
+        _muxer = std::make_shared<MultiMediaSourceMuxer>(MediaTuple { DEFAULT_VHOST, "live", "test", "" }, 0.0f, option);
+        _poller = _muxer->getOwnerPoller(MediaSource::NullMediaSource());
+    }
+
+    void start() {
+        static const string sps("\x67\x42\xC0\x1F\xDA\x01\x40\x16\xE8\x40\x00\x00\x03\x00\x40\x00\x00\x0F\x23\xC6\x0C\xA8", 22);
+        static const string pps("\x68\xCE\x3C\x80", 4);
+        _track = std::make_shared<H264Track>(sps, pps, 0, 0);
+        _poller->sync([&]() {
+            _muxer->setMediaListener(shared_from_this());
+            _muxer->addTrack(_track);
+            _muxer->addTrackCompleted();
+        });
+    }
+
+    ~LiveSource() override {
+        _poller->sync([&]() { _muxer = nullptr; });
+    }
+
+    void input(int count, size_t size = 3000) {
+        _poller->sync([&]() { inputFrames(*_muxer, _track, _index, _index + count, size); });
+        _index += count;
+        // 帧是异步分发给发送者的，等待其完成
+        // The frames are dispatched to the senders asynchronously, wait for it
+        _poller->sync([]() {});
+    }
+
+    void startSend(const SendRtpArgs &args) {
+        auto result = std::make_shared<promise<SockException>>();
+        _poller->async([&]() { _muxer->startSendRtp(args, [result](uint16_t, const SockException &ex) { result->set_value(ex); }); });
+        auto future = result->get_future();
+        if (future.wait_for(chrono::seconds(10)) != future_status::ready) {
+            throw runtime_error("timeout: start sending");
+        }
+        auto ex = future.get();
+        if (ex) {
+            throw runtime_error(string("start sending failed: ") + ex.what());
+        }
+        // 回调之后才开始发送
+        // The sending starts after the callback
+        _poller->sync([]() {});
+    }
+
+    void stopSend(const string &ssrc) {
+        _poller->sync([&]() { _muxer->stopSendRtp(ssrc); });
+    }
+
+    void closeSource() {
+        _poller->sync([&]() { _muxer->close(MediaSource::NullMediaSource()); });
+    }
+
+    const EventPoller::Ptr &poller() const { return _poller; }
+    // 变更归属线程，例如推流断开后在其他线程重连
+    // Change the owning thread, for example the pusher reconnects in another thread
+    void setPoller(const EventPoller::Ptr &poller) { _poller = poller; }
+
+    int lastIndex() const { return 0x80 + _index - 1; }
+    int pauseCount() const { return _pause_count; }
+
+private:
+    EventPoller::Ptr getOwnerPoller(MediaSource &) override { return _poller; }
+    bool pause(MediaSource &, bool pause) override {
+        if (pause) {
+            ++_pause_count;
+        }
+        return true;
+    }
+
+private:
+    int _index = 0;
+    atomic<int> _pause_count { 0 };
+    Track::Ptr _track;
+    EventPoller::Ptr _poller;
+    MultiMediaSourceMuxer::Ptr _muxer;
+};
+
+enum class RestartMode {
+    // 不停止直接重新发送
+    // Restart without stopping
+    kReplace,
+    // 归属线程变更后，停止特定的、停止全部、关闭源流并重建、直接销毁源流并重建，再重新发送
+    // After the owning thread has changed, stop the specific one, stop all, close and rebuild the source, or destroy and rebuild it, and
+    // then restart
+    kStopSpecific,
+    kStopAll,
+    kClose,
+    kDestroy,
+};
+
+void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
+    auto name = "restart mode=" + to_string((int)mode) + ", data_type=" + to_string((int)data_type);
+
+    auto source = std::make_shared<LiveSource>();
+    source->start();
+    auto old_poller = source->poller();
+    // 旧线程会被阻塞，因此新的归属线程与接收都使用另一个线程
+    // The old thread will be blocked, so another one is used for the new owning thread and the receiver
+    EventPoller::Ptr new_poller;
+    EventPollerPool::Instance().for_each([&](const TaskExecutor::Ptr &executor) {
+        if (executor != old_poller) {
+            new_poller = static_pointer_cast<EventPoller>(executor);
+        }
+    });
+
+    // 记录每个包的来源端口与最后一个字节(帧序号)，两次发送的来源端口不同
+    // Records the source port and the last byte (the index of the frame) of each packet, the two sendings have different source ports
+    mutex mtx;
+    vector<pair<uint16_t, int>> packets;
+    auto receiver = Socket::createSocket(new_poller);
+    if (!receiver->bindUdpSock(0, "127.0.0.1", false)) {
+        throw runtime_error("bind udp port failed");
+    }
+    receiver->setOnRead([&](Buffer::Ptr &buf, struct sockaddr *addr, int) {
+        lock_guard<mutex> lck(mtx);
+        packets.emplace_back(SockUtil::inet_port(addr), (uint8_t)buf->data()[buf->size() - 1]);
+    });
+    auto received = [&](int index) {
+        lock_guard<mutex> lck(mtx);
+        return !packets.empty() && packets.back().second == index;
+    };
+
+    SendRtpArgs args;
+    args.data_type = data_type;
+    args.ssrc = "1";
+    args.dst_url = "127.0.0.1";
+    args.dst_port = receiver->get_local_port();
+    auto stop_ssrc = mode == RestartMode::kStopAll ? string() : args.ssrc;
+    source->startSend(args);
+    source->input(kFrameCount);
+
+    if (mode == RestartMode::kReplace) {
+        source->startSend(args);
+        source->input(kFrameCount);
+    } else {
+        // 旧线程在新的流开始之后才能释放旧的发送者
+        // The old thread can only release the old sender after the new stream has started
+        promise<void> unblock;
+        auto unblocked = unblock.get_future().share();
+        old_poller->async([unblocked]() { unblocked.wait(); }, false);
+        source->setPoller(new_poller);
+        try {
+            if (mode == RestartMode::kStopSpecific || mode == RestartMode::kStopAll) {
+                source->stopSend(stop_ssrc);
+            } else {
+                if (mode == RestartMode::kClose) {
+                    source->closeSource();
+                }
+                source = nullptr;
+                source = std::make_shared<LiveSource>();
+                source->setPoller(new_poller);
+                source->start();
+            }
+            source->startSend(args);
+            source->input(kFrameCount * 2);
+            // 最后一帧仍在缓存中
+            // The last frame is still in the cache
+            waitFor([&]() { return received(source->lastIndex() - 1); }, "the new stream is not received, " + name);
+        } catch (...) {
+            unblock.set_value();
+            throw;
+        }
+        unblock.set_value();
+        old_poller->sync([]() {});
+        source->input(kFrameCount);
+    }
+    source->stopSend(stop_ssrc);
+    waitFor([&]() { return received(source->lastIndex()); }, "the last frame is not received, " + name);
+    new_poller->sync([&]() { receiver = nullptr; });
+
+    lock_guard<mutex> lck(mtx);
+    int changed = 0;
+    for (size_t i = 1; i < packets.size(); ++i) {
+        changed += packets[i].first != packets[i - 1].first;
+    }
+    if (changed != 1) {
+        throw runtime_error("the old stream is mixed with the new one, " + name);
+    }
+}
+
+void testPause() {
+    // 对端不接收，使发送缓存一直是满的
+    // The peer does not receive, so that the sending buffer is always full
+    auto fd = SockUtil::listen(0, "127.0.0.1");
+    if (fd == -1) {
+        throw runtime_error("listen tcp port failed");
+    }
+    auto source = std::make_shared<LiveSource>();
+    source->start();
+    SendRtpArgs args;
+    args.con_type = SendRtpArgs::kTcpActive;
+    args.ssrc = "1";
+    args.dst_url = "127.0.0.1";
+    args.dst_port = SockUtil::get_local_port(fd);
+    args.enable_origin_recv_limit = true;
+    source->startSend(args);
+    for (int i = 0; i < 1000 && !source->pauseCount(); ++i) {
+        source->input(1, 200 * 1024);
+    }
+    auto count = source->pauseCount();
+    source->stopSend(args.ssrc);
+    auto count_after_stop = source->pauseCount();
+    close(fd);
+    if (!count) {
+        throw runtime_error("the source is not paused when the peer does not receive");
+    }
+    if (count_after_stop != count) {
+        throw runtime_error("the source is paused when the sending stops");
+    }
+}
+
+} // namespace
+#endif // defined(ENABLE_RTPPROXY)
+
+int main() {
+#if defined(ENABLE_RTPPROXY)
+    // 避开系统为对外连接分配的随机端口
+    // Avoid the random ports that the system allocates for outgoing connections
+    mINI::Instance()[RtpProxy::kPortRange] = "20000-30000";
+    // 变更归属线程需要两个线程，默认的个数在单核机器上只有一个
+    // Two threads are needed to change the owning thread, by default there is only one on a machine with a single core
+    EventPollerPool::setPoolSize(2);
+    try {
+        for (auto data_type : { SendRtpArgs::kRtpES, SendRtpArgs::kRtpPS, SendRtpArgs::kRtpTS }) {
+            for (auto con_type : { SendRtpArgs::kUdpActive, SendRtpArgs::kTcpActive }) {
+                test(data_type, con_type);
+            }
+            for (auto mode : { RestartMode::kReplace, RestartMode::kStopSpecific, RestartMode::kStopAll, RestartMode::kClose, RestartMode::kDestroy }) {
+                testRestart(data_type, mode);
+            }
+        }
+        testPause();
+    } catch (const std::exception &ex) {
+        cerr << "test_rtp_sender_last_frame failed: " << ex.what() << endl;
+        return 1;
+    }
+#endif // defined(ENABLE_RTPPROXY)
+    cout << "test_rtp_sender_last_frame passed" << endl;
+    return 0;
+}

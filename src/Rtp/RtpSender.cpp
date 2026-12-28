@@ -29,6 +29,13 @@ RtpSender::RtpSender(EventPoller::Ptr poller) {
 }
 
 RtpSender::~RtpSender() {
+    if (_discard_last_frame) {
+        return;
+    }
+    // 仅发送剩余的缓存，不再触发发送中断事件，也不再暂停源流(没有机会恢复了)
+    // Only send the remaining cache: no more event of the interrupted sending, and no more pausing of the source, because it could not be resumed
+    _on_close = nullptr;
+    _muxer.reset();
     try {
         flush();
     } catch (std::exception &ex) {
@@ -470,7 +477,9 @@ void RtpSender::onFlushRtpList(shared_ptr<List<Buffer::Ptr>> rtp_list) {
             }
         });
     };
-    if (_args.con_type != MediaSourceEvent::SendRtpArgs::kVoiceTalk) {
+    // 已在socket所属线程时直接发送；析构时也会执行到此处，那时不能调用shared_from_this
+    // Send directly if it is already in the thread of the socket; this is also reached from the destructor, where shared_from_this can not be called
+    if (_args.con_type != MediaSourceEvent::SendRtpArgs::kVoiceTalk && !_socket_rtp->getPoller()->isCurrentThread()) {
         weak_ptr<RtpSender> weak_self = shared_from_this();
         _socket_rtp->getPoller()->async([weak_self, rtp_list, send_func]() {
             if (auto strong_self = weak_self.lock()) {
