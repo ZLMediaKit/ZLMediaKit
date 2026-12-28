@@ -422,6 +422,10 @@ public:
     // Get object ownership
     std::shared_ptr<void> getOwnership();
 
+    // 媒体注销  [AUTO-TRANSLATED:06a0630a]
+    // Media unregistration
+    bool unregist();
+
     // 获取所有Track  [AUTO-TRANSLATED:59f1c570]
     // Get all Tracks
     std::vector<Track::Ptr> getTracks(bool ready = true) const override;
@@ -544,9 +548,6 @@ protected:
     void regist();
 
 private:
-    // 媒体注销  [AUTO-TRANSLATED:06a0630a]
-    // Media unregistration
-    bool unregist();
     // 触发媒体事件  [AUTO-TRANSLATED:0c2f9ae6]
     // Trigger media events
     void emitEvent(bool regist);

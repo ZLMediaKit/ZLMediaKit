@@ -94,10 +94,18 @@ MediaSource::~MediaSource() {
     }
 }
 
+// 推流产生的媒体源关流后可能还没有释放，不能再注册、被接管或触发无人观看事件
+// The source of a publisher may not be released yet after being closed; it can not be registered, taken over or trigger the none reader
+// event again
+static bool isClosed(const MediaSource &src) {
+    auto muxer = dynamic_pointer_cast<MultiMediaSourceMuxer>(src.getListener().lock());
+    return muxer && muxer->isClosed();
+}
+
 std::shared_ptr<void> MediaSource::getOwnership() {
-    if (_owned.test_and_set()) {
-        // 已经被所有  [AUTO-TRANSLATED:bab937dc]
-        // Already owned by all
+    if (_owned.test_and_set() || isClosed(*this)) {
+        // 已经被所有或已经关流  [AUTO-TRANSLATED:bab937dc]
+        // Already owned by all or closed
         return nullptr;
     }
     weak_ptr<MediaSource> weak_self = shared_from_this();
@@ -520,6 +528,11 @@ void MediaSource::regist() {
         // 减小互斥锁临界区  [AUTO-TRANSLATED:1309d309]
         // Reduce mutex lock critical area
         lock_guard<recursive_mutex> lock(s_media_source_mtx);
+        if (isClosed(*this)) {
+            // 推流端收到断开通知前，可能还在另一个线程写入metadata
+            // The publisher may still be writing metadata in another thread before it is told to disconnect
+            return;
+        }
         auto &ref = s_media_source_map[_schema][_tuple.vhost][_tuple.app][_tuple.stream];
         auto src = ref.lock();
         if (src) {
@@ -696,6 +709,12 @@ void MediaSourceEvent::onReaderChanged(MediaSource &sender, int size){
         if (strong_sender->totalReaderCount()) {
             // 还有人观看该视频，不触发关闭事件  [AUTO-TRANSLATED:7f2f6ed3]
             // Someone is still watching this video, so the close event is not triggered.
+            return false;
+        }
+
+        if (isClosed(*strong_sender)) {
+            // 此时可能已有同名的新流
+            // There may already be a new stream with the same name
             return false;
         }
 

@@ -318,17 +318,18 @@ int MultiMediaSourceMuxer::totalReaderCount() const {
 }
 
 int MultiMediaSourceMuxer::totalReaderCount(MediaSource &sender) {
-    auto listener = getDelegate();
-    if (!listener) {
-        return totalReaderCount();
+    if (auto listener = getDelegate()) {
+        try {
+            return listener->totalReaderCount(sender);
+        } catch (MediaSourceEvent::NotImplemented &) {
+            // listener未重载totalReaderCount  [AUTO-TRANSLATED:f098007e]
+            // Listener did not reload totalReaderCount
+        }
     }
-    try {
-        return listener->totalReaderCount(sender);
-    } catch (MediaSourceEvent::NotImplemented &) {
-        // listener未重载totalReaderCount  [AUTO-TRANSLATED:f098007e]
-        // Listener did not reload totalReaderCount
-        return totalReaderCount();
-    }
+    // 推流端断开后的保留期间，也要统计原始媒体源的观看者
+    // The viewers of the original source are also counted while it is kept after the publisher is disconnected
+    auto src = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
+    return src ? src->totalReaderCount() : totalReaderCount();
 }
 
 // 此函数可能跨线程调用  [AUTO-TRANSLATED:e8c5f74d]
@@ -692,6 +693,24 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
 }
 
 bool MultiMediaSourceMuxer::close(MediaSource &sender) {
+    auto src = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
+    if (src && !_closed) {
+        auto ownership = src->getOwnership();
+        if (!ownership && !getDelegate()) {
+            // 刚被断连续推的推流端接管，但还不能通知它断开
+            // It has just been taken over by a publisher that continues publishing, which can not be told to disconnect yet
+            return false;
+        }
+        // 必须在推流端断开(释放所有权)之前注销，否则重新推流会继续使用这个源，只剩推流自身的协议
+        // Unregister it before the publisher is disconnected, which releases the ownership; otherwise the next publisher uses this source
+        // again, and only the protocol of the publisher is left
+        _closed = true;
+        try {
+            src->unregist();
+        } catch (std::exception &ex) {
+            WarnL << "Exception occurred: " << ex.what();
+        }
+    }
     MediaSourceEventInterceptor::close(sender);
     _rtmp = nullptr;
     _rtsp = nullptr;

@@ -190,6 +190,7 @@ public:
 
     const ProtocolOption &getOption() const;
     const MediaTuple &getMediaTuple() const;
+    bool isClosed() const { return _closed; }
     std::string shortUrl() const;
 #if defined(ENABLE_RTPPROXY)
     void forEachRtpSender(const std::function<void(const std::string &ssrc, const RtpSender &sender)> &cb) const;
@@ -239,6 +240,7 @@ private:
     bool _is_enable = false;
     bool _create_in_poller = false;
     bool _video_key_pos = false;
+    std::atomic<bool> _closed { false };
     float _dur_sec;
     std::function<void(const Frame::Ptr &frame)> _on_frame;
     std::shared_ptr<class FramePacedSender> _paced_sender;

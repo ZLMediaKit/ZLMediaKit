@@ -1,0 +1,452 @@
+﻿/*
+ * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
+ *
+ * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
+ *
+ * Use of this source code is governed by MIT-like license that can be found in the
+ * LICENSE file in the root of the source tree. All contributing project authors
+ * may be found in the AUTHORS file in the root of the source tree.
+ */
+
+// 推流异常断开后，媒体源会保留continue_push_ms以便断连续推；期间关流后，之后的推流是全新的流
+// The media source is kept for continue_push_ms after the publisher is disconnected abnormally, so that it can continue publishing;
+// after the stream is closed in the meantime, the next publishing creates a new stream
+#include <atomic>
+#include <chrono>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#include "Common/Device.h"
+#include "Common/config.h"
+#include "Extension/Factory.h"
+#include "Network/TcpServer.h"
+#include "Pusher/PusherBase.h"
+#include "Rtmp/RtmpSession.h"
+#include "Rtsp/RtspSession.h"
+#include "Util/NoticeCenter.h"
+#include "Util/logger.h"
+#include "Util/onceToken.h"
+
+using namespace std;
+using namespace toolkit;
+using namespace mediakit;
+
+namespace {
+
+// 远大于用例的等待时间，确保媒体源不是因为保留到期而注销
+// Much longer than the waiting time of the cases, so that the sources are not unregistered because of the expiration
+constexpr uint32_t kLongRetainMS = 600 * 1000;
+constexpr uint32_t kShortRetainMS = 500;
+
+atomic<uint32_t> s_retain_ms { kLongRetainMS };
+EventPoller::Ptr s_poller;
+DevChannel::Ptr s_device;
+// 第一组服务器在s_poller运行，第二组在另一个线程运行
+// The first group of servers runs in s_poller, and the second one runs in another thread
+map<string, TcpServer::Ptr> s_servers[2];
+
+void expect(bool ok, const string &msg) {
+    if (!ok) {
+        throw runtime_error(msg);
+    }
+}
+
+void waitFor(const function<bool()> &cond, const string &msg) {
+    for (int i = 0; i < 2000 && !cond(); ++i) {
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    expect(cond(), msg);
+}
+
+const vector<string> &schemas() {
+    static vector<string> ret { RTMP_SCHEMA, RTSP_SCHEMA, TS_SCHEMA, FMP4_SCHEMA };
+    return ret;
+}
+
+MediaSource::Ptr findSource(const string &schema, const string &stream) {
+    return MediaSource::find(schema, DEFAULT_VHOST, "live", stream);
+}
+
+size_t sourceCount(const string &stream) {
+    size_t ret = 0;
+    for (auto &schema : schemas()) {
+        ret += findSource(schema, stream) ? 1 : 0;
+    }
+    return ret;
+}
+
+// 统计注册、注销和无人观看事件
+// Counts the registration, unregistration and none reader events
+class RegistEvents {
+public:
+    RegistEvents() {
+        NoticeCenter::Instance().addListener(this, Broadcast::kBroadcastMediaChanged, [this](BroadcastMediaChangedArgs) {
+            lock_guard<mutex> lck(_mtx);
+            ++_count[sender.getMediaTuple().stream + sender.getSchema()][bRegist];
+        });
+        NoticeCenter::Instance().addListener(this, Broadcast::kBroadcastStreamNoneReader, [this](BroadcastStreamNoneReaderArgs) {
+            lock_guard<mutex> lck(_mtx);
+            ++_none_reader[sender.getMediaTuple().stream];
+        });
+    }
+    ~RegistEvents() { NoticeCenter::Instance().delListener(this); }
+
+    bool equal(const string &stream, int regist, int unregist) {
+        lock_guard<mutex> lck(_mtx);
+        for (auto &schema : schemas()) {
+            auto &count = _count[stream + schema];
+            if (count[true] != regist || count[false] != unregist) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    int noneReader(const string &stream) {
+        lock_guard<mutex> lck(_mtx);
+        return _none_reader[stream];
+    }
+
+private:
+    mutex _mtx;
+    map<string, map<bool, int>> _count;
+    map<string, int> _none_reader;
+};
+
+class Publisher {
+public:
+    Publisher() = default;
+    Publisher(const string &schema, const string &stream, int server = 0) {
+        publish(schema, stream, server);
+        waitFor([&]() { return sourceCount(stream) == schemas().size(); }, "not all protocols are registered after publishing");
+    }
+
+    void publish(const string &schema, const string &stream, int server = 0) {
+        auto port = s_servers[server][schema]->getPort();
+        s_poller->sync([&]() {
+            auto url = schema + "://127.0.0.1:" + to_string(port) + "/live/" + stream;
+            _pusher = PusherBase::createPusher(s_poller, findSource(schema, "device"), url);
+            _pusher->setOnPublished([this](const SockException &) { _replied = true; });
+            _pusher->setOnShutdown([this](const SockException &) { _closed = true; });
+            _pusher->publish(url);
+        });
+    }
+
+    ~Publisher() {
+        s_poller->sync([&]() { _pusher = nullptr; });
+    }
+
+    // 直接断开tcp连接，不通知服务器停止推流
+    // Disconnect the tcp connection without telling the server to stop publishing
+    void disconnect() {
+        s_poller->sync([&]() {
+            // 先标记连接已断开，这样析构时不会发送TEARDOWN
+            // Mark the connection as closed first, so that TEARDOWN is not sent when being destroyed
+            dynamic_pointer_cast<SocketHelper>(_pusher)->shutdown(SockException(Err_eof, "disconnect"));
+            _pusher = nullptr;
+        });
+    }
+
+    void drop(const string &stream) {
+        auto src = findSource(TS_SCHEMA, stream);
+        disconnect();
+        waitFor([&]() { return !src->getOriginSock(); }, "the publisher is not disconnected");
+        expect(sourceCount(stream) == schemas().size(), "the stream should be kept after the publisher is disconnected");
+    }
+
+    bool replied() const { return _replied; }
+    bool closed() const { return _closed; }
+
+private:
+    atomic<bool> _replied { false };
+    atomic<bool> _closed { false };
+    PusherBase::Ptr _pusher;
+};
+
+// 直接观看推流产生的原始媒体源
+// Watches the original source created by the publisher
+class Viewer {
+public:
+    Viewer(const string &schema, const string &stream) {
+        auto src = findSource(schema, stream);
+        if (auto rtmp = dynamic_pointer_cast<RtmpMediaSource>(src)) {
+            attach<RtmpMediaSource>(rtmp);
+        } else {
+            attach<RtspMediaSource>(dynamic_pointer_cast<RtspMediaSource>(src));
+        }
+        waitFor([&]() { return src->readerCount() == 1; }, "the viewer is not attached");
+    }
+
+    ~Viewer() {
+        s_poller->sync([&]() { _reader = nullptr; });
+    }
+
+    bool detached() const { return _detached; }
+    int packets() const { return _packets; }
+
+private:
+    template <typename Source>
+    void attach(const shared_ptr<Source> &src) {
+        s_poller->sync([&]() {
+            auto reader = src->getRing()->attach(s_poller, false);
+            reader->setReadCB([this](const typename Source::RingDataType &) { ++_packets; });
+            reader->setDetachCB([this]() { _detached = true; });
+            _reader = reader;
+        });
+    }
+
+private:
+    atomic<bool> _detached { false };
+    atomic<int> _packets { 0 };
+    shared_ptr<void> _reader;
+};
+
+bool closeStream(const string &schema, const string &stream, bool force = true) {
+    auto src = findSource(schema, stream);
+    expect(src != nullptr, "the stream to close is not found");
+    bool ret = false;
+    src->getOwnerPoller()->sync([&]() { ret = src->close(force); });
+    return ret;
+}
+
+void waitUnregistered(const string &stream) {
+    waitFor([&]() { return sourceCount(stream) == 0; }, "the stream is still registered after being closed");
+}
+
+// 保留期间关流后重新推流，关流可以从任意协议发起
+// Publish again after closing the kept stream, which can be closed by any protocol
+void testCloseRetained(const string &schema) {
+    for (auto &close_schema : schemas()) {
+        auto stream = "close_retained_" + schema + "_" + close_schema;
+        RegistEvents events;
+        unique_ptr<Viewer> viewer;
+        {
+            Publisher first(schema, stream);
+            viewer.reset(new Viewer(schema, stream));
+            first.drop(stream);
+            auto old = findSource(schema, stream);
+            expect(!closeStream(close_schema, stream, false) && sourceCount(stream) == schemas().size(), "the stream with a viewer is closed");
+            expect(closeStream(close_schema, stream), "close failed");
+            // 重复关流没有影响；已经找到旧流的推流端不能再接管它，也不能重新注册它
+            // Closing it again has no effect; a publisher that has already found it can neither take it over nor register it again
+            expect(old->close(true) && !old->getOwnership(), "the closed stream can still be taken over");
+            if (auto rtmp = dynamic_pointer_cast<RtmpMediaSource>(old)) {
+                rtmp->setMetaData(AMFValue(AMF_OBJECT));
+            }
+            waitFor([&]() { return events.equal(stream, 1, 1); }, "the stream is still registered after being closed");
+        }
+        {
+            // 关流后可以改用其他协议推流
+            // Another protocol can be used to publish after closing
+            string new_schema = close_schema == RTSP_SCHEMA ? RTSP_SCHEMA : RTMP_SCHEMA;
+            Publisher second(new_schema, stream);
+            waitFor([&]() { return events.equal(stream, 2, 1); }, "unexpected events after publishing again");
+            // 旧流的观众离开时，不能误报同名的新流无人观看
+            // The new stream with the same name should not be reported as having no viewers when the viewer of the old one leaves
+            unique_ptr<Viewer> new_viewer(new Viewer(new_schema, stream));
+            auto none_reader = events.noneReader(stream);
+            viewer = nullptr;
+            this_thread::sleep_for(chrono::milliseconds(100));
+            expect(events.noneReader(stream) == none_reader, "unexpected none reader event");
+            new_viewer = nullptr;
+            waitFor([&]() { return events.noneReader(stream) > none_reader; }, "the none reader event of the new stream is missing");
+            closeStream(schema, stream);
+            waitFor([&]() { return second.closed(); }, "the publisher is not disconnected after closing");
+        }
+        waitFor([&]() { return events.equal(stream, 2, 2); }, "unexpected events in the end");
+    }
+}
+
+// 保留期间没有关流，重新推流后继续使用原来的媒体源；之后关流不受之前的保留影响
+// The source is used again if it is not closed, and closing it later is not affected by the previous disconnections
+void testContinue(const string &schema) {
+    auto stream = "continue_" + schema;
+    RegistEvents events;
+    {
+        Publisher first(schema, stream);
+        Viewer viewer(schema, stream);
+        first.drop(stream);
+        Publisher second(schema, stream);
+        auto packets = viewer.packets();
+        waitFor([&]() { return viewer.packets() > packets + 5; }, "the viewer does not receive data after publishing again");
+        expect(!viewer.detached() && events.equal(stream, 1, 0), "the stream is interrupted");
+        expect(closeStream(schema, stream), "close failed");
+        waitUnregistered(stream);
+    }
+    Publisher third(schema, stream);
+    waitFor([&]() { return events.equal(stream, 2, 1); }, "unexpected events after publishing again");
+}
+
+// 在线关流，推流端已断开但关流尚未完成时，在另一个线程重新推流
+// Publish again in another thread when the publisher has been disconnected by closing the stream, but the closing is not finished yet
+void testCloseAndPublish(const string &schema) {
+    auto stream = "close_publish_" + schema;
+    Publisher first(schema, stream, 1);
+    Publisher second;
+    bool started = false;
+    int tag;
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (bRegist || sender.getMediaTuple().stream != stream || started) {
+            return;
+        }
+        if (sender.getSchema() == schema) {
+            // 用户回调抛异常不影响关流
+            // The closing is not affected by the exception of the user callback
+            throw runtime_error("test exception");
+        }
+        if (sender.getSchema() == TS_SCHEMA) {
+            // TS最后注销，不会与新的推流端冲突
+            // TS is unregistered at last, so there is no conflict with the new publisher
+            started = true;
+            second.publish(schema, stream);
+            waitFor([&]() { return second.replied(); }, "no reply of publishing again");
+        }
+    });
+    onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(&tag, Broadcast::kBroadcastMediaChanged); });
+    expect(closeStream(schema, stream) && started, "close failed");
+    waitFor([&]() { return sourceCount(stream) == schemas().size(); }, "not all protocols are registered after publishing again");
+}
+
+// 新的推流端已取得所有权，但尚未设置事件监听器时关流，不能只清空协议输出
+// The outputs should not be cleared alone if the stream is closed when a new publisher has got the ownership but not set the listener yet
+void testCloseWhenTakingOver(const string &schema) {
+    auto stream = "taking_over_" + schema;
+    Publisher first(schema, stream);
+    first.drop(stream);
+    auto src = findSource(schema, stream);
+    auto ownership = src->getOwnership();
+    expect(ownership != nullptr, "can not get the ownership of the kept source");
+    expect(!closeStream(schema, stream) && sourceCount(stream) == schemas().size(), "only the outputs are closed");
+    ownership = nullptr;
+    expect(closeStream(schema, stream), "close failed");
+    waitUnregistered(stream);
+}
+
+// 推流端异常断开的过程中关流(例如在流量统计事件中)，也不能再断连续推
+// It can not continue publishing either if the stream is closed while the publisher is being disconnected (e.g. in the flow report event)
+void testCloseWhenDisconnecting(const string &schema) {
+    auto stream = "disconnecting_" + schema;
+    Publisher first(schema, stream);
+    int tag;
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastFlowReport, [schema, stream](BroadcastFlowReportArgs) {
+        if (auto src = findSource(schema, stream)) {
+            src->close(true);
+        }
+    });
+    onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(&tag, Broadcast::kBroadcastFlowReport); });
+    first.disconnect();
+    waitUnregistered(stream);
+}
+
+// 保留到期后释放媒体源；如果期间已经关流并重新推流，不影响同名的新流
+// The source is released when the time is up; it does not affect the new stream with the same name if it was closed and published again
+void testExpire(const string &schema, bool close) {
+    auto stream = "expire_" + schema + (close ? "_close" : "");
+    RegistEvents events;
+    s_retain_ms = kShortRetainMS;
+    Publisher first(schema, stream);
+    s_retain_ms = kLongRetainMS;
+    Viewer viewer(schema, stream);
+    weak_ptr<MediaSource> old = findSource(schema, stream);
+    first.disconnect();
+    if (close) {
+        // 机器很慢时可能已经到期
+        // The time may already be up on a slow machine
+        waitFor([&]() { auto src = findSource(TS_SCHEMA, stream); return !src || !src->getOriginSock(); }, "the publisher is not disconnected");
+        if (auto src = findSource(TS_SCHEMA, stream)) {
+            src->getOwnerPoller()->sync([&]() { src->close(true); });
+        }
+    }
+    waitFor([&]() { return events.equal(stream, 1, 1); }, "the stream is not unregistered");
+    Publisher second(schema, stream);
+    waitFor([&]() { return old.expired() && viewer.detached(); }, "the source is not released after the expiration");
+    waitFor([&]() { return events.equal(stream, 2, 1); }, "unexpected events after publishing again");
+}
+
+void startServer() {
+    NoticeCenter::Instance().addListener(&s_retain_ms, Broadcast::kBroadcastMediaPublish, [](BroadcastMediaPublishArgs) {
+        ProtocolOption option;
+        option.continue_push_ms = s_retain_ms;
+        option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = false;
+        option.enable_rtmp = option.enable_rtsp = option.enable_ts = option.enable_fmp4 = true;
+        option.rtmp_demand = option.rtsp_demand = option.ts_demand = option.fmp4_demand = false;
+        option.max_track = 1;
+        invoker("", option);
+    });
+
+    EventPollerPool::Instance().for_each([](const TaskExecutor::Ptr &executor) {
+        auto poller = static_pointer_cast<EventPoller>(executor);
+        auto &servers = s_servers[poller == s_poller ? 0 : 1];
+        servers[RTMP_SCHEMA] = make_shared<TcpServer>(poller);
+        servers[RTMP_SCHEMA]->start<RtmpSession>(0, "127.0.0.1");
+        servers[RTSP_SCHEMA] = make_shared<TcpServer>(poller);
+        servers[RTSP_SCHEMA]->start<RtspSession>(0, "127.0.0.1");
+    });
+}
+
+} // namespace
+
+int main() {
+    Logger::Instance().add(make_shared<ConsoleChannel>());
+    Logger::Instance().setWriter(make_shared<AsyncLogWriter>());
+    mINI::Instance()[General::kFlowThreshold] = 0;
+    mINI::Instance()[General::kStreamNoneReaderDelayMS] = 10;
+    EventPollerPool::setPoolSize(2);
+    s_poller = EventPollerPool::Instance().getPoller();
+    startServer();
+
+    ProtocolOption option;
+    option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = option.enable_ts = option.enable_fmp4 = false;
+    shared_ptr<Timer> timer;
+    s_poller->sync([&]() {
+        s_device = make_shared<DevChannel>(MediaTuple(DEFAULT_VHOST, "live", "device"), 0.0f, option);
+        AudioInfo info;
+        info.codecId = CodecG711A;
+        info.iSampleRate = 8000;
+        info.iChannel = 1;
+        info.iSampleBit = 16;
+        s_device->initAudio(info);
+        s_device->addTrackCompleted();
+        auto stamp = make_shared<uint64_t>(0);
+        timer = make_shared<Timer>(0.02f, [stamp]() {
+            string data(160, '\0');
+            *stamp += 20;
+            s_device->inputFrame(Factory::getFrameFromPtr(CodecG711A, data.data(), data.size(), *stamp, *stamp));
+            return true;
+        }, s_poller);
+    });
+
+    int failed = 0;
+    auto run = [&](const string &name, const function<void()> &test) {
+        try {
+            waitFor([]() { return findSource(RTMP_SCHEMA, "device") && findSource(RTSP_SCHEMA, "device"); }, "the device is not registered");
+            test();
+            cout << "[ OK ] " << name << endl;
+        } catch (exception &ex) {
+            cerr << "[FAIL] " << name << ": " << ex.what() << endl;
+            ++failed;
+        }
+    };
+    for (string schema : { RTMP_SCHEMA, RTSP_SCHEMA }) {
+        run(schema + " close retained", [&]() { testCloseRetained(schema); });
+        run(schema + " continue and close", [&]() { testContinue(schema); });
+        run(schema + " close and publish", [&]() { testCloseAndPublish(schema); });
+        run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });
+        run(schema + " close when disconnecting", [&]() { testCloseWhenDisconnecting(schema); });
+        run(schema + " expire", [&]() { testExpire(schema, false); });
+        run(schema + " close and expire", [&]() { testExpire(schema, true); });
+    }
+
+    s_poller->sync([&]() {
+        timer = nullptr;
+        s_device = nullptr;
+    });
+    s_servers[0].clear();
+    s_servers[1].clear();
+    NoticeCenter::Instance().delListener(&s_retain_ms);
+    return failed;
+}
