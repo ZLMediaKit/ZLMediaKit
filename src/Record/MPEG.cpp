@@ -30,6 +30,20 @@ MpegMuxer::~MpegMuxer() {
     releaseContext();
 }
 
+int MpegMuxer::addStream(int mpeg_id) {
+    // msvc在/EHsc下假定extern "C"函数不抛异常，会把下面的catch优化掉，因此通过volatile函数指针调用
+    // With /EHsc msvc assumes that extern "C" functions never throw and optimizes the catch below away, so call it through a volatile pointer
+    decltype(&mpeg_muxer_add_stream) volatile add_stream = &mpeg_muxer_add_stream;
+    try {
+        return add_stream((::mpeg_muxer_t *)_context, mpeg_id, nullptr, 0);
+    } catch (const AssertFailedException &ex) {
+        // track数超过封装器上限时会触发断言，此时只忽略该track，不影响其他track
+        // The muxer asserts when there are too many tracks; only ignore this one and keep the others working
+        WarnL << ex.what();
+        return -1;
+    }
+}
+
 bool MpegMuxer::addTrack(const Track::Ptr &track) {
     auto mpeg_id = getMpegIdByCodec(track->getCodecId());
     if (mpeg_id == PSI_STREAM_RESERVED) {
@@ -37,10 +51,31 @@ bool MpegMuxer::addTrack(const Track::Ptr &track) {
         return false;
     }
 
-    if (track->getTrackType() == TrackVideo) {
-        _have_video = true;
+    auto is_video = track->getTrackType() == TrackVideo;
+    auto track_id = addStream(mpeg_id);
+    if (track_id < 0 && is_video && !_have_video) {
+        // 封装器已被音频占满，重建封装器优先添加视频，再按index依次加回音频，放不下的忽略
+        // The muxer is full of audio; rebuild it with the video first, then add the audio back by index and ignore the rest
+        decltype(_tracks) tracks;
+        tracks.swap(_tracks);
+        releaseContext();
+        createContext();
+        tracks.swap(_tracks);
+        track_id = addStream(mpeg_id);
+        for (auto it = _tracks.begin(); it != _tracks.end();) {
+            it->second.track_id = addStream(it->second.mpeg_id);
+            it = it->second.track_id < 0 ? _tracks.erase(it) : std::next(it);
+        }
     }
-    _tracks[track->getIndex()].track_id = mpeg_muxer_add_stream((::mpeg_muxer_t *)_context, mpeg_id, nullptr, 0);
+    if (track_id < 0) {
+        WarnL << "Add track to mpeg muxer failed, ignored: " << track->getCodecName();
+        return false;
+    }
+
+    _have_video = is_video || _have_video;
+    auto &ref = _tracks[track->getIndex()];
+    ref.track_id = track_id;
+    ref.mpeg_id = mpeg_id;
     return true;
 }
 

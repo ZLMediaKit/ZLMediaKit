@@ -12,6 +12,8 @@
 #define SRC_MEDIAFILE_MEDIAREADER_H_
 #ifdef ENABLE_MP4
 
+#include <list>
+#include <vector>
 #include "MP4Demuxer.h"
 #include "Common/MultiMediaSourceMuxer.h"
 
@@ -81,6 +83,8 @@ private:
     std::string getOriginUrl(MediaSource &sender) const override;
     toolkit::EventPoller::Ptr getOwnerPoller(MediaSource &sender) override;
 
+    void removeEmptyTracks(std::vector<Track::Ptr> &tracks);
+    Frame::Ptr readFrame(bool &eof);
     bool readSample();
     bool readNextSample();
     uint32_t getCurrentStamp();
@@ -101,6 +105,9 @@ private:
     toolkit::Ticker _seek_ticker;
     toolkit::Timer::Ptr _timer;
     MultiMP4Demuxer::Ptr _demuxer;
+    // 探测track时已读取但还未输出的帧
+    // Frames read when probing the tracks but not output yet
+    std::list<Frame::Ptr> _probe_frames;
     MultiMediaSourceMuxer::Ptr _muxer;
     toolkit::EventPoller::Ptr _poller;
 };

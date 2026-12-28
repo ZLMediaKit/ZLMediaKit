@@ -15,7 +15,7 @@
 
 #include <cstdio>
 #include <cstdint>
-#include <unordered_map>
+#include <map>
 #include "Extension/Frame.h"
 #include "Extension/Track.h"
 #include "Common/MediaSink.h"
@@ -80,6 +80,7 @@ protected:
 private:
     void createContext();
     void releaseContext();
+    int addStream(int mpeg_id);
     void onWrite_l(const void *packet, size_t bytes);
     void flushCache();
 
@@ -98,9 +99,10 @@ private:
 
     struct MP4Track {
         int track_id = -1;
+        int mpeg_id = 0;
         FrameMergerImp merger;
     };
-    std::unordered_map<int, MP4Track> _tracks;
+    std::map<int, MP4Track> _tracks;
     toolkit::BufferRaw::Ptr _current_buffer;
     toolkit::ResourcePool<toolkit::BufferRaw> _buffer_pool;
 };
