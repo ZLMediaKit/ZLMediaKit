@@ -13,6 +13,7 @@
 #include "ShellParser.h"
 #ifndef _WIN32
 #include <sys/resource.h>
+#include <sched.h>
 #include <unistd.h>
 #else
 #include <io.h>
@@ -28,17 +29,43 @@
 #include "Util/uv_errno.h"
 #include "Poller/EventPoller.h"
 
-#define STACK_SIZE (8192 * 1024)
-
 using namespace std;
 using namespace toolkit;
 
 #ifndef _WIN32
 
-static void setupChildProcess() {
+// 从这里到runChildProcess的函数在子进程exec之前执行，不要在其中分配内存、加锁或打印日志:
+// linux下此时与父进程共享内存，任何改动都会留在父进程；其他系统下fork时被其他线程持有的锁不会再释放
+// The functions from here to runChildProcess are called in the child process before exec. Do not allocate memory, lock or print logs:
+// on linux it shares the memory with the parent process, so every change is left there; on other systems, a lock held by another
+// thread when fork is called is never released.
+static void writeStderr(const char *str) {
+    if (write(STDERR_FILENO, str, strlen(str)) < 0) {
+        // 无法处理
+        // Nothing can be done
+    }
+}
+
+static void writeError(const char *what, const char *file) {
+    char str[PATH_MAX + 128];
+    snprintf(str, sizeof(str), "%s%s failed:%d(%s)\r\n", what, file, get_uv_error(), get_uv_errmsg());
+    writeStderr(str);
+}
+
+static void setupChildProcess(const sigset_t &sig_mask) {
+#if (defined(__linux) || defined(__linux__)) && !defined(ANDROID)
     // 取消cpu亲和性设置，防止FFmpeg进程cpu占用率不能超过100%的问题  [AUTO-TRANSLATED:d168129d]
     // Cancel CPU affinity settings to prevent FFmpeg process from exceeding 100% CPU usage.
-    setThreadAffinity(-1);
+    // 主线程不会绑定cpu，所以改用它的设置，这样不会超出taskset等限定的范围；获取失败(例如cpu数超过cpu_set_t)时保持不变
+    // The main thread is never bound to a cpu, so use its setting, which does not exceed the limit set by taskset for example.
+    // It is not changed if the setting is not available (for example, there are more cpus than cpu_set_t can hold).
+    // 不能用setThreadAffinity，pthread_self此时还是父进程的线程
+    // Do not use setThreadAffinity, pthread_self is still the thread of the parent process.
+    cpu_set_t cpus;
+    if (sched_getaffinity(getppid(), sizeof(cpus), &cpus) == 0) {
+        sched_setaffinity(0, sizeof(cpus), &cpus);
+    }
+#endif
     // 子进程关闭core文件生成  [AUTO-TRANSLATED:721d2925]
     // Disable core file generation for child processes.
     struct rlimit rlim = { 0, 0 };
@@ -49,18 +76,20 @@ static void setupChildProcess() {
     signal(SIGTERM, SIG_DFL);
     signal(SIGSEGV, SIG_DFL);
     signal(SIGABRT, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
+    sigprocmask(SIG_SETMASK, &sig_mask, nullptr);
 }
 
-/* Start function for cloned child */
-static int runChildProcess(string cmd, string log_file) {
-    setupChildProcess();
+/* Start function for child process, it never returns */
+static void runChildProcess(char *log_file, const char *log_head, char *const *argv, const sigset_t &sig_mask) {
+    setupChildProcess(sig_mask);
 
-    if (log_file.empty()) {
-        // 未指定子进程日志文件时，重定向至/dev/null  [AUTO-TRANSLATED:dd0c9853]
-        // Redirect child process logs to /dev/null if no log file is specified.
-        log_file = "/dev/null";
-    } else {
-        log_file = StrPrinter << log_file << "." << getpid();
+    char pid[16];
+    snprintf(pid, sizeof(pid), "%d", getpid());
+    if (log_file) {
+        // 调用者已预留空间
+        // The space is reserved by the caller
+        strcat(log_file, pid);
     }
 
     if (isatty(STDIN_FILENO)) {
@@ -69,50 +98,57 @@ static int runChildProcess(string cmd, string log_file) {
         open("/dev/null", O_RDONLY, 0666); /* will be fd 0 (STDIN_FILENO) */
     }
 
-    // 重定向shell日志至文件  [AUTO-TRANSLATED:3480502b]
-    // Redirect shell logs to file.
-    auto fp = File::create_file(log_file, "ab");
-    if (!fp) {
-        fprintf(stderr, "open log file %s failed:%d(%s)\r\n", log_file.data(), get_uv_error(), get_uv_errmsg());
+    // 重定向shell日志至文件，未指定子进程日志文件时，重定向至/dev/null
+    // Redirect shell logs to file, or to /dev/null if no log file is specified.
+    auto log_fd = open(log_file ? log_file : "/dev/null", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (log_fd < 0) {
+        writeError("open log file ", log_file ? log_file : "/dev/null");
     } else {
-        auto log_fd = fileno(fp);
         // dup to stdout and stderr.
-        if (dup2(log_fd, STDOUT_FILENO) < 0) {
-            fprintf(stderr, "dup2 stdout file %s failed:%d(%s)\r\n", log_file.data(), get_uv_error(), get_uv_errmsg());
-        }
-        if (dup2(log_fd, STDERR_FILENO) < 0) {
-            fprintf(stderr, "dup2 stderr file  %s failed:%d(%s)\r\n", log_file.data(), get_uv_error(), get_uv_errmsg());
-        }
+        dup2(log_fd, STDOUT_FILENO);
+        dup2(log_fd, STDERR_FILENO);
         // 关闭日志文件  [AUTO-TRANSLATED:9fb6e256]
         // Close log file.
-        ::fclose(fp);
-    }
-    fprintf(stderr, "\r\n#### pid=%d,cmd=%s #####\r\n", getpid(), cmd.data());
-
-    auto result = parse_shell_like(cmd);
-    if (!result.ok) {
-        fprintf(stderr, "parse cmd line failed: %s, pos: %ld", result.error_msg.data(), result.error_pos);
-        return -1;
-    }
-    auto argv = make_argv(result.args);
-    auto argc = 0u;
-    fprintf(stderr, "\r\n#### args #####\r\n");
-    for (auto &arg : argv) {
-        fprintf(stderr, "arg[%d]: %s\r\n", argc++, arg ? arg : "null");
+        if (log_fd > STDERR_FILENO) {
+            close(log_fd);
+        }
     }
 
-    fprintf(stderr, "\r\n#### process log #####\r\n");
-    auto ret = execv(argv[0], (char * const *)(argv.data()));
-
-    if (ret < 0) {
-        fprintf(stderr, "execv process failed:%d(%s)\r\n", get_uv_error(), get_uv_errmsg());
+    writeStderr("\r\n#### pid=");
+    writeStderr(pid);
+    writeStderr(log_head);
+    if (argv) {
+        execv(argv[0], argv);
+        writeError("execv process", "");
     }
-    return ret;
+    // 不能用exit，它会执行父进程的全局析构
+    // Do not use exit, which runs the global destructors of the parent process
+    _exit(-1);
 }
 
-static int cloneFunc(void *ptr) {
-    auto pair = reinterpret_cast<std::pair<string, string> *>(ptr);
-    return runChildProcess(pair->first, pair->second);
+// vfork的子进程与父线程共用栈，所以该函数不能内联
+// The child process of vfork shares the stack with the parent thread, so this function must not be inlined
+__attribute__((noinline)) static pid_t startChildProcess(char *log_file, const char *log_head, char *const *argv) {
+    // 屏蔽所有信号，防止子进程执行父进程的信号处理函数
+    // Block all signals, so that the child process does not call the signal handlers of the parent process
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+#if (defined(__linux) || defined(__linux__))
+    // vfork只阻塞当前线程至exec，不复制页表，所以不会像fork那样让其他线程停顿
+    // 不能直接用clone：复制内存时，如果其他线程正持有malloc的锁，子进程会死锁；共享内存时，老版本glibc会改坏父线程的tid
+    // vfork only blocks the current thread until exec. It does not copy the page tables, which makes other threads pause as fork does.
+    // Do not call clone directly: if the memory is copied, the child process deadlocks when another thread holds a lock of malloc;
+    // if it is shared, old glibc breaks the tid of the parent thread.
+    auto pid = vfork();
+#else
+    auto pid = fork();
+#endif
+    if (pid == 0) {
+        runChildProcess(log_file, log_head, argv, old);
+    }
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    return pid;
 }
 
 #endif
@@ -161,27 +197,34 @@ void Process::run(const string &cmd, string log_file) {
     fclose(fp);
 #else
 
-#if (defined(__linux) || defined(__linux__))
-    _process_stack = malloc(STACK_SIZE);
-    auto args = std::make_pair(cmd, log_file);
-    _pid = clone(reinterpret_cast<int (*)(void *)>(&cloneFunc), (char *)_process_stack + STACK_SIZE, CLONE_FS | SIGCHLD, (void *)(&args));
-    if (_pid == -1) {
-        WarnL << "clone process failed:" << get_uv_errmsg();
-        free(_process_stack);
-        _process_stack = nullptr;
-        throw std::runtime_error(StrPrinter << "clone child process failed, cmd: " << cmd << ",err:" << get_uv_errmsg());
+    // 子进程不能分配内存，所以先准备好参数、日志目录和日志开头(pid之后的内容)
+    // The child process can not allocate memory, so prepare the arguments, the log directory and the beginning of the log (after the pid)
+    auto result = parse_shell_like(cmd);
+    auto argv = make_argv(result.args);
+    _StrPrinter log_head;
+    log_head << ",cmd=" << cmd << " #####\r\n";
+    if (result.ok) {
+        auto argc = 0u;
+        log_head << "\r\n#### args #####\r\n";
+        for (auto &arg : argv) {
+            log_head << "arg[" << argc++ << "]: " << (arg ? arg : "null") << "\r\n";
+        }
+        log_head << "\r\n#### process log #####\r\n";
+    } else {
+        log_head << "parse cmd line failed: " << result.error_msg << ", pos: " << result.error_pos;
     }
-#else
-    _pid = fork();
+    string child_log;
+    if (!log_file.empty()) {
+        File::create_path(log_file, 0777);
+        child_log = log_file + ".";
+        // 为子进程pid预留空间
+        // Reserve space for the pid of the child process
+        child_log.append(16, '\0');
+    }
+    _pid = startChildProcess(child_log.empty() ? nullptr : &child_log[0], log_head.data(), result.ok ? (char *const *)argv.data() : nullptr);
     if (_pid == -1) {
         throw std::runtime_error(StrPrinter << "fork child process failed, cmd: " << cmd << ",err:" << get_uv_errmsg());
     }
-    if (_pid == 0) {
-        // 子进程  [AUTO-TRANSLATED:3f793797]
-        // Child process.
-        exit(runChildProcess(cmd, log_file));
-    }
-#endif
     if (log_file.empty()) {
         // 未指定子进程日志文件时，重定向至/dev/null  [AUTO-TRANSLATED:dd0c9853]
         // Redirect child process logs to /dev/null if no log file is specified.
@@ -355,11 +398,6 @@ void Process::kill(int max_delay, bool force) {
     if (_handle) {
         CloseHandle(_handle);
         _handle = nullptr;
-    }
-#elif ((defined(__linux) || defined(__linux__)))
-    if (_process_stack) {
-        free(_process_stack);
-        _process_stack = nullptr;
     }
 #endif
 }
