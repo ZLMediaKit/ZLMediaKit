@@ -60,6 +60,7 @@ set(GATING_TESTS
   test_rtp_encoder_safety
   test_rtmp_play_stream_index
   test_mp4_send_rtp_tail
+  test_rtp_server_start_failure
   test_rtp_session_bounds
   test_rtp_reassembly_bounds
   test_session_media_info
