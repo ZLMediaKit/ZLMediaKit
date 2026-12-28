@@ -19,6 +19,7 @@
 #include <tchar.h>
 #endif // _WIN32
 
+#include <atomic>
 #include <functional>
 #include <unordered_map>
 #include <regex>
@@ -383,6 +384,10 @@ static inline void addHttpListener(){
 // Pull stream proxy list
 static ServiceController<PlayerProxy> s_player_proxy;
 
+// 是否正在退出，此时不再添加拉流代理
+// Whether it is exiting, no pull stream proxy is added any more then
+static std::atomic<bool> s_exiting { false };
+
 // 推流代理器列表  [AUTO-TRANSLATED:539a1bcf]
 // Push stream proxy list
 static ServiceController<PusherProxy> s_pusher_proxy;
@@ -662,6 +667,10 @@ void addStreamProxy(const MediaTuple &tuple, const string &url, int retry_count,
                     const ProtocolOption &option, float timeout_sec, const mINI &args,
                     const function<void(const SockException &ex, const string &key)> &cb) {
     auto key = tuple.shortUrl();
+    if (s_exiting) {
+        cb(SockException(Err_other, "The server is exiting"), key);
+        return;
+    }
     if (s_player_proxy.find(key)) {
         // 已经在拉流了  [AUTO-TRANSLATED:e06c57d7]
         // Already pulling stream
@@ -851,6 +860,7 @@ template void check_secret<std::string>(toolkit::SockInfo &, mediakit::HttpSessi
  * [AUTO-TRANSLATED:62e68c43]
  */
 void installWebApi() {
+    s_exiting = false;
     addHttpListener();
 
     // 获取线程负载  [AUTO-TRANSLATED:3b0ece5c]
@@ -968,9 +978,9 @@ void installWebApi() {
             // Try to exit normally
             ::kill(getpid(), SIGINT);
 
-            // 3秒后强制退出  [AUTO-TRANSLATED:fdc82920]
-            // Force exit after 3 seconds
-            EventPollerPool::Instance().getPoller()->doDelayTask(3000,[](){
+            // 8秒后强制退出，必须大于正常退出的等待时间(main.cpp中的kMaxExitWaitMS，加上之后休眠的1秒)
+            // Force exit after 8 seconds, it must be longer than the wait of the normal exit (kMaxExitWaitMS in main.cpp, plus 1 second of sleep)
+            EventPollerPool::Instance().getPoller()->doDelayTask(8000,[](){
                 exit(0);
                 return 0;
             });
@@ -2780,6 +2790,9 @@ void installWebApi() {
 }
 
 void unInstallWebApi(){
+    // 清空代理会触发拉流失败回调，回源功能会因此尝试从下一个源站拉流，所以先禁止添加
+    // Clearing the proxies triggers the callbacks of failure, and pulling from the origin then tries the next origin, so forbid adding first
+    s_exiting = true;
     s_player_proxy.clear();
     s_ffmpeg_src.clear();
     s_pusher_proxy.clear();
