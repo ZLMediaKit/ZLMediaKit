@@ -34,7 +34,9 @@ static bool isEhome(const char *data, size_t len){
     if (len < 4) {
         return false;
     }
-    if ((data[0] == 0x01) && (data[1] == 0x00) && (data[2] >= 0x01)) {
+    // char是否有符号取决于平台；第3个字节大于0x7F时是长度为256的rtp，其首字节至少为0x80
+    // Whether char is signed depends on the platform; if the third byte is greater than 0x7F, it is an rtp of 256 bytes, whose first byte is at least 0x80
+    if ((data[0] == 0x01) && (data[1] == 0x00) && ((int8_t)data[2] >= 0x01)) {
         return true;
     }
     return false;
@@ -99,11 +101,9 @@ const char *RtpSplitter::onSearchPacketTail_l(const char *data, size_t len) {
 
 void RtpSplitter::resetHeaderFormat(bool interleaved) {
     _is_rtsp_interleaved = interleaved;
-    if (_is_ehome) {
-        // 之后的包可能仍带ehome私有头
-        // The following packets may still have the ehome private header
-        _check_ehome_count = kCheckEhomeCount;
-    }
+    // 之后的包可能仍带ehome私有头
+    // The following packets may still have the ehome private header
+    _check_ehome_count = kCheckEhomeCount;
 }
 
 }//namespace mediakit

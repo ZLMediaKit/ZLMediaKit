@@ -471,6 +471,30 @@ void testRecoverLengthLikeInterleaved() {
     expect(session->received == expected, "large packets with the 2-byte header should be received after recovery");
 }
 
+// 2字节包头的流，开始与恢复后的包长恰为256字节时，不得误判为ehome。char有符号的平台上旧代码也能通过，需加-funsigned-char编译才能重现
+// If the packets of a stream with the 2-byte header have exactly 256 bytes at the beginning and after the recovery, it must not be misjudged as ehome.
+// The old code also passes if char is signed, it only fails if it is compiled with -funsigned-char
+void testLengthLikeEhome() {
+    auto session = make_shared<RecoverySession>();
+    vector<string> expected;
+    for (uint16_t seq = 0; seq < 400; ++seq) {
+        if (seq == 200) {
+            session->feed(makeBadFrame(seq));
+            session->received.clear();
+            expected.clear();
+            continue;
+        }
+        auto rtp = makeRtp(seq, false);
+        rtp.resize(256);
+        rtp[12] = seq % 2 ? '\r' : 'A';
+        session->feed(makeFrame(kTwoBytes, rtp, false));
+        expected.emplace_back(rtp);
+        if (seq == 199 || seq == 399) {
+            expect(session->received == expected, "packets of 256 bytes should not be misjudged as ehome");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -494,6 +518,7 @@ int main() {
             testRecoverAgain(framing);
         }
         testRecoverLengthLikeInterleaved();
+        testLengthLikeEhome();
         cout << "RtpSession bounds regression tests passed" << endl;
         return 0;
     } catch (const exception &ex) {
