@@ -30,7 +30,7 @@ ssize_t RtpSplitter::onRecvHeader(const char *data,size_t len){
     return 0;
 }
 
-static bool isEhome(const char *data, size_t len){
+bool RtpSplitter::isEhome(const char *data, size_t len) {
     if (len < 4) {
         return false;
     }

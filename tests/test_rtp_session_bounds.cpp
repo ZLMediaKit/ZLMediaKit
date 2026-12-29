@@ -10,17 +10,18 @@
 
 // RtpSession tcp上下文恢复的回归用例
 // 1) searchRtp：伪匹配位于缓冲区前部、数据不足时，返回值必须在缓冲区内，且不会读取缓冲区之外的数据(曾为堆前置越界读 CWE-125)；
-//    只有相邻的两个rtp吻合时才能恢复，无用的数据必须丢弃。
+//    只有连续的三个包以相同格式的包头相接时才能恢复，无用的数据必须丢弃。
 // 2) 真实 RtpSession 状态机：搜索得到的丢弃段比分包偏移量(2/4/260)更短时，长度不得下溢，且后续正常 rtp 必须能继续收到；
 //    恢复后再次错位也必须能恢复。覆盖2字节、4字节('$')和ehome的包头，以及不同的tcp分段。
-// 3) 残留数据恰好像rtp、首包的包头也损坏、尚无ssrc或流对象、长时间无法恢复时，不得误判ssrc，也不得缓存过多数据。
+// 3) 残留数据恰好像rtp、首包被截断或包头也损坏、夹杂rtcp或其他ssrc、尚无ssrc或流对象、长时间无法恢复时，不得误判包头格式与ssrc，也不得缓存过多数据。
 // Regression tests for the recovery of the tcp context in RtpSession
 // 1) searchRtp: if there is a bogus match near the head of the buffer or not enough data, the returned position must be inside the buffer, and no data outside of
-//    it may be read (it used to be a heap out-of-bounds read, CWE-125). It only recovers if two adjacent rtp packets match, and useless data must be discarded.
+//    it may be read (it used to be a heap out-of-bounds read, CWE-125). It only recovers if three packets follow each other with the same header format, and useless data must
+//    be discarded.
 // 2) A real RtpSession: a discarded segment shorter than the framing offset (2/4/260) must not underflow the length, later packets must still be received, and
 //    the session must recover again when the context is lost a second time. They cover the 2-byte, 4-byte ('$') and ehome headers and different tcp segments.
-// 3) If the residual data looks like rtp, the header of the first packet is damaged as well, there is no ssrc or process yet, or it can not be recovered for a
-//    long time, the ssrc must not be misjudged, and not too much data may be cached.
+// 3) If the residual data looks like rtp, the first packet is cut off or its header is damaged as well, there are rtcp packets or another ssrc, there is no ssrc or
+//    process yet, or it can not be recovered for a long time, the header format and the ssrc must not be misjudged, and not too much data may be cached.
 
 #include <algorithm>
 #include <cstdint>
@@ -106,59 +107,85 @@ void testSearchTwoBytes() {
     }
     expect(!search(head).found, "matches whose length field is before the buffer must be rejected");
 
+    // 帧长 2 + 30 = 32
+    // The size of a frame is 2 + 30 = 32
     for (uint32_t ssrc : { kSSRC, 0u }) {
-        vector<char> buf(5 + 32 * 2, 0);
-        writeFramedRtp(buf, 5, kSSRC);
-        writeFramedRtp(buf, 5 + 32, kSSRC); // 帧长 2 + 30 = 32
+        vector<char> buf(5 + 32 * 3, 0);
+        for (int i = 0; i < 3; ++i) {
+            writeFramedRtp(buf, 5 + 32 * i, kSSRC);
+        }
         auto ret = search(buf, 0, SIZE_MAX, ssrc);
         expect(ret.found && !ret.interleaved && ret.offset == 5, "it should recover from the first packet");
-        ret = search(buf, 5, SIZE_MAX, ssrc);
+        // 第三个包的rtp头到达后就可以恢复，在此之前等待更多数据，且必须保留第一个包
+        // It can recover as soon as the rtp header of the third packet has arrived, before that it waits for more data and has to keep the first packet
+        ret = search(buf, 5, 5 + 64 + 14, ssrc);
         expect(ret.found && ret.offset == 0, "it should recover at the beginning of the buffer");
-        // 第二个rtp头不完整时，等待更多数据，且必须保留第一个
-        // If the second rtp header is not complete, wait for more data and keep the first one
-        for (size_t end = 5 + 14; end < 5 + 32 + 14; ++end) {
+        for (size_t end = 5 + 14; end < 5 + 64 + 14; ++end) {
             ret = search(buf, 0, end, ssrc);
-            expect(!ret.found && ret.offset <= 5 && ret.offset >= 3, "it should wait for the second packet and keep the first one");
+            expect(!ret.found && ret.offset <= 5 && ret.offset >= 3, "it should wait for the third packet and keep the first one");
         }
     }
 
     // 首包的负载恰好像另一个rtp，两者都需等待更多数据时，必须保留首包
     // If the payload of the first packet looks like another rtp, and both of them need more data, the first packet must be kept
-    vector<char> nested(2 * (2 + 300), 0);
-    writeFramedRtp(nested, 0, kSSRC, 300);
+    vector<char> nested(3 * (2 + 300), 0);
+    for (int i = 0; i < 3; ++i) {
+        writeFramedRtp(nested, 302 * i, kSSRC, 300);
+    }
     writeFramedRtp(nested, 100, kSSRC, 100);
-    writeFramedRtp(nested, 302, kSSRC, 300);
     auto waiting = search(nested, 0, 150);
     expect(!waiting.found && waiting.offset == 0, "it should keep the first position which can not be judged yet");
     expect(search(nested).found && search(nested).offset == 0, "it should recover from the first packet");
 
-    // ssrc不同、长度不吻合、长度超过 rtpMaxSize 时不是恢复点
-    // It is not a recovery point if the ssrc is different, the length does not match, or the length is greater than rtpMaxSize
-    vector<char> buf(32 * 2, 0);
-    writeFramedRtp(buf, 0, kSSRC);
-    writeFramedRtp(buf, 32, kSSRC + 1);
-    expect(!search(buf).found && !search(buf, 0, SIZE_MAX, 0).found, "two packets with different ssrcs must be rejected");
-    expect(!search(buf, 0, SIZE_MAX, kSSRC + 2).found, "packets with another ssrc must be rejected");
-    writeFramedRtp(buf, 32, kSSRC);
-    writeFramedRtp(buf, 0, kSSRC, 29);
-    expect(!search(buf).found, "a wrong length must be rejected");
-    // 首包的长度字段小于rtp头，其后恰好是另一个rtp头
-    // The length of the first packet is less than the rtp header, and another rtp header happens to follow it
-    writeFramedRtp(buf, 0, kSSRC, 10);
-    writeFramedRtp(buf, 12, kSSRC);
-    writeU32BE(buf, 10, kSSRC);
-    expect(!search(buf, 0, 12 + 14).found, "a length less than the rtp header must be rejected");
-    for (size_t damaged : { 0, 32 }) {
-        buf.assign(32 * 2, 0);
-        writeFramedRtp(buf, 0, kSSRC);
-        writeFramedRtp(buf, 32, kSSRC);
-        expect(search(buf).found, "two adjacent packets should be found");
-        buf[damaged + 2] = 0;
-        expect(!search(buf).found, "both packets must have a valid rtp header");
+    // 三个包中须有两个是相同ssrc的rtp，另一个可以是其他ssrc的rtp或rtcp
+    // Two of the three packets must be rtp packets with the same ssrc, the other one may be an rtp packet with another ssrc or an rtcp packet
+    vector<char> buf(32 * 3, 0);
+    auto reset = [&](uint32_t ssrc0, uint32_t ssrc1, uint32_t ssrc2) {
+        fill(buf.begin(), buf.end(), 0);
+        writeFramedRtp(buf, 0, ssrc0);
+        writeFramedRtp(buf, 32, ssrc1);
+        writeFramedRtp(buf, 64, ssrc2);
+    };
+    for (size_t other : { 32, 64 }) {
+        for (int payload_type : { 97, 200 }) {
+            reset(kSSRC, kSSRC, kSSRC);
+            writeU32BE(buf, other + 10, kSSRC + 1);
+            buf[other + 3] = (char)payload_type;
+            for (uint32_t ssrc : { kSSRC, 0u }) {
+                auto ret = search(buf, 0, SIZE_MAX, ssrc);
+                expect(ret.found && ret.offset == 0, "one of the following packets may be rtcp or have another ssrc");
+            }
+        }
     }
-    vector<char> large(2 * (2 + 11 * 1024), 0);
-    writeFramedRtp(large, 0, kSSRC, 11 * 1024);
-    writeFramedRtp(large, 2 + 11 * 1024, kSSRC, 11 * 1024);
+    reset(kSSRC, kSSRC + 1, kSSRC + 1);
+    expect(!search(buf).found && !search(buf, 0, SIZE_MAX, 0).found, "three packets without another one of the same ssrc must be rejected");
+    reset(kSSRC, kSSRC, kSSRC);
+    expect(!search(buf, 0, SIZE_MAX, kSSRC + 2).found, "packets with another ssrc must be rejected");
+
+    // rtp头无效、长度不吻合、长度小于rtp头、长度超过 rtpMaxSize 时不是恢复点
+    // It is not a recovery point if an rtp header is invalid, or a length does not match, is less than the rtp header or greater than rtpMaxSize
+    for (size_t damaged : { 0, 32, 64 }) {
+        reset(kSSRC, kSSRC, kSSRC);
+        buf[damaged + 2] = 0;
+        expect(!search(buf).found, "all packets must have a valid rtp header");
+    }
+    for (size_t damaged : { 0, 32 }) {
+        reset(kSSRC, kSSRC, kSSRC);
+        buf[damaged + 1] = 29;
+        expect(!search(buf).found, "a wrong length must be rejected");
+    }
+    // 首包的长度小于rtp头，其ssrc的后两个字节同时是下一个包的长度字段
+    // The length of the first packet is less than the rtp header, the last two bytes of its ssrc are the length field of the next packet as well
+    constexpr uint32_t kOverlapped = 0x1122001e;
+    reset(0, 0, 0);
+    writeFramedRtp(buf, 0, kOverlapped, 10);
+    writeFramedRtp(buf, 12, kOverlapped);
+    writeFramedRtp(buf, 44, kOverlapped);
+    expect(!search(buf, 0, 44 + 14, kOverlapped).found, "a length less than the rtp header must be rejected");
+    vector<char> large(3 * (2 + 11 * 1024), 0);
+    for (int i = 0; i < 3; ++i) {
+        writeFramedRtp(large, i * (2 + 11 * 1024), kSSRC, 11 * 1024);
+    }
     auto ret = search(large, 0, 1000);
     expect(!ret.found && ret.offset == 1000 - 15, "it must not wait for a packet greater than rtpMaxSize");
     expect(!search(large).found, "a packet greater than rtpMaxSize must be rejected");
@@ -169,36 +196,51 @@ void testSearchTwoBytes() {
 void testSearchInterleaved() {
     for (size_t private_header : { 0, 256 }) {
         const size_t kFrame = private_header + 4 + 30;
-        vector<char> buf(5 + kFrame * 2, 0);
-        for (size_t offset : { 5 + private_header, 5 + kFrame + private_header }) {
-            buf[offset] = '$';
-            writeFramedRtp(buf, offset + 2, kSSRC);
+        vector<char> buf(5 + kFrame * 4, 0);
+        // 各包的'$'的位置
+        // The position of '$' of each packet
+        vector<size_t> begins;
+        for (int i = 0; i < 4; ++i) {
+            begins.emplace_back(5 + kFrame * i + private_header);
+            buf[begins[i]] = '$';
+            writeFramedRtp(buf, begins[i] + 2, kSSRC);
+            if (private_header) {
+                buf[begins[i] - private_header] = 1;
+                buf[begins[i] - private_header + 2] = 1;
+            }
         }
-        const ssize_t first = 5 + private_header, second = first + kFrame;
+        const size_t first = begins[0], second = begins[1], third_header_end = begins[2] + 4 + 12;
         auto ret = search(buf);
-        expect(ret.found && ret.interleaved && ret.offset == first, "it should recover from '$'");
-        ret = search(buf, first);
+        expect(ret.found && ret.interleaved && ret.offset == (ssize_t)first, "it should recover from '$'");
+        ret = search(buf, first, third_header_end);
         expect(ret.found && ret.interleaved && ret.offset == 0, "it should recover at '$' at the beginning of the buffer");
+        // 数据不够时，保留'$'和通道号
+        // Keep '$' and the channel if there is not enough data
+        for (size_t end : { first + 4 + 12, second + 4 + 12, third_header_end - 1 }) {
+            ret = search(buf, 0, end);
+            expect(!ret.found && ret.offset == (ssize_t)first, "it should keep '$' of the first packet");
+        }
         // 首包的'$'和通道号已不在缓冲区内，从第二个包恢复
         // '$' and the channel of the first packet are no longer in the buffer, recover from the second one
         for (size_t begin : { first + 1, first + 2 }) {
             ret = search(buf, begin);
-            expect(ret.found && ret.interleaved && ret.offset == second - (ssize_t)begin, "it should recover from the next '$'");
+            expect(ret.found && ret.interleaved && ret.offset == (ssize_t)(second - begin), "it should recover from the next '$'");
         }
-        // 数据不够时，保留'$'和通道号
-        // Keep '$' and the channel if there is not enough data
-        ret = search(buf, 0, first + 4 + 12);
-        expect(!ret.found && ret.offset == first, "it should keep '$' of the first packet");
-        // 首包的'$'损坏，从第二个包恢复
-        // '$' of the first packet is damaged, recover from the second one
-        buf[first] = 0;
-        ret = search(buf);
-        expect(ret.found && ret.interleaved && ret.offset == second, "it should recover from the second packet if '$' of the first one is damaged");
-        // 间隔恰好相等但不是'$'，不是rtp
-        // The interval happens to be equal, but it is not '$', so it is not rtp
-        buf[first] = '$';
-        buf[second] = 0;
-        expect(!search(buf).found, "'$' of the second packet should be checked");
+        // 首包的'$'损坏，从第二个包恢复；其他包的'$'损坏时，没有连续的三个包
+        // '$' of the first packet is damaged, recover from the second one. If '$' of another packet is damaged, there are no three packets in a row
+        for (int i = 0; i < 3; ++i) {
+            buf[begins[i]] = 0;
+            ret = search(buf);
+            expect(i ? !ret.found : (ret.found && ret.interleaved && ret.offset == (ssize_t)second), "'$' of each packet should be checked");
+            buf[begins[i]] = '$';
+        }
+        // 间隔与ehome私有头相同，但分包时不会将其识别为私有头
+        // The distance is the same as with the ehome private header, but the splitter would not recognize it
+        for (int i = 1; private_header && i < 3; ++i) {
+            buf[begins[i] - private_header] = 0;
+            expect(!search(buf, 0, third_header_end).found, "the ehome private header should be checked");
+            buf[begins[i] - private_header] = 1;
+        }
     }
 }
 
@@ -388,9 +430,9 @@ void testRecoverAgain(Framing framing) {
     }
 }
 
-// 2字节的长度字段以'$'(0x24)开头时，恢复后不得误判为4字节头
-// If the 2-byte length field begins with '$' (0x24), it must not be misjudged as the 4-byte header after the recovery
-void testRecoverLengthLikeInterleaved() {
+// 2字节的长度字段以'$'(0x24)开头，或负载全是'$'时，恢复后不得误判为4字节头
+// If the 2-byte length field begins with '$' (0x24), or the payload consists of '$', it must not be misjudged as the 4-byte header after the recovery
+void testRecoverLikeInterleaved(size_t rtp_size, char payload) {
     auto session = make_shared<RecoverySession>();
     uint16_t seq = 0;
     session->feed(makeFrame(kTwoBytes, makeRtp(seq++, false), false));
@@ -398,12 +440,12 @@ void testRecoverLengthLikeInterleaved() {
     session->received.clear();
     vector<string> expected;
     for (int i = 0; i < 3; ++i) {
-        auto rtp = makeRtp(seq++, false);
-        rtp.resize(('$' << 8) + 100, 'A');
+        auto rtp = makeRtp(seq++, false).substr(0, 12);
+        rtp.resize(rtp_size, payload);
         session->feed(makeFrame(kTwoBytes, rtp, false));
         expected.emplace_back(rtp);
     }
-    expect(session->received == expected, "large packets with the 2-byte header should be received after recovery");
+    expect(session->received == expected, "packets with the 2-byte header should be received after recovery, size=" + to_string(rtp_size));
 }
 
 // 损坏的原因: 负载长度非法，或包长超过 rtpMaxSize(此时ssrc可能尚未知)
@@ -468,6 +510,70 @@ void testRecoverFirstPacket(Framing framing, bool has_process, bool known_ssrc, 
     expect(session->received == expected, name + ": all packets with an intact header should be received, received: " + to_string(session->received.size()));
 }
 
+// 首包的包头完好但末尾被截断：其长度之后可能恰好落在后面某个包上，不得因此误判包头格式。之后的包必须全部收到
+// The header of the first packet is intact, but its end is cut off: its length may happen to end before one of the later packets, and the header format must not be
+// misjudged from this. All packets after it must be received
+void testRecoverTruncated(Framing framing) {
+    for (size_t cut = 1;; ++cut) {
+        auto session = make_shared<RecoverySession>();
+        session->feed(makeDamagedFrame(framing, 0, true));
+        auto frame = makeFrame(framing, makeRtp(1, false), false);
+        if (cut >= frame.size()) {
+            return;
+        }
+        session->feed(frame.substr(0, frame.size() - cut));
+        vector<string> expected;
+        for (uint16_t seq = 2; seq < 12; ++seq) {
+            expected.emplace_back(makeRtp(seq, false));
+            session->feed(makeFrame(framing, expected.back(), false));
+        }
+        expect(session->received == expected, "framing=" + to_string(framing) + " cut=" + to_string(cut)
+                   + ": all packets after the one cut off should be received, received: " + to_string(session->received.size()));
+    }
+}
+
+// 各rtp之间都夹杂rtcp或其他ssrc的rtp
+// There is an rtcp packet or an rtp packet with another ssrc between all rtp packets
+void testRecoverMixed(Framing framing, int payload_type, int rtp_count) {
+    auto name = "framing=" + to_string(framing) + " payload_type=" + to_string(payload_type) + " rtp_count=" + to_string(rtp_count);
+    auto session = make_shared<RecoverySession>();
+    vector<string> expected;
+    for (uint16_t seq = 0; seq < 20; ++seq) {
+        expected.emplace_back(makeRtp(seq, false));
+        session->feed(makeFrame(framing, expected.back(), seq == 0));
+        if (seq % rtp_count == 0) {
+            auto other = makeRtp(seq, false).substr(0, 28);
+            other[1] = (char)payload_type;
+            other[11] = 0;
+            session->feed(makeFrame(framing, other, false));
+        }
+        if (seq == 5) {
+            session->feed(makeBadFrame(seq));
+            session->feed("residual data");
+        }
+    }
+    // 损坏的包也计入收到的包，它的包头是完好的
+    // The damaged packet counts as received as well, its header is intact
+    expected.insert(expected.begin() + 6, makeBadFrame(5).substr(2));
+    expect(session->received == expected, name + ": all packets should be received, received: " + to_string(session->received.size()));
+}
+
+// 第三个包的rtp头一到达，前两个包就必须交付，不能等到之后再收到数据
+// The first two packets must be delivered as soon as the rtp header of the third one has arrived, without waiting for any further data
+void testRecoverDelivery(Framing framing, size_t residual) {
+    auto name = "framing=" + to_string(framing) + " residual=" + to_string(residual);
+    auto session = make_shared<RecoverySession>();
+    session->feed(makeDamagedFrame(framing, 0, true));
+    session->feed(string(residual, '\0'));
+    vector<string> expected { makeRtp(1, false), makeRtp(2, false) };
+    auto third = makeFrame(framing, makeRtp(3, false), false);
+    third.resize(third.size() - makeRtp(3, false).size() - (framing == kEhomeFirst || framing == kEhomeEach) + 12);
+    session->feed(makeFrame(framing, expected[0], false) + makeFrame(framing, expected[1], false) + third.substr(0, third.size() - 1));
+    expect(session->received.empty(), name + ": it should wait for the rtp header of the third packet");
+    session->feed(third.substr(third.size() - 1));
+    expect(session->received == expected, name + ": the packets should be delivered at once, received: " + to_string(session->received.size()));
+}
+
 // 长时间无法恢复时，缓存必须有上限；之后仍能恢复，即使包头被拆分到多次接收
 // If it can not be recovered for a long time, the cached data must be limited; it can still be recovered later, even if the headers are split
 void testRecoverAfterGarbage(Framing framing, bool known_ssrc) {
@@ -485,9 +591,9 @@ void testRecoverAfterGarbage(Framing framing, bool known_ssrc) {
         session->feed(garbage);
         max_cached = (std::max)(max_cached, session->cachedSize());
     }
-    // 最多保留一个最大的rtp与下一个rtp的包头
-    // At most the largest rtp and the header of the next one are kept
-    expect(max_cached <= 10 * 1024 + 300, name + ": too much data is cached: " + to_string(max_cached));
+    // 最多保留两个最大的rtp与第三个的包头，包头可能带ehome私有头
+    // At most two of the largest rtp packets and the header of the third one are kept, the headers may include the ehome private header
+    expect(max_cached <= 2 * (10 * 1024 + 260) + 16, name + ": too much data is cached: " + to_string(max_cached));
     if (known_ssrc) {
         expect(max_cached <= 15, name + ": data without the ssrc should not be kept: " + to_string(max_cached));
     }
@@ -541,6 +647,15 @@ int main() {
         testRecoverAfterShortDiscard();
         for (auto framing : { kTwoBytes, kFourBytes, kEhomeFirst, kEhomeEach }) {
             testRecoverAgain(framing);
+            testRecoverTruncated(framing);
+            for (size_t residual : { 0, 5 }) {
+                testRecoverDelivery(framing, residual);
+            }
+            for (int payload_type : { 97, 200 }) {
+                for (int rtp_count : { 1, 2 }) {
+                    testRecoverMixed(framing, payload_type, rtp_count);
+                }
+            }
             for (bool known_ssrc : { false, true }) {
                 for (size_t stuffing = 0; stuffing < 8; ++stuffing) {
                     testRecoverFromPs(framing, known_ssrc, stuffing);
@@ -554,7 +669,11 @@ int main() {
                 testRecoverAfterGarbage(framing, known_ssrc);
             }
         }
-        testRecoverLengthLikeInterleaved();
+        for (size_t rtp_size : { 300, ('$' << 8) + 100 }) {
+            for (char payload : { 'A', '$' }) {
+                testRecoverLikeInterleaved(rtp_size, payload);
+            }
+        }
         testLengthLikeEhome();
         cout << "RtpSession bounds regression tests passed" << endl;
         return 0;

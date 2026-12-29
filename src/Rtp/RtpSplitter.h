@@ -44,6 +44,10 @@ protected:
      */
     void resetHeaderFormat(bool interleaved);
 
+    // 是否为ehome私有头
+    // Whether it is the ehome private header
+    static bool isEhome(const char *data, size_t len);
+
 protected:
     // ehome私有头的长度，其后是4字节的rtp头
     // The length of the ehome private header, which is followed by the 4-byte rtp header

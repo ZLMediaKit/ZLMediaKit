@@ -145,36 +145,23 @@ ssize_t RtpSession::onRecvHeader(const char *data, size_t len) {
     }
     // 搜索上下文期间，这一段是待丢弃的残余数据，不是完整的rtp包，不能按包解析
     // While searching for the context, this segment is residual data to be discarded, not a complete rtp packet
-    if (_search_rtp_finished) {
-        // 下个包开始就是正确的rtp包了  [AUTO-TRANSLATED:a73a3a61]
-        // The next packet is the correct rtp packet
-        _search_rtp_finished = false;
-        _search_rtp = false;
-    }
     return 0;
 }
 
 const char *RtpSession::onSearchPacketTail(const char *data, size_t len) {
-    if (!_search_rtp) {
-        // tcp上下文正常，不用搜索  [AUTO-TRANSLATED:cab86669]
-        // Tcp context is normal, no need to search
-        return RtpSplitter::onSearchPacketTail(data, len);
-    }
-    bool found = false, interleaved = false;
-    auto rtp_ptr = searchRtp(data, len, _ssrc, found, interleaved);
-    if (!found) {
-        // 返回位置之前的数据会被丢弃
-        // The data before the returned position will be discarded
-        return rtp_ptr;
-    }
-    InfoP(this) << "tcp上下文恢复成功, ssrc:" << _ssrc;
-    resetHeaderFormat(interleaved);
-    if (rtp_ptr == data) {
+    if (_search_rtp) {
+        bool found = false, interleaved = false;
+        auto rtp_ptr = searchRtp(data, len, _ssrc, found, interleaved);
+        if (!found || rtp_ptr != data) {
+            // 返回位置之前的数据会被丢弃，然后从该位置再次搜索
+            // The data before the returned position will be discarded, then the search goes on from this position
+            return rtp_ptr;
+        }
+        InfoP(this) << "tcp上下文恢复成功, ssrc:" << _ssrc;
         _search_rtp = false;
-        return RtpSplitter::onSearchPacketTail(data, len);
+        resetHeaderFormat(interleaved);
     }
-    _search_rtp_finished = true;
-    return rtp_ptr;
+    return RtpSplitter::onSearchPacketTail(data, len);
 }
 
 const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, bool &found, bool &interleaved) {
@@ -184,6 +171,12 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
     static constexpr size_t kLengthSize = 2;
     static constexpr size_t kInterleavedSize = 2;
     static constexpr size_t kHeaderSize = RtpPacket::kRtpHeaderSize;
+    // 首个rtp之后必须以相同格式的包头相接的包数。只检查一个包不能确定包头格式：
+    // 首个rtp的末尾被截断时，它的长度可能恰好落在后面某个包之前，看似另一种格式；而再下一个包的位置由后者自身的长度决定，与格式不符
+    // The number of packets which must follow the first rtp with the same header format. The format can not be determined from a single one: if the end of the
+    // first rtp is cut off, its length may happen to end before one of the later packets, which looks like another format. The position of the packet after that
+    // one is given by its own length, and does not match this format
+    static constexpr int kFollowingCount = 2;
 
     found = false;
     // 首个因数据不够而无法判断的位置
@@ -191,36 +184,48 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
     size_t pending = len;
     size_t pos = 0;
     for (; pos + kLengthSize + kHeaderSize <= len; ++pos) {
-        size_t rtp_len = (uint8_t)data[pos] << 8 | (uint8_t)data[pos + 1];
-        auto rtp_pos = pos + kLengthSize;
+        auto rtp = data + pos + kLengthSize;
         uint32_t rtp_ssrc = 0;
-        if (rtp_len < kHeaderSize || rtp_len > 1024 * rtpMaxSize || !isRtp(data + rtp_pos, kHeaderSize)
-            || !getSSRC(data + rtp_pos, kHeaderSize, rtp_ssrc) || (ssrc && rtp_ssrc != ssrc)) {
+        if (!isRtp(rtp, kHeaderSize) || !getSSRC(rtp, kHeaderSize, rtp_ssrc) || (ssrc && rtp_ssrc != ssrc)) {
             continue;
         }
-        // 该长度之后必须是相同ssrc的rtp。两者之间为2字节的长度字段，或以'$'开头的4字节，后者之前可能还有ehome私有头
-        // An rtp with the same ssrc must follow after this length. Between them is the 2-byte length field, or 4 bytes beginning with '$', which may follow
-        // the ehome private header
-        for (size_t header_size : { kLengthSize, kInterleavedSize + kLengthSize, kEhomeHeaderSize + kInterleavedSize + kLengthSize }) {
-            auto next_pos = rtp_pos + rtp_len + header_size;
-            if (next_pos + kHeaderSize > len) {
-                pending = (std::min)(pending, pos);
+        // 长度字段之前的数据：没有，或'$'和通道号，后者之前可能还有ehome私有头
+        // The data before the length field: nothing, or '$' and the channel, which may follow the ehome private header
+        for (size_t prefix_size : { (size_t)0, kInterleavedSize, kEhomeHeaderSize + kInterleavedSize }) {
+            interleaved = prefix_size != 0;
+            if (interleaved && (pos < kInterleavedSize || data[pos - kInterleavedSize] != '$')) {
                 break;
             }
-            interleaved = header_size != kLengthSize;
-            auto next_begin = next_pos - kLengthSize - (interleaved ? kInterleavedSize : 0);
-            uint32_t next_ssrc = 0;
-            if (!isRtp(data + next_pos, kHeaderSize) || !getSSRC(data + next_pos, kHeaderSize, next_ssrc) || next_ssrc != rtp_ssrc
-                || (interleaved && data[next_begin] != '$')) {
-                continue;
+            auto cur = pos;
+            int following = 0;
+            bool same_ssrc = false;
+            for (; following < kFollowingCount; ++following) {
+                size_t rtp_len = (uint8_t)data[cur] << 8 | (uint8_t)data[cur + 1];
+                if (rtp_len < kHeaderSize || rtp_len > 1024 * rtpMaxSize) {
+                    break;
+                }
+                cur += kLengthSize + rtp_len + prefix_size;
+                if (cur + kLengthSize + kHeaderSize > len) {
+                    pending = (std::min)(pending, pos);
+                    break;
+                }
+                auto next_rtp = data + cur + kLengthSize;
+                // 也可能是rtcp，两者的版本号位置相同
+                // It may be rtcp as well, the version is at the same position in both of them
+                if ((uint8_t)next_rtp[0] >> 6 != RtpPacket::kRtpVersion || (interleaved && data[cur - kInterleavedSize] != '$')
+                    || (prefix_size > kInterleavedSize && !isEhome(data + cur - prefix_size, prefix_size))) {
+                    break;
+                }
+                uint32_t next_ssrc = 0;
+                getSSRC(next_rtp, kHeaderSize, next_ssrc);
+                same_ssrc = same_ssrc || next_ssrc == rtp_ssrc;
             }
-            found = true;
-            if (!interleaved) {
-                return data + pos;
+            // 其中一个可以是rtcp或其他ssrc的rtp
+            // One of them may be rtcp or rtp with another ssrc
+            if (following == kFollowingCount && same_ssrc) {
+                found = true;
+                return data + pos - (interleaved ? kInterleavedSize : 0);
             }
-            // 首个rtp的'$'已损坏或不在缓冲区内时，从第二个rtp恢复
-            // If '$' of the first rtp is damaged or not in the buffer, recover from the second one
-            return data + (pos >= kInterleavedSize && data[pos - kInterleavedSize] == '$' ? pos - kInterleavedSize : next_begin);
         }
     }
     // 之前的位置都已排除，不必保留，避免重复扫描；'$'和通道号可能在其之前，需要保留

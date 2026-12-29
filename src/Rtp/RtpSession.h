@@ -46,12 +46,13 @@ protected:
     ssize_t onRecvHeader(const char *data, size_t len) override;
     const char *onSearchPacketTail(const char *data, size_t len) override;
     /**
-     * 在错位的tcp数据中搜索相邻的两个rtp，两者的长度、包头格式与ssrc必须吻合
+     * 在错位的tcp数据中搜索rtp，其后的两个包必须依长度以相同格式的包头相接，且至少一个的ssrc相同
      * @param ssrc 已知的ssrc，0则不限
      * @param found 是否找到
      * @param interleaved 恢复点是否为4字节的rtp头，仅在找到时有效
      * @return 找到时为恢复点，否则之前的数据不会再用到；一定在data与data+len之间
-     * Search for two adjacent rtp packets in the tcp data whose context is lost, their length, header format and ssrc must match
+     * Search for an rtp packet in the tcp data whose context is lost. Two packets must follow according to the lengths, with the same header format, and at least
+     * one of them must have the same ssrc
      * @param ssrc The known ssrc, any ssrc if it is 0
      * @param found Whether they are found
      * @param interleaved Whether the recovery point is a 4-byte rtp header, only valid if they are found
@@ -62,7 +63,6 @@ protected:
 private:
     bool _is_udp = false;
     bool _search_rtp = false;
-    bool _search_rtp_finished = false;
     bool _emit_detach = false;
     int _only_track = 0;
     uint32_t _ssrc = 0;
