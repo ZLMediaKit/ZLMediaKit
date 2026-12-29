@@ -66,6 +66,7 @@ set(GATING_TESTS
   test_mp4_vod_concurrent
   test_rtsp_play_track
   test_session_media_info
+  test_rtp_server_c_api
   test_srt_caller_port
   test_srt_crypto_bounds
   test_sortor
@@ -81,6 +82,13 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
   if(NOT PCAP_FOUND)
     # message(WARNING "PCAP 未找到")
     if("${TEST_EXE_NAME}" MATCHES "test_rtp_pcap")
+      continue()
+    endif()
+  endif()
+
+  if(NOT TARGET mk_api)
+    # C API 未开启时跳过调用 C API 的用例
+    if("${TEST_EXE_NAME}" MATCHES "test_rtp_server_c_api")
       continue()
     endif()
   endif()
@@ -111,7 +119,9 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
     SET_PROPERTY(TARGET ${TEST_EXE_NAME} PROPERTY FOLDER "test")
   endif()
 
-  if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+  if("${TEST_EXE_NAME}" MATCHES "test_rtp_server_c_api")
+    target_link_libraries(${TEST_EXE_NAME} mk_api)
+  elseif(CMAKE_SYSTEM_NAME MATCHES "Linux")
 
     target_link_libraries(${TEST_EXE_NAME} -Wl,--start-group ${MK_LINK_LIBRARIES} -Wl,--end-group)
   else()
