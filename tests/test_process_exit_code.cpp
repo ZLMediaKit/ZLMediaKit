@@ -127,6 +127,15 @@ int main() {
     check("exit with error", runShell(process, "exit 3"), 3);
     process.wait(true);
     check("wait again", process.exit_code(), 3);
+    {
+        // 子进程已被回收时不能再等待，否则会回收其他对象的子进程
+        // It must not wait any more after its child process is reaped, otherwise it reaps the ones of other objects
+        Process other;
+        other.run("/bin/sh -c 'exit 6'", "");
+        process.wait(true);
+        other.wait(true);
+        check("child process of another object", other.exit_code(), 6);
+    }
     check("killed by SIGTERM", runShell(process, "kill -TERM $$"), 128 + SIGTERM);
     check("killed by SIGKILL", runShell(process, "kill -KILL $$"), 128 + SIGKILL);
 

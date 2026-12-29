@@ -246,7 +246,12 @@ static bool s_wait(pid_t pid, void *handle, int *exit_code_ptr, bool block) {
     return false;
 #else
     int status = 0;
-    pid_t p = waitpid(pid, &status, block ? 0 : WNOHANG);
+    pid_t p;
+    do {
+        // 被信号打断时重试，此时不代表子进程已经退出
+        // Try again if it is interrupted by a signal, which does not mean that the child process has exited
+        p = waitpid(pid, &status, block ? 0 : WNOHANG);
+    } while (p < 0 && errno == EINTR);
     // 被信号杀死时不能当作正常退出，与shell一致返回128+信号值
     // It is not a normal exit if the process is killed by a signal, return 128 + signal number as shell does
     int exit_code = WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
@@ -254,11 +259,6 @@ static bool s_wait(pid_t pid, void *handle, int *exit_code_ptr, bool block) {
         *exit_code_ptr = exit_code;
     }
     if (p < 0) {
-        if (errno == EINTR) {
-            // 被信号打断，不代表子进程已经退出
-            // Interrupted by a signal, which does not mean that the child process has exited
-            return s_wait(pid, handle, exit_code_ptr, block);
-        }
         WarnL << "waitpid failed, pid=" << pid << ", err=" << get_uv_errmsg();
         return false;
     }

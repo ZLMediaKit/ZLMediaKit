@@ -495,8 +495,17 @@ void FFmpegSnap::makeSnap(bool async, const string &play_url, const string &save
 
         std::shared_ptr<Process> process = std::make_shared<Process>();
         auto log_file = ffmpeg_log.empty() ? ffmpeg_log : File::absolutePath("", ffmpeg_log);
-        process->run(cmd, log_file);
+        try {
+            process->run(cmd, log_file);
+        } catch (std::exception &ex) {
+            // 启动子进程失败时也必须执行回调，否则api调用者得不到回复
+            // The callback must also be called if the child process can not be started, otherwise the caller of the api never gets a response
+            WarnL << ex.what();
+            cb(false, ex.what());
+            return;
+        }
 
+        string err;
         // 等待FFmpeg进程退出  [AUTO-TRANSLATED:0a179187]
         // Wait for the FFmpeg process to exit
         // 只能在本线程操作process，如果子进程被其他线程回收，可能获取不到退出代码，其pid也可能已经属于其他进程
@@ -510,6 +519,7 @@ void FFmpegSnap::makeSnap(bool async, const string &play_url, const string &save
                 // The FFmpeg process is still running, close it if it times out. The callback must be called after it exits, otherwise it
                 // may still write the picture
                 process->kill(2000, true);
+                err = "make snap timeout\r\n";
                 break;
             }
             usleep(5 * 1000);
@@ -517,6 +527,6 @@ void FFmpegSnap::makeSnap(bool async, const string &play_url, const string &save
         // 执行回调函数  [AUTO-TRANSLATED:7309a900]
         // Execute the callback function
         bool success = process->exit_code() == 0 && File::fileSize(save_path);
-        cb(success, success ? "" : loadSnapLog(process->log_file()));
+        cb(success, success ? "" : err + loadSnapLog(process->log_file()));
     });
 }

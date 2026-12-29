@@ -53,6 +53,9 @@ static int s_stale_count = 0;
 // If it is greater than 0, the first sleep lasts until the child process exits, and this time (ms) has passed since the snapshot is started
 static uint64_t s_sleep_until = 0;
 static Ticker s_ticker;
+// 模拟启动子进程失败
+// Simulate that a child process can not be started
+static bool s_fork_fail = false;
 
 static void recordThread() {
     lock_guard<mutex> lock(s_mtx);
@@ -90,11 +93,24 @@ static void hookUsleep(int us) {
     usleep(us);
 }
 
+static bool forkFail() {
+    errno = EAGAIN;
+    return s_fork_fail;
+}
+
+// 各系统启动子进程的函数不同；vfork不能在其他函数中调用，所以直接用宏替换
+// The function that starts a child process depends on the system. vfork must not be called in another function, so use macros directly
+#define fork() (forkFail() ? -1 : fork())
+#define vfork() (forkFail() ? -1 : vfork())
+#define clone(...) (forkFail() ? -1 : clone(__VA_ARGS__))
 #define kill hookKill
 #define waitpid hookWaitpid
 #define usleep hookUsleep
 #include "../server/Process.cpp"
 #include "../server/FFmpegSource.cpp"
+#undef fork
+#undef vfork
+#undef clone
 #undef kill
 #undef waitpid
 #undef usleep
@@ -152,7 +168,7 @@ static Result makeSnap(const string &script, const string &path, float timeout_s
     EXPECT(ret.called == 1);
     EXPECT(ret.reaped);
     lock_guard<mutex> lock(s_mtx);
-    EXPECT(s_threads.size() == 1);
+    EXPECT(s_threads.size() == (s_fork_fail ? 0u : 1u));
     EXPECT(s_stale_count == 0);
     return ret;
 }
@@ -193,12 +209,20 @@ static void runTests() {
     // If the child process ignores it, it is closed by force after 2 seconds
     result = makeSnap("trap \"\" TERM; echo half > $1; exec sleep 60", path, 1);
     EXPECT(!result.success && result.elapsed_ms >= 3000 && result.elapsed_ms < 10000);
+    EXPECT(result.message == "make snap timeout\r\n");
 
     // 等待后台线程的时间也计入超时
     // The time waiting for the work thread is included in the timeout
     WorkThreadPool::Instance().getPoller()->async([]() { usleep(900 * 1000); }, false);
     result = makeSnap("exec sleep 60", path, 1);
     EXPECT(!result.success && result.elapsed_ms < 1800);
+
+    // 启动子进程失败时也要执行回调
+    // The callback is also called if the child process can not be started
+    s_fork_fail = true;
+    result = makeSnap("exit 0", path, 60);
+    s_fork_fail = false;
+    EXPECT(!result.success && !result.message.empty() && result.elapsed_ms < 5000);
 
     // 没有日志文件时，没有失败的原因
     // The reason of the failure is not available without a log file
@@ -211,7 +235,7 @@ static void runTests() {
     result = makeSnap("echo reason >&2; exit 1", path, 60);
     EXPECT(!result.success && start_with(result.message, "\r\n#### pid=") && end_with(result.message, "\nreason\n"));
     result = makeSnap("echo reason; exec sleep 60", path, 1);
-    EXPECT(!result.success && end_with(result.message, "\nreason\n"));
+    EXPECT(!result.success && start_with(result.message, "make snap timeout\r\n\r\n#### pid=") && end_with(result.message, "\nreason\n"));
     result = makeSnap("printf \"old\\r\\n#### pid=1,cmd=new\"; exit 1", path, 60);
     EXPECT(result.message == "\r\n#### pid=1,cmd=new");
     EXPECT(makeSnap("echo picture > $1; echo log", path, 60).message.empty());
@@ -220,6 +244,13 @@ static void runTests() {
     // Only the end of a large log is available
     result = makeSnap("head -c 1000000 /dev/zero | tr \"\\0\" a; echo reason; exit 1", path, 60);
     EXPECT(result.message.size() == 64 * 1024 && end_with(result.message, "areason\n"));
+
+    // 日志文件无法打开，因为其目录是一个文件
+    // The log file can not be opened, because its directory is a file
+    mINI::Instance()[FFmpeg::kLog] = path + ".term/ffmpeg.log";
+    NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
+    result = makeSnap("exit 1", path, 60);
+    EXPECT(!result.success && result.message.empty());
 
     File::delete_file(dir);
 }
