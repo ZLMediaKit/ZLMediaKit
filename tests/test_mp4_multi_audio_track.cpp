@@ -10,10 +10,12 @@
 
 // MP4点播多音轨回归用例
 // 覆盖: 同一文件的多个音轨互不混淆；多个文件的track_id不同时仍能互相对应；
-//       某个音轨没有数据或很晚才有数据时仍能正常点播；track数超过TS封装器上限时不影响其他track。
+//       某个音轨没有数据或很晚才有数据时仍能正常点播；track数超过TS封装器上限时不影响其他track；
+//       文件中未指定声道数时使用默认值。
 // Regression tests for MP4 VOD with multiple audio tracks: the audio tracks of one file are not mixed up, the tracks of
 // several files still match when their track_id differ, an audio track without data or with late data does not break the playback,
-// and exceeding the track limit of the TS muxer keeps other tracks working.
+// exceeding the track limit of the TS muxer keeps other tracks working, and the default value is used if the channel count is not specified in the
+// file.
 
 #include <algorithm>
 #include <functional>
@@ -165,6 +167,31 @@ void makeSparseMP4(const string &path, const string &names, int frames, const ve
                 mp4_writer_write(writer.get(), ids[i], data.data(), data.size(), dts, dts, names[i] != kVideo || n == begin ? MOV_AV_FLAG_KEYFREAME : 0);
             }
         }
+    }
+}
+
+// 音频参数应与文件一致，未指定声道数时使用默认值
+// The audio parameters should be the same as the file, the default value is used if the channel count is not specified
+void testAudioParams(const string &dir) {
+    static constexpr int kSampleRate = 24000;
+    // 文件中的声道数，以及期望的声道数
+    // The channel count in the file and the expected one
+    for (auto &pr : vector<pair<int, int>> { { 2, 2 }, { 1, 1 }, { 0, 1 } }) {
+        {
+            auto file = std::make_shared<MP4FileDisk>();
+            file->openFile((dir + "params.mp4").data(), "wb+");
+            auto writer = file->createWriter(0, false);
+            auto id = mp4_writer_add_audio(writer.get(), MOV_OBJECT_MP3, pr.first, 16 * pr.second, kSampleRate, nullptr, 0);
+            string data(160, 'a');
+            mp4_writer_write(writer.get(), id, data.data(), data.size(), 0, 0, MOV_AV_FLAG_KEYFREAME);
+        }
+        MP4Demuxer demuxer;
+        demuxer.openMP4(dir + "params.mp4");
+        auto tracks = demuxer.getTracks(false);
+        expect(tracks.size() == 1, "there should be one track, got: " + to_string(tracks.size()));
+        auto audio = dynamic_pointer_cast<AudioTrack>(tracks[0]);
+        expect(audio && audio->getAudioSampleRate() == kSampleRate && audio->getAudioChannel() == pr.second && audio->getAudioSampleBit() == 16,
+               "unexpected audio parameters, channel count in the file: " + to_string(pr.first));
     }
 }
 
@@ -363,6 +390,7 @@ int main() {
     mINI::Instance()[General::kWaitAudioTrackDataMS] = 10 * 1000;
     try {
         testDemuxer(work_dir);
+        testAudioParams(work_dir);
         testSparseTrack(work_dir);
         testProbeFrames(work_dir);
         testMuxerLimit();

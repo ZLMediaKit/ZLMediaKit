@@ -85,7 +85,9 @@ void MP4Demuxer::onVideoTrack(uint32_t track, uint8_t object, int width, int hei
 }
 
 void MP4Demuxer::onAudioTrack(uint32_t track, uint8_t object, int channel_count, int bit_per_sample, int sample_rate, const void *extra, size_t bytes) {
-    auto audio = Factory::getTrackByCodecId(getCodecByMovId(object), sample_rate, channel_count, bit_per_sample / channel_count);
+    // 文件中未指定声道数时，按单声道处理，与AudioTrackImp::getAudioChannel一致
+    // If the channel count is not specified in the file, it is treated as mono, the same as AudioTrackImp::getAudioChannel
+    auto audio = Factory::getTrackByCodecId(getCodecByMovId(object), sample_rate, channel_count, bit_per_sample / std::max<int>(channel_count, 1));
     if (!audio) {
         return;
     }
