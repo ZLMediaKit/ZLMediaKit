@@ -171,11 +171,12 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
             return;
         }
 
-        assert(!_push_src);
         auto src = MediaSource::find(RTMP_SCHEMA, media_info.vhost, media_info.app, media_info.stream);
-        auto push_failed = (bool)src;
+        // 一个连接只能推一个流
+        // Only one stream can be published by a connection
+        auto push_failed = _push_src || src;
 
-        while (src) {
+        while (src && !_push_src) {
             //尝试断连后继续推流
             auto rtmp_src = dynamic_pointer_cast<RtmpMediaSourceImp>(src);
             if (!rtmp_src) {
@@ -198,7 +199,7 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
                         "code", "NetStream.Publish.BadName",
                         "description", "Already publishing.",
                         "clientid", "0" });
-            shutdown(SockException(Err_shutdown, StrPrinter << "Already publishing:" << err));
+            shutdown(SockException(Err_shutdown, StrPrinter << "Already publishing:" << media_info.shortUrl()));
             return;
         }
 

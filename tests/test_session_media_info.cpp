@@ -101,6 +101,19 @@ public:
         cb(result);
     }
 
+    // 与WebHook一致，在会话所属线程返回成功，如果抛出异常则再返回一次失败
+    // The same as WebHook, returns success in the thread of the session, and returns again with an error if an exception is thrown
+    void finishAsWebHook(const EventPoller::Ptr &poller, const string &name) {
+        poller->sync([&]() {
+            auto cb = _pending[name].second;
+            try {
+                finish(name);
+            } catch (exception &ex) {
+                cb(ex.what());
+            }
+        });
+    }
+
 private:
     void add(const string &name, const MediaInfo &info, function<void(const string &)> cb) {
         lock_guard<mutex> lck(_mtx);
@@ -148,7 +161,7 @@ public:
         _data.append(buf->data(), buf->size());
     }
     void onConnect(const SockException &err) override { _connected = !err; }
-    void onError(const SockException &) override {}
+    void onError(const SockException &) override { _connected = false; }
     bool connected() const { return _connected; }
     bool received(const string &str) {
         lock_guard<mutex> lck(_mtx);
@@ -175,6 +188,15 @@ public:
     void checkRtspResponse(int cseq, const string &expected) {
         expect(waitFor([&]() { return !rtspResponse(cseq).empty(); }, 3000), "no response of CSeq " + to_string(cseq));
         expect(rtspResponse(cseq).find(expected) != string::npos, "unexpected response of CSeq " + to_string(cseq));
+    }
+
+    // 最后一个请求被拒绝，只回复一次就断开连接
+    // The last request is refused, and the connection is closed after exactly one response
+    void checkRefused(int cseq) {
+        checkRtspResponse(cseq, "406 Not Acceptable");
+        expect(waitFor([&]() { return !connected(); }), "not disconnected by the server");
+        lock_guard<mutex> lck(_mtx);
+        expect(_data.find("RTSP/1.0 406") == _data.rfind("RTSP/1.0 "), "replied twice");
     }
 
 private:
@@ -219,20 +241,19 @@ public:
         expect(waitFor([&]() { return _connected.load(); }), "no response of the connect command");
     }
 
+    // 连接被服务器断开后，检查收到的所有onStatus
+    // Checks all the received onStatus after being disconnected by the server
+    void checkAllStatus(const string &expected) {
+        expect(waitFor([&]() { return _closed.load(); }), "not disconnected by the server");
+        expect(allStatus() == expected, "\"" + expected + "\" expected, but got " + allStatus());
+    }
+
     // 检查某个请求收到的onStatus
     // Checks the onStatus received by a request
     void checkStatus(int id, const string &code, const string &details = "") {
         auto str = to_string(id) + " " + to_string(id) + " " + code + " " + details;
-        auto got = [&]() {
-            lock_guard<mutex> lck(_mtx);
-            string ret;
-            for (auto &status : _status) {
-                ret += "[" + status + "]";
-            }
-            return ret;
-        };
-        auto ok = waitFor([&]() { return got().find("[" + str + "]") != string::npos; }, 3000);
-        expect(ok, "\"" + str + "\" expected, but got " + got());
+        auto ok = waitFor([&]() { return allStatus().find("[" + str + "]") != string::npos; }, 3000);
+        expect(ok, "\"" + str + "\" expected, but got " + allStatus());
     }
 
 protected:
@@ -241,7 +262,7 @@ protected:
             startClientSession([this]() { _handshaked = true; });
         }
     }
-    void onError(const SockException &) override {}
+    void onError(const SockException &) override { _closed = true; }
     void onRecv(const Buffer::Ptr &buf) override { onParseRtmp(buf->data(), buf->size()); }
     void onSendRawData(Buffer::Ptr buffer) override { TcpClient::send(std::move(buffer)); }
     void onRtmpChunk(RtmpPacket::Ptr packet) override {
@@ -266,6 +287,15 @@ protected:
     }
 
 private:
+    string allStatus() {
+        lock_guard<mutex> lck(_mtx);
+        string ret;
+        for (auto &status : _status) {
+            ret += "[" + status + "]";
+        }
+        return ret;
+    }
+
     void sendCommand(const AMFEncoder &enc, int stream_index) {
         getPoller()->sync([&]() { sendRtmp(MSG_CMD, stream_index, enc.data(), 0, CHUNK_CLIENT_REQUEST_BEFORE); });
     }
@@ -274,6 +304,7 @@ private:
     mutex _mtx;
     atomic<bool> _handshaked { false };
     atomic<bool> _connected { false };
+    atomic<bool> _closed { false };
     vector<string> _status;
 };
 
@@ -403,13 +434,13 @@ void testRtmpPublish(const EventPoller::Ptr &poller) {
     });
 }
 
-string makeAnnounce(const string &stream, int cseq, bool have_video = false) {
+string makeAnnounce(const string &stream, int cseq, bool have_video = false, const string &suffix = ".sdp", const string &schema = "rtsp") {
     string sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
                  "m=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000/1\r\na=control:streamid=0\r\n";
     if (have_video) {
         sdp += "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:streamid=1\r\n";
     }
-    return "ANNOUNCE rtsp://127.0.0.1/live/" + stream + ".sdp RTSP/1.0\r\nCSeq: " + to_string(cseq)
+    return "ANNOUNCE " + schema + "://127.0.0.1/live/" + stream + suffix + " RTSP/1.0\r\nCSeq: " + to_string(cseq)
         + "\r\nContent-Type: application/sdp\r\nContent-Length: " + to_string(sdp.size()) + "\r\n\r\n" + sdp;
 }
 
@@ -542,6 +573,22 @@ void testRtspPublishMulticast(const EventPoller::Ptr &poller) {
         client = nullptr;
         server = nullptr;
     });
+}
+
+// 用于调用受保护的regist
+// Used to call the protected regist
+class SourceRegister : public MediaSource {
+public:
+    static void call(MediaSource &src) { (src.*(&SourceRegister::regist))(); }
+};
+
+// 推流者已断开，可以被其他推流者接管的流
+// A stream whose publisher is disconnected, and which can be taken over by another publisher
+template <typename SourceType>
+shared_ptr<SourceType> makeIdleSource(const string &stream) {
+    auto ret = make_shared<SourceType>(MediaTuple(DEFAULT_VHOST, "live", stream));
+    SourceRegister::call(*ret);
+    return ret;
 }
 
 // 每个用例使用新的服务器，某个用例失败不影响其他用例
@@ -679,6 +726,23 @@ void testRtmpPlayOthers(const EventPoller::Ptr &poller) {
         server.reports.check("play live/play_a");
     });
 
+    // play2重新播放正在播放的流，而不是最近请求的流
+    // play2 plays the stream being played again, instead of the latest requested one
+    runCase("rtmp play2, another stream is waiting for the authentication", [&]() {
+        Server server(poller);
+        auto client = RawRtmpClient::create(poller, server.port());
+        play(server, client, 10, "play_a");
+        server.events.finish("play_a");
+        client->checkStatus(10, "NetStream.Play.Start", "play_a");
+        play(server, client, 11, "play_b");
+        client->sendStream("play2", 12, "");
+        server.events.wait("play_a");
+        server.events.finish("play_a");
+        client->checkStatus(12, "NetStream.Play.Start", "play_a");
+        client = nullptr;
+        server.reports.check("play live/play_a");
+    });
+
     // app、参数不能沿用上一个请求的
     // The app and params of the previous request can not be used
     runCase("rtmp play, app and params of the previous request", [&]() {
@@ -771,6 +835,35 @@ void testRtmpPublishOthers(const EventPoller::Ptr &poller) {
         server.reports.check("play live/play_b");
     });
 
+    // 一个rtmp连接只能推一个流，不管另一个流是否存在、是否有人在推
+    // Only one stream can be published by a rtmp connection, no matter whether the other one exists or is being published
+    for (string stream : { "push_a", "push_b", "push_idle" }) {
+        runCase("rtmp publish, already publishing, publish " + stream, [&]() {
+            Server server(poller);
+            auto idle = makeIdleSource<RtmpMediaSourceImp>("push_idle");
+            auto client = RawRtmpClient::create(poller, server.port());
+            publish(server, client, 10, "push_a");
+            server.events.finish("push_a");
+            client->checkStatus(10, "NetStream.Publish.Start");
+            publish(server, client, 11, stream);
+            server.events.finishAsWebHook(poller, stream);
+            client->checkAllStatus("[10 10 NetStream.Publish.Start ][11 11 NetStream.Publish.BadName ]");
+            server.reports.check("publish live/push_a");
+        });
+    }
+
+    runCase("rtmp publish, take over an idle stream", [&]() {
+        Server server(poller);
+        auto idle = makeIdleSource<RtmpMediaSourceImp>("push_taken");
+        auto client = RawRtmpClient::create(poller, server.port());
+        publish(server, client, 10, "push_taken");
+        server.events.finish("push_taken");
+        client->checkStatus(10, "NetStream.Publish.Start");
+        expect(!idle->getOwnership(), "not taken over");
+        client = nullptr;
+        server.reports.check("publish live/push_taken");
+    });
+
     // 还没有开始推流时，使用最近请求的流
     // The latest requested stream is used before anything is published
     runCase("rtmp publish, authentication failed", [&]() {
@@ -811,6 +904,87 @@ void testRtspPublishOthers(const EventPoller::Ptr &poller) {
         client->checkRtspResponse(2, "200 OK");
         announce(server, client, 3, "push_b");
         setupTracks(poller, client, "push_a.sdp", 4);
+    });
+
+    // 推流的流名、参数取自ANNOUNCE，不能沿用之前请求的
+    // The name and params of the published stream are those of ANNOUNCE, the ones of the previous requests can not be used
+    for (string suffix : { "", ".sdp" }) {
+        runCase("rtsp publish, the url of the previous request, suffix:" + suffix, [&]() {
+            Server server(poller);
+            auto client = connectTo(poller, server.port());
+            sendData(poller, client, makeRequest("OPTIONS", "first?token=1", 1));
+            sendData(poller, client, makeAnnounce("second", 2, true, suffix));
+            auto info = server.events.wait("second");
+            expect(info.params.empty(), "the params are used by another stream");
+            expect(info.full_url == "rtsp://127.0.0.1/live/second", "unexpected url");
+            server.events.finish("second");
+            client->checkRtspResponse(2, "200 OK");
+            setupTracks(poller, client, "second" + suffix, 3);
+            poller->sync([&]() { client = nullptr; });
+            server.reports.check("publish live/second");
+        });
+    }
+
+    runCase("rtsp publish, the params of ANNOUNCE", [&]() {
+        Server server(poller);
+        auto client = connectTo(poller, server.port());
+        sendData(poller, client, makeRequest("OPTIONS", "first?token=1", 1));
+        sendData(poller, client, makeAnnounce("second", 2, true, "?token=2"));
+        expect(server.events.wait("second").params == "token=2", "unexpected params");
+        server.events.finish("second");
+        client->checkRtspResponse(2, "200 OK");
+        setupTracks(poller, client, "second?token=2", 3);
+    });
+
+    // 与url的协议名无关，schema总是rtsp，protocol取决于连接是否加密
+    // Regardless of the scheme of the url, schema is always rtsp, and protocol depends on whether the connection is encrypted
+    runCase("rtsp publish, rtsps url", [&]() {
+        Server server(poller);
+        auto client = connectTo(poller, server.port());
+        sendData(poller, client, makeAnnounce("second", 1, true, ".sdp", "rtsps"));
+        auto info = server.events.wait("second");
+        expect(info.schema == "rtsp" && info.protocol == "rtsp", "unexpected schema or protocol");
+    });
+
+    // 一个rtsp连接只能推一个流，不管另一个流是否存在、是否有人在推
+    // Only one stream can be published by a rtsp connection, no matter whether the other one exists or is being published
+    for (string stream : { "push_a", "push_b", "push_idle" }) {
+        runCase("rtsp publish, already publishing, publish " + stream, [&]() {
+            Server server(poller);
+            auto idle = makeIdleSource<RtspMediaSourceImp>("push_idle");
+            auto client = connectTo(poller, server.port());
+            announce(server, client, 1, "push_a");
+            server.events.finish("push_a");
+            client->checkRtspResponse(1, "200 OK");
+            announce(server, client, 2, stream);
+            server.events.finishAsWebHook(poller, stream);
+            client->checkRefused(2);
+            server.reports.check("publish live/push_a");
+        });
+    }
+
+    runCase("rtsp publish, take over an idle stream", [&]() {
+        Server server(poller);
+        auto idle = makeIdleSource<RtspMediaSourceImp>("push_taken");
+        auto client = connectTo(poller, server.port());
+        announce(server, client, 1, "push_taken");
+        server.events.finish("push_taken");
+        client->checkRtspResponse(1, "200 OK");
+        expect(!idle->getOwnership(), "not taken over");
+        poller->sync([&]() { client = nullptr; });
+        server.reports.check("publish live/push_taken");
+    });
+
+    // 只能回复一次，不能再回复鉴权失败
+    // Only one response is allowed, it can not be followed by an authentication failure
+    runCase("rtsp publish, published by others", [&]() {
+        Server server(poller);
+        auto src = makeIdleSource<RtspMediaSourceImp>("push_busy");
+        auto ownership = src->getOwnership();
+        auto client = connectTo(poller, server.port());
+        announce(server, client, 1, "push_busy");
+        server.events.finishAsWebHook(poller, "push_busy");
+        client->checkRefused(1);
     });
 
     runCase("rtsp publish, disconnected when nothing is started", [&]() {

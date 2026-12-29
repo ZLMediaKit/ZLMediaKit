@@ -214,14 +214,15 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
     }
     _is_pusher = true;
     auto full_url = parser.fullUrl();
-    auto content_base = full_url;
-    auto media_info = _media_info;
     if (end_with(full_url, ".sdp")) {
         //去除.sdp后缀，防止EasyDarwin推流器强制添加.sdp后缀
         full_url = full_url.substr(0, full_url.length() - 4);
-        media_info.parse(full_url);
-        media_info.protocol = overSsl() ? "rtsps" : "rtsp";
     }
+    // 流名、参数以本请求的url为准，不能沿用该连接之前请求的
+    // The stream name and params are those in the url of this request, the ones of the previous requests can not be used
+    MediaInfo media_info(full_url);
+    media_info.schema = RTSP_SCHEMA;
+    media_info.protocol = overSsl() ? "rtsps" : "rtsp";
     updateMediaInfo(media_info);
 
     if (media_info.app.empty() || media_info.stream.empty()) {
@@ -235,7 +236,7 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
     // The request of another stream may be received while waiting for the authentication result, so the media info at the time
     // of the authentication must be used, and the request at that time must be replied
     auto cseq = _cseq;
-    auto onRes = [this, parser, full_url, content_base, media_info, cseq](const string &err, const ProtocolOption &option) {
+    auto onRes = [this, parser, full_url, media_info, cseq](const string &err, const ProtocolOption &option) {
         _cseq = cseq;
         updateMediaInfo(media_info);
         if (!err.empty()) {
@@ -244,11 +245,12 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
             return;
         }
 
-        assert(!_push_src);
         auto src = MediaSource::find(RTSP_SCHEMA, media_info.vhost, media_info.app, media_info.stream);
-        auto push_failed = (bool)src;
+        // 一个连接只能推一个流
+        // Only one stream can be published by a connection
+        auto push_failed = _push_src || src;
 
-        while (src) {
+        while (src && !_push_src) {
             //尝试断连后继续推流
             auto rtsp_src = dynamic_pointer_cast<RtspMediaSourceImp>(src);
             if (!rtsp_src) {
@@ -268,12 +270,14 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
 
         if (push_failed) {
             sendRtspResponse("406 Not Acceptable", { "Content-Type", "text/plain" }, "Already publishing.");
-            string err = StrPrinter << "ANNOUNCE: Already publishing:" << media_info.shortUrl() << endl;
-            throw SockException(Err_shutdown, err);
+            // 不能抛异常，否则WebHook会再次回调，导致重复回复
+            // Do not throw an exception, otherwise WebHook would call back again and the request would be replied twice
+            shutdown(SockException(Err_shutdown, StrPrinter << "ANNOUNCE: Already publishing:" << media_info.shortUrl()));
+            return;
         }
 
         SdpParser sdpParser(parser.content());
-        _content_base = content_base;
+        _content_base = parser.fullUrl();
         _sessionid = makeRandStr(12);
         _sdp_track = sdpParser.getAvailableTrack();
         _duration = sdpParser.getTrack(TrackTitle)->_duration;
