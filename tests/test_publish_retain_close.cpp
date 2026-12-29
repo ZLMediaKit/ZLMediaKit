@@ -13,6 +13,7 @@
 // after the stream is closed in the meantime, the next publishing creates a new stream
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <future>
 #include <iostream>
 #include <map>
@@ -28,6 +29,7 @@
 #include "Pusher/PusherBase.h"
 #include "Rtmp/RtmpSession.h"
 #include "Rtsp/RtspSession.h"
+#include "Thread/semaphore.h"
 #include "Util/NoticeCenter.h"
 #include "Util/logger.h"
 #include "Util/onceToken.h"
@@ -56,6 +58,26 @@ void expect(bool ok, const string &msg) {
     if (!ok) {
         throw runtime_error(msg);
     }
+}
+
+DevChannel::Ptr createDevice(const string &stream, bool all_schemas = false) {
+    ProtocolOption option;
+    option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = false;
+    option.enable_ts = option.enable_fmp4 = all_schemas;
+    auto ret = make_shared<DevChannel>(MediaTuple(DEFAULT_VHOST, "live", stream), 0.0f, option);
+    AudioInfo info;
+    info.codecId = CodecG711A;
+    info.iSampleRate = 8000;
+    info.iChannel = 1;
+    info.iSampleBit = 16;
+    ret->initAudio(info);
+    ret->addTrackCompleted();
+    return ret;
+}
+
+void inputAudio(const DevChannel::Ptr &device, uint64_t stamp) {
+    string data(160, '\0');
+    device->inputFrame(Factory::getFrameFromPtr(CodecG711A, data.data(), data.size(), stamp, stamp));
 }
 
 void waitFor(const function<bool()> &cond, const string &msg) {
@@ -173,6 +195,44 @@ private:
     atomic<bool> _refused { false };
     atomic<bool> _closed { false };
     PusherBase::Ptr _pusher;
+};
+
+// 在写入完所有协议输出、但还没有返回时暂停归属线程，直到resume被调用
+// Pauses the owner thread when it has written to all outputs but not returned yet, until resume is called
+class PauseWriting : public MediaSinkInterface {
+public:
+    bool addTrack(const Track::Ptr &) override { return true; }
+
+    bool inputFrame(const Frame::Ptr &) override {
+        unique_lock<mutex> lck(_mtx);
+        if (_pause) {
+            _poller = EventPoller::getCurrentPoller();
+            _cond.notify_all();
+            _cond.wait_for(lck, chrono::seconds(20), [this]() { return !_pause; });
+        }
+        return true;
+    }
+
+    // 返回正在写入的线程
+    // Returns the thread that is writing
+    EventPoller::Ptr pause() {
+        unique_lock<mutex> lck(_mtx);
+        _pause = true;
+        _cond.wait_for(lck, chrono::seconds(20), [this]() { return _poller != nullptr; });
+        return _poller;
+    }
+
+    void resume() {
+        lock_guard<mutex> lck(_mtx);
+        _pause = false;
+        _cond.notify_all();
+    }
+
+private:
+    bool _pause = false;
+    EventPoller::Ptr _poller;
+    mutex _mtx;
+    condition_variable _cond;
 };
 
 // 直接观看推流产生的原始媒体源
@@ -506,6 +566,193 @@ void testCloseWhenDisconnecting(const string &schema) {
     waitFor([&]() { return viewer.detached(); }, "the viewer of the closed stream is not disconnected");
 }
 
+// 取得归属线程之后、在该线程关流之前，另一个线程的推流端已经接管；不能在新的归属线程写入期间清空输出
+// A publisher in another thread takes over the source after its owner thread is got and before it is closed in that thread; the outputs
+// should not be cleared while the new owner thread is writing
+void testCloseInOldThread(const string &schema) {
+    auto stream = "close_in_old_thread_" + schema;
+    auto writer = make_shared<PauseWriting>();
+    NoticeCenter::Instance().addListener(writer.get(), Broadcast::kBroadcastCreateMuxer, [&](BroadcastCreateMuxerArgs) {
+        if (sender.getMediaTuple().stream == stream) {
+            delegate = writer;
+        }
+    });
+    onceToken token(nullptr, [&]() {
+        writer->resume();
+        NoticeCenter::Instance().delListener(writer.get(), Broadcast::kBroadcastCreateMuxer);
+    });
+    RegistEvents events;
+    Publisher first(schema, stream);
+    auto old_poller = findSource(schema, stream)->getOwnerPoller();
+    first.drop(stream);
+    Publisher second(schema, stream, 1);
+    auto poller = writer->pause();
+    expect(poller && poller != old_poller, "the stream is not taken over by another thread");
+    weak_ptr<MediaSource> output = findSource(TS_SCHEMA, stream);
+    bool closed = false;
+    old_poller->sync([&]() { closed = findSource(schema, stream)->close(true); });
+    expect(closed && sourceCount(stream) == 0, "the stream is still registered after being closed");
+    expect(!output.expired(), "the outputs are cleared while they are being written");
+    writer->resume();
+    waitFor([&]() { return second.closed() && output.expired(); }, "the stream is not closed");
+    expect(events.equal(stream, 1, 1), "unexpected events after closing");
+
+    // 在归属线程关流时，返回前就已经清空
+    // The outputs are cleared before returning if the stream is closed in the owner thread
+    Publisher third(schema, stream);
+    size_t left = 0;
+    findSource(schema, stream)->getOwnerPoller()->sync([&]() {
+        findSource(schema, stream)->close(true);
+        left = sourceCount(stream);
+    });
+    expect(left == 0, "the outputs are not cleared immediately in the owner thread");
+    waitFor([&]() { return events.equal(stream, 2, 2); }, "unexpected events in the end");
+}
+
+// 记录被通知关流的线程
+// Records the thread in which it is told to close
+class CloseListener : public MediaSourceEvent {
+public:
+    bool close(MediaSource &) override {
+        lock_guard<mutex> lck(_mtx);
+        _pollers.emplace_back(EventPoller::getCurrentPoller());
+        return true;
+    }
+
+    vector<EventPoller::Ptr> pollers() {
+        lock_guard<mutex> lck(_mtx);
+        return _pollers;
+    }
+
+private:
+    mutex _mtx;
+    vector<EventPoller::Ptr> _pollers;
+};
+
+// 归属线程繁忙时在其他线程关流：返回前注销所有协议，可以立即创建同名的流；监听者(例如拉流代理会在此时停止播放器)只在归属线程通知一次
+// Close a stream from another thread while its owner thread is busy: all protocols are unregistered before returning, so a stream with the
+// same name can be created immediately; the listener, e.g. a pull proxy stops its player then, is only told once, in the owner thread
+void testCloseFromOtherThread() {
+    string stream = "close_from_other_thread";
+    auto listener = make_shared<CloseListener>();
+    DevChannel::Ptr first, second;
+    onceToken token(nullptr, [&]() {
+        s_poller->sync([&]() { first = nullptr; });
+        s_other_poller->sync([&]() { second = nullptr; });
+    });
+    // 协议在有输出后才会注册，fmp4会先缓存一段数据
+    // A protocol is registered when it has output, and fmp4 caches some data first
+    auto input = [](const DevChannel::Ptr &device) {
+        for (int i = 0; i < 100; ++i) {
+            inputAudio(device, i * 20);
+        }
+    };
+    RegistEvents events;
+    s_poller->sync([&]() {
+        first = createDevice(stream, true);
+        first->setMediaListener(listener);
+        input(first);
+    });
+    waitFor([&]() { return sourceCount(stream) == schemas().size(); }, "not all protocols are registered");
+    vector<MediaSource::Ptr> sources;
+    for (auto &schema : schemas()) {
+        sources.emplace_back(findSource(schema, stream));
+    }
+    expect(sources[0]->getOwnerPoller() == s_poller, "unexpected owner thread");
+
+    semaphore busy, resume;
+    auto src = sources[0];
+    s_poller->async([&busy, &resume, src]() {
+        busy.post();
+        resume.wait();
+        // 归属线程执行关流通知前又关闭同一个流，不会重复通知监听者
+        // The stream is closed again in the owner thread before the listener is told, which does not tell it twice
+        src->close(true);
+    });
+    src = nullptr;
+    busy.wait();
+    string error;
+    try {
+        for (auto &src : sources) {
+            expect(src->close(true), "the stream is not closed");
+        }
+        expect(events.equal(stream, 1, 1), "the stream is still registered after being closed");
+        // 归属线程收到关流通知前写入的数据，不能让旧流重新注册
+        // The data written before the owner thread is told to close the stream should not register the old one again
+        dynamic_pointer_cast<RtmpMediaSource>(sources[0])->setMetaData(AMFValue(AMF_OBJECT));
+        expect(sourceCount(stream) == 0, "the closed stream is registered again");
+        s_other_poller->sync([&]() {
+            second = createDevice(stream, true);
+            input(second);
+        });
+        expect(listener->pollers().empty(), "the listener is told to close in another thread");
+        // 归属线程收到关流通知前流已被替换，仍要通知监听者
+        // The listener is still told if the stream is replaced before the owner thread is told to close it
+        first = nullptr;
+    } catch (exception &ex) {
+        error = ex.what();
+    }
+    resume.post();
+    expect(error.empty(), error);
+
+    weak_ptr<MediaSource> old = sources[0];
+    sources.clear();
+    waitFor([&]() { return old.expired(); }, "the outputs are not cleared");
+    auto pollers = listener->pollers();
+    expect(pollers.size() == 1 && pollers[0] == s_poller, "the listener is not told to close once in the owner thread");
+    expect(sourceCount(stream) == schemas().size() && events.equal(stream, 2, 1), "the new stream is incomplete");
+}
+
+// 原始源(例如拉流代理直接代理的源)析构时，在其注销事件里关流
+// Close the stream in the unregistration event of the original source, e.g. the one of a pull proxy, while it is being destroyed
+void testCloseInUnregistEvent(bool owner_thread) {
+    string stream = string("close_in_unregist_event_") + (owner_thread ? "owner" : "other");
+    auto origin_stream = stream + "_origin";
+    auto listener = make_shared<CloseListener>();
+    DevChannel::Ptr device;
+    MediaSource::Ptr origin;
+    atomic<bool> closed { false };
+    int tag = 0;
+    onceToken token(nullptr, [&]() {
+        NoticeCenter::Instance().delListener(&tag);
+        s_poller->sync([&]() { device = nullptr; });
+    });
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (!bRegist && sender.getMediaTuple().stream == origin_stream) {
+            closed = sender.close(true);
+        }
+    });
+    s_poller->sync([&]() {
+        device = createDevice(stream);
+        device->setMediaListener(listener);
+        for (int i = 0; i < 10; ++i) {
+            inputAudio(device, i * 20);
+        }
+        auto src = make_shared<RtmpMediaSource>(MediaTuple(DEFAULT_VHOST, "live", origin_stream));
+        src->setListener(device);
+        src->setMetaData(AMFValue(AMF_OBJECT));
+        // 收到第一个包时才注册
+        // It is registered when the first packet is received
+        auto packet = RtmpPacket::create();
+        packet->type_id = MSG_AUDIO;
+        packet->buffer.assign("\x72\x55", 2);
+        packet->body_size = packet->buffer.size();
+        src->onWrite(std::move(packet));
+        origin = std::move(src);
+    });
+    expect(findSource(RTMP_SCHEMA, origin_stream) != nullptr && sourceCount(stream) != 0, "the stream is not registered");
+    if (owner_thread) {
+        s_poller->sync([&]() { origin = nullptr; });
+    } else {
+        origin = nullptr;
+    }
+    expect(closed, "the stream is not closed");
+    waitFor([&]() { return !listener->pollers().empty(); }, "the listener is not told to close");
+    s_poller->sync([]() {});
+    auto pollers = listener->pollers();
+    expect(pollers.size() == 1 && pollers[0] == s_poller && sourceCount(stream) == 0, "the stream is not closed completely");
+}
+
 // 保留到期后释放媒体源；如果期间已经关流并重新推流，不影响同名的新流
 // The source is released when the time is up; it does not affect the new stream with the same name if it was closed and published again
 void testExpire(const string &schema, bool close) {
@@ -641,23 +888,13 @@ int main() {
     s_poller = EventPollerPool::Instance().getPoller();
     startServer();
 
-    ProtocolOption option;
-    option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = option.enable_ts = option.enable_fmp4 = false;
     shared_ptr<Timer> timer;
     s_poller->sync([&]() {
-        s_device = make_shared<DevChannel>(MediaTuple(DEFAULT_VHOST, "live", "device"), 0.0f, option);
-        AudioInfo info;
-        info.codecId = CodecG711A;
-        info.iSampleRate = 8000;
-        info.iChannel = 1;
-        info.iSampleBit = 16;
-        s_device->initAudio(info);
-        s_device->addTrackCompleted();
+        s_device = createDevice("device");
         auto stamp = make_shared<uint64_t>(0);
         timer = make_shared<Timer>(0.02f, [stamp]() {
-            string data(160, '\0');
             *stamp += 20;
-            s_device->inputFrame(Factory::getFrameFromPtr(CodecG711A, data.data(), data.size(), *stamp, *stamp));
+            inputAudio(s_device, *stamp);
             return true;
         }, s_poller);
     });
@@ -685,9 +922,14 @@ int main() {
         run(schema + " close before telling", [&]() { testCloseBeforeTelling(schema); });
         run(schema + " close before listening", [&]() { testCloseBeforeListening(schema); });
         run(schema + " close when disconnecting", [&]() { testCloseWhenDisconnecting(schema); });
+        run(schema + " close in old thread", [&]() { testCloseInOldThread(schema); });
         run(schema + " expire", [&]() { testExpire(schema, false); });
         run(schema + " close and expire", [&]() { testExpire(schema, true); });
     }
+
+    run("close from other thread", testCloseFromOtherThread);
+    run("close in unregistration event", []() { testCloseInUnregistEvent(true); });
+    run("close in unregistration event from other thread", []() { testCloseInUnregistEvent(false); });
 
     s_poller->sync([&]() {
         timer = nullptr;

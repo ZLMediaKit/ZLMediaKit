@@ -694,34 +694,67 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
 
 bool MultiMediaSourceMuxer::close(MediaSource &sender) {
     auto src = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
+    // 如果推流端刚取得所有权、还没有设置监听者，它设置后会发现已关流，不会继续推流
+    // If a publisher has just got the ownership and not set the listener yet, it finds that the stream is closed after setting it, and does not
+    // continue publishing
+    if (_closed.exchange(true)) {
+        // 已经关流，不重复通知监听者
+        // It has been closed, do not tell the listener again
+        return true;
+    }
     if (src) {
         // 必须在推流端断开(释放所有权)之前注销，否则重新推流会继续使用这个源，只剩推流自身的协议
         // Unregister it before the publisher is disconnected, which releases the ownership; otherwise the next publisher uses this source
         // again, and only the protocol of the publisher is left
-        // 如果推流端刚取得所有权、还没有设置监听者，它设置后会发现已关流，不会继续推流
-        // If a publisher has just got the ownership and not set the listener yet, it finds that the stream is closed after setting it, and does
-        // not continue publishing
-        _closed = true;
         try {
             src->unregist();
         } catch (std::exception &ex) {
             WarnL << "Exception occurred: " << ex.what();
         }
     }
-    MediaSourceEventInterceptor::close(sender);
-    _rtmp = nullptr;
-    _rtsp = nullptr;
-    _fmp4 = nullptr;
-    _ts = nullptr;
-    _mp4 = nullptr;
-    _hls = nullptr;
-    _hls_fmp4 = nullptr;
+
+    // 监听者和以下对象都在归属线程使用，必须在归属线程关闭和清空；当前线程可能不是归属线程，例如刚被另一个线程的推流端接管
+    // The listener and the following objects are used in the owner thread, so they must be closed and cleared in it; the current thread
+    // may not be the owner thread, e.g. when a publisher in another thread has just taken over
+    auto strong_self = shared_from_this();
+    MediaSource::Ptr strong_sender;
+    try {
+        strong_sender = sender.shared_from_this();
+    } catch (std::bad_weak_ptr &) {
+        // sender正在析构，例如在其注销事件里关流
+        // The sender is being destroyed, e.g. the stream is closed in its unregistration event
+    }
+    auto poller = getOwnerPoller(sender);
+    if (!poller->isCurrentThread()) {
+        // 返回后可能立即创建同名的流，因此先注销所有协议，否则新流会因为协议已存在而注册失败
+        // A stream with the same name may be created right after returning, so unregister all protocols first, otherwise the new stream fails
+        // to register them because they already exist
+        MediaSource::for_each_media([this](const MediaSource::Ptr &media) {
+            try {
+                if (media->getMuxer().get() == this) {
+                    media->unregist();
+                }
+            } catch (std::exception &ex) {
+                WarnL << "Exception occurred: " << ex.what();
+            }
+        }, "", "", _tuple.app, _tuple.stream);
+    }
+    poller->async([strong_self, strong_sender]() {
+        strong_self->MediaSourceEventInterceptor::close(strong_sender ? *strong_sender : MediaSource::NullMediaSource());
+        strong_self->_rtmp = nullptr;
+        strong_self->_rtsp = nullptr;
+        strong_self->_fmp4 = nullptr;
+        strong_self->_ts = nullptr;
+        strong_self->_mp4 = nullptr;
+        strong_self->_hls = nullptr;
+        strong_self->_hls_fmp4 = nullptr;
 #if defined(ENABLE_RTPPROXY)
-    _rtp_sender.clear();
+        strong_self->_rtp_sender.clear();
 #endif // ENABLE_RTPPROXY
-    // 推流端断开后保留的媒体源也要释放，否则观看它的播放器会一直等到保留到期
-    // The source kept after the publisher is disconnected is also released, otherwise its viewers would wait until the time is up
-    setRetainTask(nullptr);
+        // 推流端断开后保留的媒体源也要释放，否则观看它的播放器会一直等到保留到期
+        // The source kept after the publisher is disconnected is also released, otherwise its viewers would wait until the time is up
+        strong_self->setRetainTask(nullptr);
+    });
     return true;
 }
 

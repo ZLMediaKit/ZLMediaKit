@@ -178,12 +178,15 @@ typedef void(API_CALL *on_mk_proxy_player_cb)(void *user_data, int err, const ch
  * 监听MediaSource.close()事件
  * 在选择关闭一个关联的MediaSource时，将会最终触发到该回调
  * 你应该通过该事件调用mk_proxy_player_release函数并且释放其他资源
+ * 该回调在归属线程执行；如果在其他线程调用mk_media_source_close，它返回时该回调可能尚未执行
  * @param ctx 对象指针
  * @param cb 回调指针
  * @param user_data 用户数据指针
  * Listen for MediaSource.close() event
  * When you choose to close an associated MediaSource, it will eventually trigger this callback
  * You should call mk_proxy_player_release function through this event and release other resources
+ * The callback is executed in the owner thread; if mk_media_source_close is called in another thread, the callback may not be executed
+ * yet when it returns
  * @param ctx Object pointer
  * @param cb Callback pointer
  * @param user_data User data pointer

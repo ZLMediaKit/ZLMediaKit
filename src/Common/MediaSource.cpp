@@ -585,8 +585,8 @@ void MediaSource::regist() {
         // Reduce mutex lock critical area
         lock_guard<recursive_mutex> lock(s_media_source_mtx);
         if (isClosed(*this)) {
-            // 推流端收到断开通知前，可能还在另一个线程写入metadata
-            // The publisher may still be writing metadata in another thread before it is told to disconnect
+            // 归属线程收到关流通知前，可能还在写入数据
+            // The owner thread may still be writing data before it is told to close the stream
             return;
         }
         auto &ref = s_media_source_map[_schema][_tuple.vhost][_tuple.app][_tuple.stream];
