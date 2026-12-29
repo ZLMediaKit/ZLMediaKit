@@ -11,13 +11,14 @@
 // MP4点播文件路径限制回归用例
 // 覆盖: 流名用分号串接多个文件时，每个文件都必须限制在该应用的点播目录内；
 //       非法 vhost/app/stream（含 ..、.、\、NUL）必须在打开任何文件前被 MediaTuple::check() 拒绝；
-//       符号链接逃逸、反斜杠路径穿越、越界目录与只读文件点播均按预期处理；
+//       反斜杠路径穿越、越界目录、只读文件点播与管理员在点播目录内创建的符号链接均按预期处理；
 //       目录内的多文件点播、目录点播，以及明确指定文件路径(api加载)的行为保持不变。
 // Regression tests for MP4 VOD path restriction: when a stream name joins several files with
 // semicolons, every one of them must stay inside the VOD directory of the app; invalid tuples
-// (.., ., \, NUL) must be rejected by MediaTuple::check() before opening any file; symlink escapes,
-// backslash traversal, outside directories, and read-only MP4 playback are handled safely while
-// valid multi-file/directory VOD and explicit file paths keep working as before.
+// (.., ., \, NUL) must be rejected by MediaTuple::check() before opening any file; backslash
+// traversal, outside directories, read-only MP4 playback, and administrator-created symlinks
+// inside the VOD directory behave as expected while valid multi-file/directory VOD and explicit
+// file paths keep working as before.
 
 #include <iostream>
 #include <stdexcept>
@@ -183,56 +184,38 @@ void test(const string &work_dir) {
     expect(!openDemuxerDuration(file_a + ";" + record_root + "/../other/c.mp4", record_root), "direct demuxer normalized escape must be rejected");
 
 #if !defined(_WIN32)
-    // 符号链接逃逸校验与只读 MP4 文件可读性
-    const string symlink_outside_file = root + "record/live/escape_file.mp4";
-    const string symlink_outside_dir = root + "record/escape_dir";
-    const string symlink_inner_file = root + "record/inner_link.mp4";
-    const string dir_with_escape_file = root + "record/dir_with_escape";
-    const string nested_escape_file = dir_with_escape_file + "/link.mp4";
-    const string dir_with_escape_subdir = root + "record/dir_with_subdir_escape";
-    const string nested_escape_subdir = dir_with_escape_subdir + "/sub";
-    const string symlink_root = work_dir + "root_link";
+    // 只读 MP4 文件可读性，以及管理员在点播目录内创建符号链接挂载外部录像的兼容性
+    const string symlink_ext_file = root + "record/ext_link.mp4";
+    const string symlink_ext_dir = root + "record/ext_dir";
+    const string dir_with_symlink_subdir = root + "record/dir_with_symlink_subdir";
+    const string nested_ext_subdir = dir_with_symlink_subdir + "/sub";
     const string readonly_file = root + "record/readonly.mp4";
 
-    makeMP4(dir_with_escape_file + "/ok.mp4", 50);
-    makeMP4(dir_with_escape_subdir + "/ok.mp4", 50);
+    makeMP4(dir_with_symlink_subdir + "/ok.mp4", 50);
     makeMP4(readonly_file, 50);
 
-    expect(symlink(outside.c_str(), symlink_outside_file.c_str()) == 0, "create file symlink failed");
-    expect(symlink((work_dir + "outside").c_str(), symlink_outside_dir.c_str()) == 0, "create dir symlink failed");
-    expect(symlink(file_a.c_str(), symlink_inner_file.c_str()) == 0, "create inner symlink failed");
-    expect(symlink(outside.c_str(), nested_escape_file.c_str()) == 0, "create nested file symlink failed");
-    expect(symlink((work_dir + "outside").c_str(), nested_escape_subdir.c_str()) == 0, "create nested dir symlink failed");
-    expect(symlink((work_dir + "root").c_str(), symlink_root.c_str()) == 0, "create root symlink failed");
+    expect(symlink(outside.c_str(), symlink_ext_file.c_str()) == 0, "create file symlink failed");
+    expect(symlink((work_dir + "outside").c_str(), symlink_ext_dir.c_str()) == 0, "create dir symlink failed");
+    expect(symlink((work_dir + "outside").c_str(), nested_ext_subdir.c_str()) == 0, "create nested dir symlink failed");
     expect(chmod(readonly_file.c_str(), 0444) == 0, "chmod readonly mp4 failed");
 
     onceToken cleanup_posix(nullptr, [&]() {
-        unlink(symlink_outside_file.c_str());
-        unlink(symlink_outside_dir.c_str());
-        unlink(symlink_inner_file.c_str());
-        unlink(nested_escape_file.c_str());
-        unlink(nested_escape_subdir.c_str());
-        unlink(symlink_root.c_str());
+        unlink(symlink_ext_file.c_str());
+        unlink(symlink_ext_dir.c_str());
+        unlink(nested_ext_subdir.c_str());
         chmod(readonly_file.c_str(), 0644);
-        mINI::Instance()[Protocol::kMP4SavePath] = work_dir + "root";
     });
 
     // 只读权限的 MP4 文件应可正常以只读模式打开点播
     expect(openDuration("readonly.mp4") == len_a, "read-only mp4 file should be playable");
 
-    // 指向目录外的符号链接（单文件、多文件、目录、目录内嵌套）一律拒绝
-    expect(!openDuration("live/escape_file.mp4"), "file symlink escaping root must be rejected");
-    expect(!openDuration("live/a.mp4;live/escape_file.mp4"), "semicolon file symlink escaping root must be rejected");
-    expect(!openDuration("escape_dir"), "dir symlink escaping root must be rejected");
-    expect(!openDuration("escape_dir/c.mp4"), "file under escaping dir symlink must be rejected");
-    expect(!openDuration("dir_with_escape"), "directory containing escaping file symlink must be rejected");
-    expect(!openDuration("dir_with_subdir_escape"), "directory containing escaping subdir symlink must be rejected");
-
-    // 目录内部的符号链接与 mp4_save_path 自身位于符号链接目录下时仍正常工作
-    expect(openDuration("inner_link.mp4") == len_a, "in-root symlink should remain playable");
-    mINI::Instance()[Protocol::kMP4SavePath] = symlink_root;
-    expect(openDuration("live/a.mp4") == len_a, "symlinked mp4_save_path root should remain playable");
-    expect(!openDuration("live/escape_file.mp4"), "escaping symlink under symlinked root must still be rejected");
+    // 管理员在点播目录内通过符号链接挂载外部录像目录或文件时仍保持兼容可点播
+    expect(openDuration("ext_link.mp4") == len_outside, "admin file symlink inside root should remain playable");
+    expect(openDuration("ext_dir") == len_outside, "admin dir symlink inside root should remain playable");
+    expect(openDuration("ext_dir/c.mp4") == len_outside, "file under admin dir symlink should remain playable");
+    expect(
+        openDuration("dir_with_symlink_subdir") == len_a + len_outside,
+        "directory containing admin subdir symlink should remain playable");
 #endif
 }
 
