@@ -911,6 +911,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         InfoP(this) << "only play selected track: " << getTrackString(_target_play_track);
     }
     size_t rtp_cout = 0;
+    auto cseq = _cseq;
     std::vector<RtspMediaSource::RingDataType> send_rtp_cache;
     _on_send_rtp = [=](const RtspMediaSource::RingDataType &pack, bool is_key) mutable {
         if (!use_gop) {
@@ -969,6 +970,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
             // 直播
             res_header.emplace("Range", "npt=0.00-");
         }
+        _cseq = cseq;
         sendRtspResponse("200 OK", res_header);
         for (auto &cache : send_rtp_cache) {
             sendRtpPacket(cache);

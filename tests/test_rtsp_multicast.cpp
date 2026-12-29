@@ -175,7 +175,12 @@ shared_ptr<Client> setup(const EventPoller::Ptr &poller, uint16_t port, const st
         bool ok = true;
         for (auto &track : tracks) {
             response = client->request("SETUP", url + "/" + track, session + "Transport: " + transport + "\r\n");
-            ok = ok && start_with(response, "RTSP/1.0 200");
+            if (!start_with(response, "RTSP/1.0 200")) {
+                // SETUP失败后，服务器会断开连接
+                // The server closes the connection after a failed SETUP
+                ok = false;
+                break;
+            }
         }
         if (ok) {
             return client;
@@ -244,6 +249,20 @@ int main() {
         check(client->wait(cseq), "url=" + url + "/video;seq=3;rtptime=100800,url=" + url + "/audio;seq=3;rtptime=8960", "npt=0.00-");
         check(client2->wait(cseq2), "url=" + url + "/audio;seq=3;rtptime=8960", "npt=0.00-");
         expect(src.readerCount() == 1, "the reader is not released");
+    });
+
+    // 等待下一个rtp期间收到其他请求，两者的回复都应使用各自的CSeq
+    // Another request is received while waiting for the next rtp packet, each response should have the CSeq of its own request
+    run("cseq", [&](const string &url) {
+        Source src(poller, "cseq", "");
+        src.write(1000, true);
+        string session;
+        auto client = setup(poller, server->getPort(), url, { "video", "audio" }, session);
+        auto cseq = play(*client, url, session, src);
+        expect(!field(client->request("OPTIONS", url), "Public").empty(), "unexpected response of OPTIONS");
+        expect(client->response(cseq).empty(), "replied before the next rtp packet");
+        src.write(1040, false);
+        check(client->wait(cseq), "url=" + url + "/video;seq=1;rtptime=93600,url=" + url + "/audio;seq=1;rtptime=8320", "npt=0.00-");
     });
 
     run("vod", [&](const string &url) {
