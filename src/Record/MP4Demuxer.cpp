@@ -235,6 +235,29 @@ static string ensureTrailingSlash(string path) {
     return path;
 }
 
+#if defined(_WIN32)
+static DWORD queryFinalPathByHandle(HANDLE handle, DWORD flags, string &out) {
+    out.assign(MAX_PATH, '\0');
+    DWORD written = GetFinalPathNameByHandleA(handle, &out[0], static_cast<DWORD>(out.size()), flags);
+    if (written >= out.size()) {
+        // 缓冲区不足时返回值包含末尾 '\0'，按需扩容后重取一次
+        out.resize(static_cast<size_t>(written) + 1, '\0');
+        written = GetFinalPathNameByHandleA(handle, &out[0], static_cast<DWORD>(out.size()), flags);
+    }
+    if (written == 0) {
+        out.clear();
+        return 0;
+    }
+    if (written >= out.size()) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        out.clear();
+        return 0;
+    }
+    out.resize(written);
+    return written;
+}
+#endif
+
 // 解析已存在路径的规范绝对路径（展开符号链接与相对段），仅用于目录边界比对；不存在或失败返回空串
 // Resolve the canonical path of an existing file or directory (expanding symlinks and relative segments)
 // for containment checks; returns an empty string if the path does not exist or resolution fails.
@@ -249,21 +272,23 @@ static string canonicalizeExistingPath(const string &path) {
     if (handle == INVALID_HANDLE_VALUE) {
         return "";
     }
-    // 使用 VOLUME_NAME_NT（不依赖盘符），以兼容无盘符的 NTFS 挂载点与 SMB/UNC 共享
-    // Use VOLUME_NAME_NT (drive-letter-independent) so drive-less NTFS mount points and UNC shares resolve consistently
-    static constexpr DWORD kFinalPathFlags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
-    string resolved(MAX_PATH, '\0');
-    DWORD written = GetFinalPathNameByHandleA(handle, &resolved[0], static_cast<DWORD>(resolved.size()), kFinalPathFlags);
-    if (written >= resolved.size()) {
-        // 缓冲区不足时返回值包含末尾 '\0'，按需扩容后重取一次
-        resolved.resize(static_cast<size_t>(written) + 1, '\0');
-        written = GetFinalPathNameByHandleA(handle, &resolved[0], static_cast<DWORD>(resolved.size()), kFinalPathFlags);
+    // 优先使用 FILE_NAME_NORMALIZED | VOLUME_NAME_NT（不依赖盘符，兼容无盘符 NTFS 挂载点与 SMB/UNC 共享）；
+    // 在 SMB/UNC 上若祖先目录仅具遍历权限导致规范名查询返回拒绝访问，回退到 FILE_NAME_OPENED | VOLUME_NAME_NT
+    // （句柄打开时已由内核解析重解析点/符号链接，仍保持目录边界约束）
+    // Prefer FILE_NAME_NORMALIZED | VOLUME_NAME_NT (drive-letter-independent); fall back to
+    // FILE_NAME_OPENED | VOLUME_NAME_NT when traverse-only SMB ancestors deny normalized queries.
+    string resolved;
+    DWORD written = queryFinalPathByHandle(handle, FILE_NAME_NORMALIZED | VOLUME_NAME_NT, resolved);
+    if (written == 0) {
+        DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED || err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED) {
+            written = queryFinalPathByHandle(handle, FILE_NAME_OPENED | VOLUME_NAME_NT, resolved);
+        }
     }
     CloseHandle(handle);
-    if (written == 0 || written >= resolved.size()) {
+    if (written == 0) {
         return "";
     }
-    resolved.resize(written);
     resolved = normalizePathSeparators(std::move(resolved));
     for (auto &ch : resolved) {
         if (ch >= 'A' && ch <= 'Z') {
