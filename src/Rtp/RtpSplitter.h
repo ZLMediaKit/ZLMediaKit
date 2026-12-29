@@ -36,9 +36,24 @@ protected:
     const char *onSearchPacketTail(const char *data, size_t len) override;
     const char *onSearchPacketTail_l(const char *data, size_t len);
 
+    /**
+     * 上下文错位期间会误判包头的格式，恢复后需要重新设置
+     * @param interleaved 恢复后的首包是否为4字节的rtp头('$' + 通道号 + 2字节长度)
+     * The format of the packet header is misjudged while the context is lost, so it has to be set again after the recovery
+     * @param interleaved Whether the first packet after the recovery has a 4-byte rtp header ('$' + channel + 2 bytes of length)
+     */
+    void resetHeaderFormat(bool interleaved);
+
+protected:
+    // ehome私有头的长度，其后是4字节的rtp头
+    // The length of the ehome private header, which is followed by the 4-byte rtp header
+    static constexpr int kEhomeHeaderSize = 256;
+
 private:
+    static constexpr int kCheckEhomeCount = 3;
+
     bool _is_ehome = false;
-    int _check_ehome_count = 3;
+    int _check_ehome_count = kCheckEhomeCount;
     bool _is_rtsp_interleaved = true;
     size_t _offset = 0;
 };

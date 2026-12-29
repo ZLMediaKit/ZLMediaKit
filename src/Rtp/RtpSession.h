@@ -53,12 +53,14 @@ protected:
     static const char *findPsHeaderFlag(const char *data, ssize_t len, ssize_t min_offset = 2);
     // 搜寻SSRC：回退偏移内聚在函数内部，调用方无法遗漏，便于单元测试  [AUTO-TRANSLATED:2cfec2e1]
     // Search for SSRC: the rewind offset is encapsulated inside so callers cannot omit it
+    // interleaved: 恢复点是否为4字节的rtp头，仅在成功时有效
+    // interleaved: whether the recovery point is a 4-byte rtp header, only valid on success
     static const char *searchBySSRC(const char *data, size_t len, uint32_t ssrc,
-                                    bool &search_rtp_finished, bool &search_rtp);
+                                    bool &search_rtp_finished, bool &search_rtp, bool &interleaved);
     // 搜寻PS包里的关键帧标头，成功时更新ssrc；回退偏移同样内聚在函数内部  [AUTO-TRANSLATED:d8e88339]
     // Search for keyframe header in PS packet and update ssrc on success
     static const char *searchByPsHeaderFlag(const char *data, size_t len, uint32_t &ssrc,
-                                            bool &search_rtp_finished, bool &search_rtp);
+                                            bool &search_rtp_finished, bool &search_rtp, bool &interleaved);
 
 private:
     bool _is_udp = false;

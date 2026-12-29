@@ -13,8 +13,6 @@
 #include "RtpSplitter.h"
 namespace mediakit{
 
-static const int  kEHOME_OFFSET = 256;
-
 ssize_t RtpSplitter::onRecvHeader(const char *data,size_t len){
     // 忽略偏移量  [AUTO-TRANSLATED:7fbc3d5d]
     // Ignore offset
@@ -53,18 +51,18 @@ const char *RtpSplitter::onSearchPacketTail(const char *data, size_t len) {
         if (isEhome(data, len)) {
             // 是ehome协议  [AUTO-TRANSLATED:daa874ca]
             // It is the ehome protocol
-            if (len < kEHOME_OFFSET + 4) {
+            if (len < kEhomeHeaderSize + 4) {
                 // 数据不够  [AUTO-TRANSLATED:72802244]
                 // Not enough data
                 return nullptr;
             }
             // 忽略ehome私有头后是rtsp样式的rtp，多4个字节，  [AUTO-TRANSLATED:d9bc652c]
             // Ignore the ehome private header, then it is an rtsp-style rtp, with 4 extra bytes,
-            _offset = kEHOME_OFFSET + 4;
+            _offset = kEhomeHeaderSize + 4;
             _is_ehome = true;
             // 忽略ehome私有头  [AUTO-TRANSLATED:4fc98661]
             // Ignore the ehome private header
-            return onSearchPacketTail_l(data + kEHOME_OFFSET + 2, len - kEHOME_OFFSET - 2);
+            return onSearchPacketTail_l(data + kEhomeHeaderSize + 2, len - kEhomeHeaderSize - 2);
         }
         _check_ehome_count--;
     }
@@ -97,6 +95,15 @@ const char *RtpSplitter::onSearchPacketTail_l(const char *data, size_t len) {
     // 返回rtp包末尾  [AUTO-TRANSLATED:2546d5ce]
     // Return the end of the rtp packet
     return data + 2 + length;
+}
+
+void RtpSplitter::resetHeaderFormat(bool interleaved) {
+    _is_rtsp_interleaved = interleaved;
+    if (_is_ehome) {
+        // 之后的包可能仍带ehome私有头
+        // The following packets may still have the ehome private header
+        _check_ehome_count = kCheckEhomeCount;
+    }
 }
 
 }//namespace mediakit
