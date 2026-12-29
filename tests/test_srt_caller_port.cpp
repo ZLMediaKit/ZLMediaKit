@@ -60,8 +60,8 @@ static void runWithoutFreeFd(const function<void()> &func) {
     setrlimit(RLIMIT_NOFILE, &old_limit);
 }
 
-// 应立即回调失败，但是要在publish返回之后，回调中可以释放推流器(释放后访问需要用ASan或valgrind检查)
-// The failure must be reported at once but after publish returns, and the pusher can be released in the callback (ASan or valgrind is
+// 应立即回调失败，但是要在publish返回之后，回调中可以释放推流器(释放后访问需要用valgrind检查)
+// The failure must be reported at once but after publish returns, and the pusher can be released in the callback (valgrind is
 // required to detect a use after free)
 static bool testOpenSocketFailed(const EventPoller::Ptr &poller) {
     auto src = make_shared<TSMediaSource>(MediaTuple { DEFAULT_VHOST, "live", "test", "" });

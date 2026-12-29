@@ -1094,10 +1094,10 @@ SocketHelper::Ptr IceServer::allocateRelayed(const Pair::Ptr& pair) {
     }
 
     // 端口池中的端口可能已被其他socket占用(例如系统分配的随机端口)，需更换端口重试；端口归还时放在队列末尾，
-    // 先取新端口再归还旧端口，确保不会重复尝试同一个
+    // 先取新端口再归还旧端口，避免接着又取到同一个
     // A port of the pool may be in use by another socket, such as a random port allocated by the system, so try another one. A
     // returned port is put at the end of the pool, and the new port is taken before the old one is returned, so that the same port is
-    // not tried again
+    // not taken twice in a row
     std::shared_ptr<uint16_t> port;
     SocketHelper::Ptr socket;
     for (int try_count = 0; try_count < 3 && !socket; ++try_count) {
