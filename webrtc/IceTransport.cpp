@@ -247,7 +247,11 @@ StunPacket::Authentication IceTransport::checkRequestAuthentication(const StunPa
 // STUN 只有请求才能回复错误；不合格的响应直接丢弃，不能再对其回复
 // Only a STUN request can be answered with an error, so an unacceptable response is just dropped
 StunPacket::Authentication IceTransport::checkResponseAuthentication(const StunPacket::Ptr& request, const StunPacket::Ptr& packet) {
-    if (!packet->hasAttribute(StunAttribute::Type::FINGERPRINT)) {
+    // 请求携带了哪些校验属性，响应就必须携带哪些；请求没有携带的不能要求，例如第三方STUN服务器的响应可能没有FINGERPRINT
+    // The response must carry the same check attributes as the request. Those not carried by the request can not be required, for
+    // example, the response of a third-party STUN server may not have FINGERPRINT
+    if ((request->getNeedFingerprint() && !packet->hasAttribute(StunAttribute::Type::FINGERPRINT))
+        || (request->getNeedMessageIntegrity() && !packet->hasAttribute(StunAttribute::Type::MESSAGE_INTEGRITY))) {
         return StunPacket::Authentication::UNAUTHORIZED;
     }
 #if 0
@@ -265,20 +269,28 @@ void IceTransport::processResponse(const StunPacket::Ptr& packet, const Pair::Pt
         return;
     }
 
+    // 服务器要求使用长期凭证认证的401响应不携带MESSAGE-INTEGRITY，无法校验
+    // A 401 response asking for the long-term credential does not carry MESSAGE-INTEGRITY, so it can not be checked
+    bool is_error = packet->getClass() == StunPacket::Class::ERROR_RESPONSE;
+    bool need_credential = is_error && packet->getErrorCode() == StunAttrErrorCode::Code::Unauthorized
+        && packet->hasAttribute(StunAttribute::Type::NONCE) && packet->hasAttribute(StunAttribute::Type::REALM);
+    if (!need_credential && StunPacket::Authentication::OK != checkResponseAuthentication(it->second._request, packet)) {
+        // 当作没有收到，请求继续重传，之后收到合格的响应仍需处理(rfc5389 10.1.3)
+        // Treat it as if it was never received: the request is still retransmitted, and an acceptable response received later must
+        // still be handled (rfc5389 10.1.3)
+        WarnL << "checkResponseAuthentication fail: " << packet->dumpString();
+        return;
+    }
+
     auto request = std::move(it->second._request);
     auto handle = std::move(it->second._handler);
     // 收到响应后立即清理请求信息
     _response_handlers.erase(it);
 
-    if (packet->getClass() == StunPacket::Class::ERROR_RESPONSE) {
-        if (StunAttrErrorCode::Code::Unauthorized == packet->getErrorCode()) {
-            return processUnauthorizedResponse(packet, request, pair, std::move(handle));
-        }
-        return;
+    if (need_credential) {
+        return processUnauthorizedResponse(packet, request, pair, std::move(handle));
     }
-
-    if (StunPacket::Authentication::OK != checkResponseAuthentication(request, packet)) {
-        WarnL << "checkRequestAuthentication fail: " << packet->dumpString();
+    if (is_error) {
         return;
     }
 
@@ -325,9 +337,6 @@ void IceTransport::processUnauthorizedResponse(const StunPacket::Ptr& response, 
     // TraceL;
     auto attr_nonce = response->getAttribute<StunAttrNonce>();
     auto attr_realm = response->getAttribute<StunAttrRealm>();
-    if (!attr_nonce || !attr_realm) {
-        return;
-    }
 
     request->refreshTransactionId();
     request->addAttribute(std::move(attr_nonce));
