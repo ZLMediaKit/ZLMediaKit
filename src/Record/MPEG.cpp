@@ -45,13 +45,6 @@ int MpegMuxer::addStream(int mpeg_id) {
 }
 
 bool MpegMuxer::addTrack(const Track::Ptr &track) {
-    if (_tracks.find(track->getIndex()) != _tracks.end()) {
-        // 录制可能在所有track就绪前开始，此时已添加的track就绪后会再次添加，忽略之，否则会多出一个没有数据的track
-        // The recording may start before all the tracks are ready, then the track already added is added again once it is ready, ignore it,
-        // otherwise there is an extra track without data
-        return false;
-    }
-
     auto mpeg_id = getMpegIdByCodec(track->getCodecId());
     if (mpeg_id == PSI_STREAM_RESERVED) {
         WarnL << "Unsupported codec: " << track->getCodecName();

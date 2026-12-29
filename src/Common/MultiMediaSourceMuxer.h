@@ -12,6 +12,7 @@
 #define ZLMEDIAKIT_MULTIMEDIASOURCEMUXER_H
 
 #include <atomic>
+#include <unordered_set>
 #include "Common/Stamp.h"
 #include "Common/MediaSource.h"
 #include "Common/MediaSink.h"
@@ -246,6 +247,10 @@ private:
     ProtocolOption _option;
     toolkit::Ticker _last_check;
     std::unordered_map<int, Stamp> _stamps;
+    // 已触发onTrackReady的track，以及是否已对所有复用器调用addTrackCompleted
+    // The tracks for which onTrackReady has been triggered, and whether addTrackCompleted has been called on all the muxers
+    std::unordered_set<int> _ready_tracks;
+    bool _track_completed = false;
     std::weak_ptr<Listener> _track_listener;
 #if defined(ENABLE_RTPPROXY)
     std::unordered_multimap<std::string, std::tuple<RingType::RingReader::Ptr, std::weak_ptr<RtpSender>>> _rtp_sender;

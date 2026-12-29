@@ -136,8 +136,8 @@ public:
 
     bool addTrack(const Track::Ptr &track) override {
         if (!HlsRecorderBase<MP4MuxerMemory>::addTrack(track)) {
-            // 未ready、不支持或重复添加的track不在init.mp4中, 不能计入dash codecs属性
-            // A track that is not ready, not supported or already added is not in init.mp4, so it must not be in the dash codecs attribute
+            // 未ready或不支持的track不在init.mp4中, 不能计入dash codecs属性
+            // A track that is not ready or not supported is not in init.mp4, so it must not be in the dash codecs attribute
             return false;
         }
         // 累加dash codecs属性, 在addTrackCompleted()中定稿
