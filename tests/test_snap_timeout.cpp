@@ -46,6 +46,9 @@ using namespace toolkit;
 // The threads that used the child process
 static mutex s_mtx;
 static set<thread::id> s_threads;
+// 给已被回收的子进程发信号的次数
+// The number of signals sent to a child process that is already reaped
+static int s_stale_count = 0;
 // 大于0时，第一次等待直到子进程退出，且从开始截图起经过了该时间(毫秒)
 // If it is greater than 0, the first sleep lasts until the child process exits, and this time (ms) has passed since the snapshot is started
 static uint64_t s_sleep_until = 0;
@@ -62,6 +65,8 @@ static int hookKill(pid_t pid, int sig) {
     recordThread();
     siginfo_t info;
     if (pid <= 1 || waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+        lock_guard<mutex> lock(s_mtx);
+        ++s_stale_count;
         errno = ESRCH;
         return -1;
     }
@@ -146,6 +151,7 @@ static Result makeSnap(const string &script, const string &path, float timeout_s
     EXPECT(ret.reaped);
     lock_guard<mutex> lock(s_mtx);
     EXPECT(s_threads.size() == 1);
+    EXPECT(s_stale_count == 0);
     return ret;
 }
 

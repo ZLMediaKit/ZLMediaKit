@@ -27,6 +27,7 @@
 #include "Util/util.h"
 #include "Util/uv_errno.h"
 
+static pid_t s_term_pid = 0;
 static int s_term_count = 0;
 static int s_stale_count = 0;
 static int s_block_count = 0;
@@ -41,7 +42,10 @@ static int hookKill(pid_t pid, int sig) {
         errno = ESRCH;
         return -1;
     }
-    s_term_count += sig == SIGTERM;
+    if (sig == SIGTERM) {
+        s_term_pid = pid;
+        ++s_term_count;
+    }
     return ::kill(pid, sig);
 }
 
@@ -140,6 +144,25 @@ int main() {
     process.wait(true);
     check("wait after kill", process.exit_code(), -1);
     check("run after kill", runShell(process, "exit 5"), 5);
+
+    // 非强制关闭时不能等待子进程退出，否则会卡住调用线程；子进程继承了对SIGTERM的屏蔽，所以不会退出
+    // It must not wait for the child process to exit if it is not closed by force, otherwise the calling thread is blocked. The child
+    // process inherits the signal mask that blocks SIGTERM, so it does not exit
+    sigset_t term, old;
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &term, &old);
+    process.run("/bin/sh -c 'exec sleep 60'", "");
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    Ticker ticker;
+    process.kill(10 * 1000);
+    expect(ticker.elapsedTime() < 5000, "it returns at once if the process is not killed by force");
+    expect(s_term_count == 1, "it is asked to exit if it is not killed by force");
+    // 不等待上面的延时任务，直接关闭子进程
+    // Close the child process directly instead of waiting for the delayed task of the call above
+    if (hookKill(s_term_pid, SIGKILL) == 0) {
+        waitpid(s_term_pid, nullptr, 0);
+    }
 
     // 忽略SIGCHLD后子进程由系统自动回收，无法获取退出状态
     // The child process is reaped by the system if SIGCHLD is ignored, so its exit status is not available
