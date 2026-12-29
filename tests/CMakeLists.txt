@@ -43,6 +43,7 @@ set(GATING_TESTS
   test_av1_rtmp
   test_amf
   test_h26x_short_frame
+  test_jpeg_rtp
   test_rtp_sei_dts
   test_hls_cookie_data
   test_hls_master_playlist

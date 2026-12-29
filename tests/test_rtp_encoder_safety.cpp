@@ -126,9 +126,9 @@ void testMtuClamping() {
 }
 
 void testJpegMinMtuSafety() {
-    // 构造含 4 张量化表 + DRI 的最坏情况 JPEG 帧（首包 RTP/JPEG 头 272 字节），
+    // 构造含 4 张量化表 + DRI 的 JPEG 帧（只发送被引用的 2 张表，首包 RTP/JPEG 头为最大的 144 字节），
     // 验证 mtu=0 / mtu=8 时不会出现负长度 memcpy 或越界写。
-    std::string jpeg(20, '\x00'); // 20 字节 JFIF 占位头
+    std::string jpeg("\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00", 20); // SOI + JFIF
     // DQT: 4 张 64 字节量化表，段长 = 2 + 4 * 65 = 262 (0x0106)
     jpeg.append("\xFF\xDB\x01\x06", 4);
     for (int t = 0; t < 4; ++t) {
@@ -146,7 +146,7 @@ void testJpegMinMtuSafety() {
 
     auto frame = std::make_shared<FrameFromPtr>(CodecJPEG, &jpeg[0], jpeg.size(), 1000, 1000, 0);
 
-    for (size_t mtu : {size_t(0), size_t(8), size_t(200)}) {
+    for (size_t mtu : {size_t(0), size_t(8), size_t(150)}) {
         JPEGRtpEncoder encoder;
         encoder.setRtpInfo(0x2233, mtu, 90000, 26);
         size_t pkt_count = 0;
