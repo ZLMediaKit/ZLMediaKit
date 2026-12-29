@@ -10,13 +10,16 @@
 
 // rtp发送停止时最后一帧回归用例
 // 覆盖:
-// 1. 以es/ps/ts、udp/tcp发送视频时，停止发送后，缓存的最后一帧应发送出去，且不能触发发送中断事件。
-// 2. 以相同ssrc重新发送时，旧的最后一帧不能插入到新的流中间：不停止直接重新发送；源流的归属线程变更后，停止发送、关闭或销毁源流，再重新发送。
+// 1. 以es/ps/ts、udp/tcp发送视频时，停止发送或源流自然结束后，缓存的最后一帧应发送出去，且不能触发发送中断事件。
+// 2. 以相同ssrc重新发送时，旧的最后一帧不能插入到新的流中间：不停止直接重新发送；源流的归属线程变更后，停止发送、关闭或销毁源流，再重新发送；
+//    源流的关闭被延后，此时已用相同ssrc发送另一个源流。
 // 3. 限制源流接收时，停止发送后不能再暂停源流，且必须恢复已被暂停的源流；但不能恢复被其他对象暂停的源流。
 // Regression test for the last frame when the rtp sending stops:
-// 1. For es/ps/ts by udp/tcp, the last video frame in the cache should be sent, and the event of the interrupted sending must not be triggered.
+// 1. For es/ps/ts by udp/tcp, the last video frame in the cache should be sent after the sending is stopped or the source ends by itself, and the
+//    event of the interrupted sending must not be triggered.
 // 2. If the sending is restarted with the same ssrc, the last frame of the old one must not be inserted into the new stream: restarted
-//    without being stopped, and restarted after the owning thread of the source has changed and the sending is stopped, or the source is closed or destroyed.
+//    without being stopped, and restarted after the owning thread of the source has changed and the sending is stopped, or the source is closed or destroyed;
+//    and another source is sent with the same ssrc before a delayed close of the first one is executed.
 // 3. If the receiving of the source is limited, the source must not be paused any more when the sending stops, and it must be resumed if it
 //    has been paused; but it must not be resumed if it is paused by others.
 
@@ -166,7 +169,7 @@ void test(SendRtpArgs::DataType data_type, SendRtpArgs::ConType con_type) {
 // A live source with only video
 class LiveSource : public MediaSourceEvent, public std::enable_shared_from_this<LiveSource> {
 public:
-    LiveSource() {
+    LiveSource(const string &stream = "test") {
         ProtocolOption option;
         option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = option.enable_rtmp = option.enable_ts = option.enable_fmp4 = false;
         option.enable_rtsp = true;
@@ -174,7 +177,7 @@ public:
         // 不修改时间戳
         // Do not modify the timestamps
         option.modify_stamp = 0;
-        _muxer = std::make_shared<MultiMediaSourceMuxer>(MediaTuple { DEFAULT_VHOST, "live", "test", "" }, 0.0f, option);
+        _muxer = std::make_shared<MultiMediaSourceMuxer>(MediaTuple { DEFAULT_VHOST, "live", stream, "" }, 0.0f, option);
         _poller = _muxer->getOwnerPoller(MediaSource::NullMediaSource());
     }
 
@@ -297,6 +300,10 @@ enum class RestartMode {
     kStopAll,
     kClose,
     kDestroy,
+    // 归属线程不变，关闭源流排队等待执行时，以相同ssrc发送另一个源流，例如close_streams先回复再关闭
+    // The owning thread is not changed, another source is sent with the same ssrc while the closing of the first one is still queued, for example
+    // close_streams responds before closing
+    kCloseLater,
 };
 
 void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
@@ -344,9 +351,17 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
         promise<void> unblock;
         auto unblocked = unblock.get_future().share();
         old_poller->async([unblocked]() { unblocked.wait(); }, false);
-        source->setPoller(new_poller);
+        if (mode != RestartMode::kCloseLater) {
+            source->setPoller(new_poller);
+        }
         try {
-            if (mode == RestartMode::kStopSpecific || mode == RestartMode::kStopAll) {
+            if (mode == RestartMode::kCloseLater) {
+                auto old_source = std::move(source);
+                old_poller->async([old_source]() { old_source->closeSource(); }, false);
+                source = std::make_shared<LiveSource>("test2");
+                source->setPoller(new_poller);
+                source->start();
+            } else if (mode == RestartMode::kStopSpecific || mode == RestartMode::kStopAll) {
                 source->stopSend(stop_ssrc);
             } else {
                 if (mode == RestartMode::kClose) {
@@ -372,16 +387,26 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
     }
     source->stopSend(stop_ssrc);
     waitFor([&]() { return received(source->lastIndex()); }, "the last frame is not received, " + name);
-    new_poller->sync([&]() { receiver = nullptr; });
 
-    lock_guard<mutex> lck(mtx);
-    int changed = 0;
-    for (size_t i = 1; i < packets.size(); ++i) {
-        changed += packets[i].first != packets[i - 1].first;
+    {
+        lock_guard<mutex> lck(mtx);
+        int changed = 0;
+        for (size_t i = 1; i < packets.size(); ++i) {
+            changed += packets[i].first != packets[i - 1].first;
+        }
+        if (changed != 1) {
+            throw runtime_error("the old stream is mixed with the new one, " + name);
+        }
     }
-    if (changed != 1) {
-        throw runtime_error("the old stream is mixed with the new one, " + name);
-    }
+
+    // 源流自然结束时，只会在其归属线程被销毁，也应发送最后一帧
+    // A source that ends by itself is only destroyed in its owning thread, the last frame should be sent as well
+    source->startSend(args);
+    source->input(kFrameCount);
+    auto last_index = source->lastIndex();
+    source = nullptr;
+    waitFor([&]() { return received(last_index); }, "the last frame is not received when the source ends, " + name);
+    new_poller->sync([&]() { receiver = nullptr; });
 }
 
 enum class PauseMode {
@@ -516,7 +541,8 @@ int main() {
             for (auto con_type : { SendRtpArgs::kUdpActive, SendRtpArgs::kTcpActive }) {
                 test(data_type, con_type);
             }
-            for (auto mode : { RestartMode::kReplace, RestartMode::kStopSpecific, RestartMode::kStopAll, RestartMode::kClose, RestartMode::kDestroy }) {
+            for (auto mode : { RestartMode::kReplace, RestartMode::kStopSpecific, RestartMode::kStopAll, RestartMode::kClose, RestartMode::kDestroy,
+                               RestartMode::kCloseLater }) {
                 testRestart(data_type, mode);
             }
         }

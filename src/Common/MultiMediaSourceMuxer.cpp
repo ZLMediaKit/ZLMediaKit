@@ -654,7 +654,7 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
 }
 
 #if defined(ENABLE_RTPPROXY)
-size_t MultiMediaSourceMuxer::removeRtpSender(const string &ssrc, bool replaced) {
+size_t MultiMediaSourceMuxer::removeRtpSender(const string &ssrc, bool discard_last_frame) {
     auto range = ssrc.empty() ? std::make_pair(_rtp_sender.begin(), _rtp_sender.end()) : _rtp_sender.equal_range(ssrc);
     size_t count = 0;
     for (auto it = range.first; it != range.second; ++it, ++count) {
@@ -667,7 +667,7 @@ size_t MultiMediaSourceMuxer::removeRtpSender(const string &ssrc, bool replaced)
         // The sender must be stopped in its own thread. If that is not the current thread (the owning thread of the source has changed, or the
         // source is destroyed in another thread), it is stopped later. The sending may have been restarted with the same ssrc by then, and the
         // last frame would be inserted into the new stream, so it is discarded
-        auto send_last_frame = !replaced && sender->getPoller()->isCurrentThread();
+        auto send_last_frame = !discard_last_frame && sender->getPoller()->isCurrentThread();
         sender->getPoller()->async([sender, send_last_frame]() { sender->stop(send_last_frame); });
     }
     _rtp_sender.erase(range.first, range.second);
@@ -724,7 +724,11 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
     _hls = nullptr;
     _hls_fmp4 = nullptr;
 #if defined(ENABLE_RTPPROXY)
-    removeRtpSender("");
+    // 自然结束的源流不会执行到此处，只会被销毁。主动关闭可能是先回复再执行的(例如close_streams)，
+    // 那时可能已用相同ssrc发送其他源流，最后一帧会插入到其中，因此丢弃
+    // A source that ends by itself does not get here, it is only destroyed. An active close may be executed after the response (for example
+    // close_streams). Another source may already be sent with the same ssrc by then, and the last frame would be inserted into it, so it is discarded
+    removeRtpSender("", true);
 #endif // ENABLE_RTPPROXY
     return true;
 }

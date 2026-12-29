@@ -238,14 +238,15 @@ private:
     /**
      * 移除rtp发送者
      * @param ssrc 为空时移除全部
-     * @param replaced 是否已被相同ssrc的新发送者替换，是则不再发送最后一帧
+     * @param discard_last_frame 是否丢弃最后一帧，相同ssrc的新发送可能已开始时(被新发送者替换、源流被主动关闭)须丢弃
      * @return 移除的个数
      * Remove the rtp senders
      * @param ssrc All of them are removed if it is empty
-     * @param replaced Whether they have been replaced by a new sender with the same ssrc, if so their last frame is not sent
+     * @param discard_last_frame Whether to discard their last frame, it must be discarded if a new sending with the same ssrc may have started
+     * (replaced by a new sender, or the source is closed actively)
      * @return The number of the removed senders
      */
-    size_t removeRtpSender(const std::string &ssrc, bool replaced = false);
+    size_t removeRtpSender(const std::string &ssrc, bool discard_last_frame = false);
 #endif // ENABLE_RTPPROXY
     std::shared_ptr<MediaSinkInterface> makeRecorder(Recorder::type type);
 
