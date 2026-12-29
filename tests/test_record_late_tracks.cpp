@@ -125,6 +125,9 @@ public:
         addTracks();
         startAt(kBeforeData);
         if (_moment == kReconnected) {
+            // 重连前已有其他读取者，其所在线程的gop缓存在重连后不会清空
+            // There is another reader before the reconnection, the gop cache of its thread is not cleared after the reconnection
+            _reader = _muxer->getFrameReader();
             inputFrames();
             _muxer->resetTracks();
             addTracks();
@@ -202,6 +205,7 @@ private:
     uint64_t _dts = 1000;
     function<void(MultiMediaSourceMuxer &)> _start;
     MultiMediaSourceMuxer::Ptr _muxer;
+    MultiMediaSourceMuxer::RingType::RingReader::Ptr _reader;
 };
 
 // 音频没有数据时，1毫秒后即忽略，否则一直等待
