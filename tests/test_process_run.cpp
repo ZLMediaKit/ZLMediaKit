@@ -52,6 +52,12 @@ struct Shared {
     volatile sig_atomic_t signal_sent;
     volatile sig_atomic_t handler_called;
     volatile sig_atomic_t exit_called;
+    // 子进程exec之前调用了不能调用的函数
+    // The child process called a function before exec that it must not call
+    volatile sig_atomic_t unsafe_call;
+    // 子进程exec之前仍为默认处理的、会生成core的信号
+    // A signal that dumps core and still has the default action in the child process before exec
+    volatile sig_atomic_t core_signal;
 };
 
 static Shared *s_shared = nullptr;
@@ -62,14 +68,62 @@ static int s_child_signal = 0;
 static bool s_stdin_is_tty = false;
 static bool s_affinity_unavailable = false;
 
-// 子进程最先调用的函数
-// The first function called in the child process
-static int hookSetrlimit(int resource, const struct rlimit *rlim) {
+// 子进程exec之前不能分配内存，否则父进程的其他线程正持有malloc的锁时，fork出来的子进程会死锁
+// The child process must not allocate memory before exec, otherwise, if it is created by fork while another thread of the parent process
+// holds a lock of malloc, it deadlocks
+void *operator new(size_t size) {
+    if (s_shared && getpid() != s_parent_pid) {
+        s_shared->unsafe_call = 1;
+    }
+    auto ret = malloc(size ? size : 1);
+    if (!ret) {
+        throw bad_alloc();
+    }
+    return ret;
+}
+
+void operator delete(void *ptr) noexcept {
+    free(ptr);
+}
+
+// 子进程最先调用的函数是设置core文件大小，在此给自己发信号
+// The first function called in the child process sets the size of core files, send the signal to itself there
+static void sendChildSignal() {
     auto pid = getpid();
     if (s_child_signal && pid > 1 && pid != s_parent_pid) {
         s_shared->signal_sent = ::kill(pid, s_child_signal) == 0;
     }
+}
+
+#if defined(__linux__) && !defined(ANDROID)
+static int hookPrlimit(pid_t pid, decltype(RLIMIT_CORE) resource, const struct rlimit *rlim, struct rlimit *old) {
+    sendChildSignal();
+    return prlimit(pid, resource, rlim, old);
+}
+#endif
+
+static int hookSetrlimit(int resource, const struct rlimit *rlim) {
+    sendChildSignal();
+#if defined(__linux__) && !defined(ANDROID)
+    // 老版本musl的setrlimit会给父进程的线程发信号，见Process.cpp
+    // setrlimit of old musl sends a signal to the threads of the parent process, see Process.cpp
+    s_shared->unsafe_call = 1;
+#endif
     return setrlimit(resource, rlim);
+}
+
+// 默认会生成core的信号
+// The signals that dump core by default
+static const int kCoreSignals[] = { SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGXCPU, SIGXFSZ, SIGSYS };
+
+static int hookExecv(const char *path, char *const argv[]) {
+    for (auto sig : kCoreSignals) {
+        struct sigaction action;
+        if (sigaction(sig, nullptr, &action) != 0 || action.sa_handler == SIG_DFL) {
+            s_shared->core_signal = sig;
+        }
+    }
+    return execv(path, argv);
 }
 
 static int hookIsatty(int) {
@@ -95,12 +149,16 @@ static int hookKill(pid_t pid, int sig) {
 }
 
 #define kill hookKill
+#define prlimit hookPrlimit
 #define setrlimit hookSetrlimit
+#define execv hookExecv
 #define isatty hookIsatty
 #define sched_getaffinity hookGetaffinity
 #include "../server/Process.cpp"
 #undef kill
+#undef prlimit
 #undef setrlimit
+#undef execv
 #undef isatty
 #undef sched_getaffinity
 
@@ -163,7 +221,16 @@ static int childMain(int argc, char *argv[]) {
     struct rlimit core;
     CHECK(getrlimit(RLIMIT_CORE, &core) == 0 && core.rlim_cur == 0 && core.rlim_max == 0);
 
-    printf("pid=%d,cpus=%s\n", (int)getpid(), cpuList().data());
+    // 日志以追加方式写入，且没有残留它的其他描述符；没有日志文件时是/dev/null，启动者也可能打开了它，所以不检查
+    // The log is written in append mode, and no other descriptor of it is left. Without a log file it is /dev/null, which may be opened
+    // by the launcher too, so it is not checked then
+    struct stat log, other;
+    CHECK(fstat(STDOUT_FILENO, &log) == 0 && (fcntl(STDOUT_FILENO, F_GETFL) & O_APPEND));
+    for (int fd = STDERR_FILENO + 1; S_ISREG(log.st_mode) && fd < 1024; ++fd) {
+        CHECK(fstat(fd, &other) != 0 || other.st_dev != log.st_dev || other.st_ino != log.st_ino);
+    }
+
+    printf("pid=%d,cpus=%s,quit_ignored=%d\n", (int)getpid(), cpuList().data(), (int)isIgnored(SIGQUIT));
     fflush(stdout);
     fprintf(stderr, "stderr\n");
     return kChildExitCode;
@@ -219,12 +286,15 @@ static void testNormal(const string &dir, bool stdin_is_tty, const string &cpus)
     s_stdin_is_tty = false;
 
     const string expected = logHead(result, cmd) + "\r\n#### args #####\r\narg[0]: " + exePath() + "\r\narg[1]: " + arg
-        + "\r\narg[2]: a b\r\narg[3]: null\r\n\r\n#### process log #####\r\npid=" + result.pid + ",cpus=" + cpus + "\nstderr\n";
+        + "\r\narg[2]: a b\r\narg[3]: null\r\n\r\n#### process log #####\r\npid=" + result.pid + ",cpus=" + cpus
+        + ",quit_ignored=" + to_string(isIgnored(SIGQUIT)) + "\nstderr\n";
     if (result.log != expected || result.exit_code != kChildExitCode) {
         cerr << "exit code: " << result.exit_code << ", log: " << result.log << endl;
     }
     CHECK(result.log == expected);
     CHECK(result.exit_code == kChildExitCode);
+    CHECK(!s_shared->unsafe_call);
+    CHECK(!s_shared->core_signal);
 
     // 不能改变调用线程的信号屏蔽
     // The signal mask of the calling thread must not be changed
@@ -303,10 +373,7 @@ static void testLogFailure(const string &dir) {
 }
 
 // 子进程在恢复信号处理函数之前收到信号时，不能执行父进程的处理函数
-// 不要使用默认会生成core的信号，子进程exec之前与父进程共享内存，部分内核会把父进程一起结束
 // If the child process receives a signal before it resets the signal handlers, it must not call the handler of the parent process
-// Do not use a signal that dumps core by default. The child process shares the memory with the parent process before exec, and some
-// kernels terminate the parent process too.
 static void testSignal(int sig) {
     s_shared->signal_sent = 0;
     s_shared->handler_called = 0;
@@ -322,6 +389,20 @@ static void testSignal(int sig) {
     signal(sig, old);
     CHECK(s_shared->signal_sent);
     CHECK(!s_shared->handler_called);
+}
+
+// 子进程收到默认会生成core的信号时直接退出，否则部分内核会把共享内存的父进程一起结束
+// If the child process receives a signal that dumps core by default, it exits directly, otherwise some kernels terminate the parent process
+// too, which shares the memory with it
+static void testCoreSignal(int sig) {
+    s_shared->signal_sent = 0;
+    s_child_signal = sig;
+    Process process;
+    process.run(quoted(exePath()) + " keep 'a b'", "");
+    process.wait(true);
+    s_child_signal = 0;
+    CHECK(s_shared->signal_sent);
+    CHECK(process.exit_code() == 128 + sig);
 }
 
 // 在绑定了cpu的线程启动子进程时，不能改变该线程的绑定，子进程使用主线程的设置；获取不到主线程的设置时，子进程与该线程相同
@@ -383,6 +464,7 @@ static void runTests() {
     // SIGCHLD may be ignored by the launcher, then the exit code is not available
     signal(SIGCHLD, SIG_DFL);
     signal(SIGUSR1, SIG_IGN);
+    signal(SIGQUIT, SIG_DFL);
     for (auto sig : kResetSignals) {
         signal(sig, SIG_IGN);
     }
@@ -398,6 +480,9 @@ static void runTests() {
     const string dir = exeDir() + "test_process_run_tmp/";
     testDecimal();
     testNormal(dir, false, cpuList());
+    // 被父进程忽略的信号，即使默认会生成core，在子进程中也仍被忽略
+    // A signal ignored by the parent process is still ignored in the child process, even if it dumps core by default
+    signal(SIGQUIT, SIG_IGN);
     testNormal(dir, true, cpuList());
     testStdoutClosed(dir);
     testNoLog();
@@ -410,6 +495,7 @@ static void runTests() {
 #ifdef SIGRTMAX
     testSignal(SIGRTMAX);
 #endif
+    testCoreSignal(SIGXCPU);
     testAffinity(dir);
     File::delete_file(dir);
 }

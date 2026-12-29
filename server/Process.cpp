@@ -70,14 +70,25 @@ static void writeError(const char *what, const char *file) {
     writeStderr("\r\n");
 }
 
+static void exitBySignal(int sig) {
+    _exit(128 + sig);
+}
+
 static void setupChildProcess(const sigset_t &sig_mask) {
     // 子进程关闭core文件生成  [AUTO-TRANSLATED:721d2925]
     // Disable core file generation for child processes.
-    // setrlimit不在异步信号安全函数名单中，但只能由子进程自己调用；它只是系统调用的封装，不分配内存也不加锁
-    // setrlimit is not in the list of async-signal-safe functions, but only the child process can call it for itself.
-    // It is a wrapper of the system call, which does not allocate memory or lock.
     struct rlimit rlim = { 0, 0 };
+#if (defined(__linux) || defined(__linux__)) && !defined(ANDROID)
+    // prlimit不在异步信号安全函数名单中，但只能由子进程自己调用；它只是系统调用的封装，不分配内存也不加锁
+    // 不能用setrlimit，老版本musl(例如1.1.24)的setrlimit会给所有线程发信号，此时发给了父进程的线程，会使父进程被结束
+    // prlimit is not in the list of async-signal-safe functions, but only the child process can call it for itself. It is a wrapper of
+    // the system call, which does not allocate memory or lock.
+    // Do not use setrlimit. In old musl (for example 1.1.24) it sends a signal to all threads, which are the ones of the parent process
+    // here, and the parent process is terminated by it.
+    prlimit(0, RLIMIT_CORE, &rlim, nullptr);
+#else
     setrlimit(RLIMIT_CORE, &rlim);
+#endif
     // 子进程恢复默认信号处理  [AUTO-TRANSLATED:1bc7387b]
     // Restore default signal handling for child processes.
     signal(SIGINT, SIG_DFL);
@@ -91,6 +102,18 @@ static void setupChildProcess(const sigset_t &sig_mask) {
         struct sigaction action;
         if (sigaction(sig, nullptr, &action) == 0 && action.sa_handler != SIG_DFL && action.sa_handler != SIG_IGN) {
             signal(sig, SIG_DFL);
+        }
+    }
+    // 以下信号默认会生成core，linux 5.16之前的内核此时会结束所有共享内存的进程，包括父进程，而且不受RLIMIT_CORE限制，
+    // 所以在exec之前收到时改为直接退出；exec会把处理函数恢复为默认
+    // The following signals dump core by default. Kernels before linux 5.16 terminate all processes that share the memory then,
+    // including the parent process, regardless of RLIMIT_CORE. So exit directly if one is received before exec, which resets the
+    // handlers to the default action.
+    static const int core_signals[] = { SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGXCPU, SIGXFSZ, SIGSYS };
+    for (auto sig : core_signals) {
+        struct sigaction action;
+        if (sigaction(sig, nullptr, &action) == 0 && action.sa_handler != SIG_IGN) {
+            signal(sig, exitBySignal);
         }
     }
     sigprocmask(SIG_SETMASK, &sig_mask, nullptr);
@@ -174,8 +197,8 @@ __attribute__((noinline)) static pid_t startChildProcess(char *log_file, const c
 #endif
     if (pid == 0) {
 #if (defined(__linux) || defined(__linux__)) && !defined(ANDROID)
-        // 与setrlimit一样只是系统调用的封装。不能用setThreadAffinity，pthread_self此时还是父进程的线程
-        // It is a wrapper of the system call as setrlimit. Do not use setThreadAffinity, pthread_self is still the thread of the
+        // 与prlimit一样只是系统调用的封装。不能用setThreadAffinity，pthread_self此时还是父进程的线程
+        // It is a wrapper of the system call as prlimit. Do not use setThreadAffinity, pthread_self is still the thread of the
         // parent process.
         if (has_cpus) {
             sched_setaffinity(0, sizeof(cpus), &cpus);
@@ -225,12 +248,16 @@ void Process::run(const string &cmd, string log_file) {
         CloseHandle(pi.hThread);
         _pid = pi.dwProcessId;
         _handle = pi.hProcess;
-        fprintf(fp, "\r\n\r\n#### pid=%d,cmd=%s #####\r\n\r\n", _pid, cmd.data());
+        if (fp) {
+            fprintf(fp, "\r\n\r\n#### pid=%d,cmd=%s #####\r\n\r\n", _pid, cmd.data());
+        }
         InfoL << "start child process " << _pid << ", log file:" << log_file;
     } else {
         WarnL << "start child process fail: " << get_uv_errmsg();
     }
-    fclose(fp);
+    if (fp) {
+        fclose(fp);
+    }
 #else
 
     // 子进程不能分配内存，所以先准备好参数、日志目录和日志开头(pid之后的内容)
