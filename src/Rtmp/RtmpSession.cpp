@@ -82,7 +82,7 @@ void RtmpSession::onCmd_connect(AMFDecoder &dec) {
     auto tc_url = params["tcUrl"].as_string();
     if (tc_url.empty()) {
         // defaultVhost:默认vhost
-        tc_url = string(RTMP_SCHEMA) + "://" + DEFAULT_VHOST + "/" + _media_info.app;
+        tc_url = string(RTMP_SCHEMA) + "://" + DEFAULT_VHOST + "/" + _connect_info.app;
     } else {
         auto pos = tc_url.rfind('?');
         if (pos != string::npos) {
@@ -91,12 +91,13 @@ void RtmpSession::onCmd_connect(AMFDecoder &dec) {
         }
     }
     // 初步解析，只用于获取vhost信息
-    _media_info.parse(tc_url);
-    _media_info.schema = RTMP_SCHEMA;
+    _connect_info.parse(tc_url);
+    _connect_info.schema = RTMP_SCHEMA;
     // 赋值rtmp app
-    _media_info.app = params["app"].as_string();
+    _connect_info.app = params["app"].as_string();
 
-    _media_info.protocol = overSsl() ? "rtmps" : "rtmp";
+    _connect_info.protocol = overSsl() ? "rtmps" : "rtmp";
+    updateMediaInfo(_connect_info);
 
     bool ok = true; //(app == APP_NAME);
     AMFValue version(AMF_OBJECT);
@@ -109,7 +110,7 @@ void RtmpSession::onCmd_connect(AMFDecoder &dec) {
     status.set("objectEncoding", params["objectEncoding"]);
     sendReply(ok ? "_result" : "_error", version, status);
     if (!ok) {
-        throw std::runtime_error("Unsupported application: " + _media_info.app);
+        throw std::runtime_error("Unsupported application: " + _connect_info.app);
     }
 
     AMFEncoder invoke;
@@ -119,6 +120,24 @@ void RtmpSession::onCmd_connect(AMFDecoder &dec) {
 
 void RtmpSession::onCmd_createStream(AMFDecoder &dec) {
     sendReply("_result", nullptr, double(STREAM_MEDIA));
+}
+
+MediaInfo RtmpSession::makeMediaInfo(const string &stream) const {
+    auto media_info = _connect_info;
+    // 赋值为rtmp stream id 信息
+    media_info.stream = getStreamId(stream);
+    // 再解析url，切割url为app/stream_id (不一定符合rtmp url切割规范)
+    media_info.parse(media_info.getUrl());
+    return media_info;
+}
+
+void RtmpSession::updateMediaInfo(const MediaInfo &media_info) {
+    // 开始播放或推流后，其他流的请求不能改变_media_info，否则流量统计等会算到其他流
+    // The requests of other streams can not change _media_info after playing or publishing is started, otherwise the traffic would be
+    // counted to them
+    if (!_ring_reader && !_push_src) {
+        _media_info = media_info;
+    }
 }
 
 void RtmpSession::onCmd_publish(AMFDecoder &dec) {
@@ -131,19 +150,18 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
         }
     }));
     dec.load<AMFValue>();/* NULL */
-    // 赋值为rtmp stream id 信息
-    _media_info.stream = getStreamId(dec.load<std::string>());
-    // 再解析url，切割url为app/stream_id (不一定符合rtmp url切割规范)
-    _media_info.parse(_media_info.getUrl());
+    auto media_info = makeMediaInfo(dec.load<std::string>());
+    updateMediaInfo(media_info);
 
-    auto now_stream_index = _now_stream_index;
-    // 等待鉴权结果期间，可能收到其他流的请求，必须使用发起鉴权时的媒体信息
+    // 等待鉴权结果期间，可能收到其他流的请求，必须使用发起鉴权时的媒体信息，并回复给当时的请求
     // The request of another stream may be received while waiting for the authentication result, so the media info at the time
-    // of the authentication must be used
-    auto media_info = _media_info;
-    auto on_res = [this, token, now_stream_index, media_info](const string &err, const ProtocolOption &option) {
+    // of the authentication must be used, and the request at that time must be replied
+    auto now_stream_index = _now_stream_index;
+    auto recv_req_id = _recv_req_id;
+    auto on_res = [this, token, now_stream_index, recv_req_id, media_info](const string &err, const ProtocolOption &option) {
         _now_stream_index = now_stream_index;
-        _media_info = media_info;
+        _recv_req_id = recv_req_id;
+        updateMediaInfo(media_info);
         if (!err.empty()) {
             sendStatus({ "level", "error",
                          "code", "NetStream.Publish.BadAuth",
@@ -154,7 +172,7 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
         }
 
         assert(!_push_src);
-        auto src = MediaSource::find(RTMP_SCHEMA, _media_info.vhost, _media_info.app, _media_info.stream);
+        auto src = MediaSource::find(RTMP_SCHEMA, media_info.vhost, media_info.app, media_info.stream);
         auto push_failed = (bool)src;
 
         while (src) {
@@ -184,8 +202,9 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
             return;
         }
 
+        _media_info = media_info;
         if (!_push_src) {
-            _push_src = std::make_shared<RtmpMediaSourceImp>(_media_info);
+            _push_src = std::make_shared<RtmpMediaSourceImp>(media_info);
             //获取所有权
             _push_src_ownership = _push_src->getOwnership();
             _push_src->setProtocolOption(option);
@@ -201,7 +220,7 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
         setSocketFlags();
     };
 
-    if(_media_info.app.empty() || _media_info.stream.empty()){
+    if(media_info.app.empty() || media_info.stream.empty()){
         //不允许莫名其妙的推流url
         on_res("rtmp推流url非法", ProtocolOption());
         return;
@@ -220,7 +239,7 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
             on_res(err, option);
         });
     };
-    auto flag = NOTICE_EMIT(BroadcastMediaPublishArgs, Broadcast::kBroadcastMediaPublish, MediaOriginType::rtmp_push, _media_info, invoker, *this);
+    auto flag = NOTICE_EMIT(BroadcastMediaPublishArgs, Broadcast::kBroadcastMediaPublish, MediaOriginType::rtmp_push, media_info, invoker, *this);
     if(!flag){
         //该事件无人监听，默认鉴权成功
         on_res("", ProtocolOption());
@@ -250,7 +269,7 @@ void RtmpSession::sendStatus(const std::initializer_list<string> &key_value) {
     sendReply("onStatus", nullptr, status);
 }
 
-void RtmpSession::sendPlayResponse(const string &err, const RtmpMediaSource::Ptr &src) {
+void RtmpSession::sendPlayResponse(const string &err, const MediaInfo &media_info, const RtmpMediaSource::Ptr &src) {
     bool auth_success = err.empty();
     bool ok = (src.operator bool() && auth_success);
     if (ok) {
@@ -261,11 +280,12 @@ void RtmpSession::sendPlayResponse(const string &err, const RtmpMediaSource::Ptr
     sendStatus({ "level", (ok ? "status" : "error"),
                  "code", (ok ? "NetStream.Play.Reset" : (auth_success ? "NetStream.Play.StreamNotFound" : "NetStream.Play.BadAuth")),
                  "description", (ok ? "Resetting and playing." : (auth_success ? "No such stream." : err.data())),
-                 "details", _media_info.stream,
+                 "details", media_info.stream,
                  "clientid", "0" });
 
     if (!ok) {
-        string err_msg = StrPrinter << (auth_success ? "no such stream:" : err.data()) << " " << _media_info.shortUrl();
+        updateMediaInfo(media_info);
+        string err_msg = StrPrinter << (auth_success ? "no such stream:" : err.data()) << " " << media_info.shortUrl();
         shutdown(SockException(Err_shutdown, err_msg));
         return;
     }
@@ -275,7 +295,7 @@ void RtmpSession::sendPlayResponse(const string &err, const RtmpMediaSource::Ptr
     sendStatus({ "level", "status",
                  "code", "NetStream.Play.Start",
                  "description", "Started playing." ,
-                 "details", _media_info.stream,
+                 "details", media_info.stream,
                  "clientid", "0"});
 
     AMFEncoder invoke;
@@ -284,7 +304,7 @@ void RtmpSession::sendPlayResponse(const string &err, const RtmpMediaSource::Ptr
     sendStatus({ "level", "status",
                  "code", "NetStream.Play.PublishNotify",
                  "description", "Now published." ,
-                 "details", _media_info.stream,
+                 "details", media_info.stream,
                  "clientid", "0"});
     // metadata
     src->getMetaData([&](const AMFValue &metadata) {
@@ -299,6 +319,11 @@ void RtmpSession::sendPlayResponse(const string &err, const RtmpMediaSource::Ptr
     });
 
     src->pause(false);
+    if (!_push_src) {
+        // 播放另一个流时切换过去；如果同时在推流，那么仍然是推流的流
+        // Switch to the stream if another one is played; if it is also publishing, the published stream is still used
+        _media_info = media_info;
+    }
     _ring_reader = src->getRing()->attach(getPoller());
     weak_ptr<RtmpSession> weak_self = static_pointer_cast<RtmpSession>(shared_from_this());
     _ring_reader->setGetInfoCB([weak_self]() {
@@ -335,33 +360,34 @@ void RtmpSession::sendPlayResponse(const string &err, const RtmpMediaSource::Ptr
     setSocketFlags();
 }
 
-void RtmpSession::doPlayResponse(const string &err,const std::function<void(bool)> &cb){
+void RtmpSession::doPlayResponse(const string &err, const MediaInfo &media_info, const std::function<void(bool)> &cb){
     if(!err.empty()){
         //鉴权失败，直接返回播放失败
-        sendPlayResponse(err, nullptr);
+        sendPlayResponse(err, media_info, nullptr);
         cb(false);
         return;
     }
 
     //鉴权成功，查找媒体源并回复
     weak_ptr<RtmpSession> weak_self = static_pointer_cast<RtmpSession>(shared_from_this());
-    auto media_info = _media_info;
-    // 等待流注册期间可能收到其他消息(例如SetBufferLength)并改变_now_stream_index，回复前需要还原
-    // Other messages (such as SetBufferLength) may be received and change _now_stream_index while waiting for the stream, so restore it before reply
+    // 等待流注册期间可能收到其他消息(例如SetBufferLength)并改变_now_stream_index、_recv_req_id，回复前需要还原
+    // Other messages (such as SetBufferLength) may be received and change _now_stream_index and _recv_req_id while waiting for the stream,
+    // so restore them before reply
     auto now_stream_index = _now_stream_index;
-    MediaSource::findAsync(media_info, weak_self.lock(), [weak_self, cb, media_info, now_stream_index](const MediaSource::Ptr &src){
+    auto recv_req_id = _recv_req_id;
+    MediaSource::findAsync(media_info, weak_self.lock(), [weak_self, cb, media_info, now_stream_index, recv_req_id](const MediaSource::Ptr &src){
         auto rtmp_src = dynamic_pointer_cast<RtmpMediaSource>(src);
         auto strong_self = weak_self.lock();
         if(strong_self){
-            strong_self->_media_info = media_info;
             strong_self->_now_stream_index = now_stream_index;
-            strong_self->sendPlayResponse("", rtmp_src);
+            strong_self->_recv_req_id = recv_req_id;
+            strong_self->sendPlayResponse("", media_info, rtmp_src);
         }
         cb(rtmp_src.operator bool());
     });
 }
 
-void RtmpSession::doPlay(AMFDecoder &dec){
+void RtmpSession::doPlay(const MediaInfo &media_info){
     std::shared_ptr<Ticker> ticker(new Ticker);
     weak_ptr<RtmpSession> weak_self = static_pointer_cast<RtmpSession>(shared_from_this());
     std::shared_ptr<onceToken> token(new onceToken(nullptr, [ticker,weak_self](){
@@ -370,38 +396,38 @@ void RtmpSession::doPlay(AMFDecoder &dec){
             DebugP(strong_self.get()) << "play 回复时间:" << ticker->elapsedTime() << "ms";
         }
     }));
+    // 与推流一致，必须使用发起鉴权时的媒体信息，并回复给当时的请求
+    // Same as publishing, the media info at the time of the authentication must be used, and the request at that time must be replied
     auto now_stream_index = _now_stream_index;
-    // 与推流一致，必须使用发起鉴权时的媒体信息
-    // Same as publishing, the media info at the time of the authentication must be used
-    auto media_info = _media_info;
-    Broadcast::AuthInvoker invoker = [weak_self, token, now_stream_index, media_info](const string &err) {
+    auto recv_req_id = _recv_req_id;
+    Broadcast::AuthInvoker invoker = [weak_self, token, now_stream_index, recv_req_id, media_info](const string &err) {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
             return;
         }
-        strong_self->async([weak_self, err, token, now_stream_index, media_info]() {
+        strong_self->async([weak_self, err, token, now_stream_index, recv_req_id, media_info]() {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
                 return;
             }
             strong_self->_now_stream_index = now_stream_index;
-            strong_self->_media_info = media_info;
-            strong_self->doPlayResponse(err, [token](bool) {});
+            strong_self->_recv_req_id = recv_req_id;
+            strong_self->doPlayResponse(err, media_info, [token](bool) {});
         });
     };
 
-    auto flag = NOTICE_EMIT(BroadcastMediaPlayedArgs, Broadcast::kBroadcastMediaPlayed, _media_info, invoker, *this);
+    auto flag = NOTICE_EMIT(BroadcastMediaPlayedArgs, Broadcast::kBroadcastMediaPlayed, media_info, invoker, *this);
     if (!flag) {
         // 该事件无人监听,默认不鉴权
-        doPlayResponse("", [token](bool) {});
+        doPlayResponse("", media_info, [token](bool) {});
     }
 }
 
 void RtmpSession::onCmd_play2(AMFDecoder &dec) {
-    doPlay(dec);
+    doPlay(_media_info);
 }
 
-string RtmpSession::getStreamId(const string &str){
+string RtmpSession::getStreamId(const string &str) const {
     string stream_id;
     string params;
     auto pos = str.find('?');
@@ -439,11 +465,9 @@ string RtmpSession::getStreamId(const string &str){
 
 void RtmpSession::onCmd_play(AMFDecoder &dec) {
     dec.load<AMFValue>(); /* NULL */
-    // 赋值为rtmp stream id 信息
-    _media_info.stream = getStreamId(dec.load<std::string>());
-    // 再解析url，切割url为app/stream_id (不一定符合rtmp url切割规范)
-    _media_info.parse(_media_info.getUrl());
-    doPlay(dec);
+    auto media_info = makeMediaInfo(dec.load<std::string>());
+    updateMediaInfo(media_info);
+    doPlay(media_info);
 }
 
 void RtmpSession::onCmd_pause(AMFDecoder &dec) {

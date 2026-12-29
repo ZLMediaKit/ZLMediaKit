@@ -214,27 +214,30 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
     }
     _is_pusher = true;
     auto full_url = parser.fullUrl();
-    _content_base = full_url;
+    auto content_base = full_url;
+    auto media_info = _media_info;
     if (end_with(full_url, ".sdp")) {
         //去除.sdp后缀，防止EasyDarwin推流器强制添加.sdp后缀
         full_url = full_url.substr(0, full_url.length() - 4);
-        _media_info.parse(full_url);
-        _media_info.protocol = overSsl() ? "rtsps" : "rtsp";
+        media_info.parse(full_url);
+        media_info.protocol = overSsl() ? "rtsps" : "rtsp";
     }
+    updateMediaInfo(media_info);
 
-    if (_media_info.app.empty() || _media_info.stream.empty()) {
+    if (media_info.app.empty() || media_info.stream.empty()) {
         //推流rtsp url必须最少两级(rtsp://host/app/stream_id)，不允许莫名其妙的推流url
         static constexpr auto err = "rtsp推流url非法,最少确保两级rtsp url";
         sendRtspResponse("403 Forbidden", {"Content-Type", "text/plain"}, err);
         throw SockException(Err_shutdown, StrPrinter << err << ":" << full_url);
     }
 
-    // 等待鉴权结果期间，可能收到其他流的请求，必须使用发起鉴权时的媒体信息
+    // 等待鉴权结果期间，可能收到其他流的请求，必须使用发起鉴权时的媒体信息，并回复给当时的请求
     // The request of another stream may be received while waiting for the authentication result, so the media info at the time
-    // of the authentication must be used
-    auto media_info = _media_info;
-    auto onRes = [this, parser, full_url, media_info](const string &err, const ProtocolOption &option) {
-        _media_info = media_info;
+    // of the authentication must be used, and the request at that time must be replied
+    auto cseq = _cseq;
+    auto onRes = [this, parser, full_url, content_base, media_info, cseq](const string &err, const ProtocolOption &option) {
+        _cseq = cseq;
+        updateMediaInfo(media_info);
         if (!err.empty()) {
             sendRtspResponse("401 Unauthorized", { "Content-Type", "text/plain" }, err);
             shutdown(SockException(Err_shutdown, StrPrinter << "401 Unauthorized:" << err));
@@ -242,7 +245,7 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
         }
 
         assert(!_push_src);
-        auto src = MediaSource::find(RTSP_SCHEMA, _media_info.vhost, _media_info.app, _media_info.stream);
+        auto src = MediaSource::find(RTSP_SCHEMA, media_info.vhost, media_info.app, media_info.stream);
         auto push_failed = (bool)src;
 
         while (src) {
@@ -265,11 +268,12 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
 
         if (push_failed) {
             sendRtspResponse("406 Not Acceptable", { "Content-Type", "text/plain" }, "Already publishing.");
-            string err = StrPrinter << "ANNOUNCE: Already publishing:" << _media_info.shortUrl() << endl;
+            string err = StrPrinter << "ANNOUNCE: Already publishing:" << media_info.shortUrl() << endl;
             throw SockException(Err_shutdown, err);
         }
 
         SdpParser sdpParser(parser.content());
+        _content_base = content_base;
         _sessionid = makeRandStr(12);
         _sdp_track = sdpParser.getAvailableTrack();
         _duration = sdpParser.getTrack(TrackTitle)->_duration;
@@ -286,7 +290,7 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
         }
 
         if (!_push_src) {
-            _push_src = std::make_shared<RtspMediaSourceImp>(_media_info);
+            _push_src = std::make_shared<RtspMediaSourceImp>(media_info);
             //获取所有权
             _push_src_ownership = _push_src->getOwnership();
             _push_src->setProtocolOption(option);
@@ -314,10 +318,18 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
     };
 
     //rtsp推流需要鉴权
-    auto flag = NOTICE_EMIT(BroadcastMediaPublishArgs, Broadcast::kBroadcastMediaPublish, MediaOriginType::rtsp_push, _media_info, invoker, *this);
+    auto flag = NOTICE_EMIT(BroadcastMediaPublishArgs, Broadcast::kBroadcastMediaPublish, MediaOriginType::rtsp_push, media_info, invoker, *this);
     if (!flag) {
         //该事件无人监听,默认不鉴权
         onRes("", ProtocolOption());
+    }
+}
+
+void RtspSession::updateMediaInfo(const MediaInfo &media_info) {
+    // 开始推流后，其他流的请求不能改变_media_info，否则流量统计等会算到其他流
+    // The requests of other streams can not change _media_info after publishing is started, otherwise the traffic would be counted to them
+    if (!_push_src) {
+        _media_info = media_info;
     }
 }
 
@@ -346,8 +358,9 @@ void RtspSession::handleReq_RECORD(const Parser &parser){
 
 void RtspSession::emitOnPlay(){
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
+    auto cseq = _cseq;
     //url鉴权回调
-    auto onRes = [weak_self](const string &err) {
+    auto onRes = [weak_self, cseq](const string &err) {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
             return;
@@ -358,6 +371,7 @@ void RtspSession::emitOnPlay(){
         }
         //鉴权结束，清除在途标志
         strong_self->_on_play_pending = false;
+        strong_self->_cseq = cseq;
         if (!err.empty()) {
             //播放url鉴权失败
             strong_self->sendRtspResponse("401 Unauthorized", {"Content-Type", "text/plain"}, err);
@@ -409,20 +423,22 @@ void RtspSession::handleReq_Describe(const Parser &parser) {
     //该请求中的认证信息
     auto authorization = parser["Authorization"];
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
+    auto cseq = _cseq;
     //rtsp专属鉴权是否开启事件回调
-    onGetRealm invoker = [weak_self, authorization](const string &realm) {
+    onGetRealm invoker = [weak_self, authorization, cseq](const string &realm) {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
             //本对象已经销毁
             return;
         }
         //切换到自己的线程然后执行
-        strong_self->async([weak_self, realm, authorization]() {
+        strong_self->async([weak_self, realm, authorization, cseq]() {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
                 //本对象已经销毁
                 return;
             }
+            strong_self->_cseq = cseq;
             if (realm.empty()) {
                 //无需rtsp专属认证, 那么继续url通用鉴权认证(on_play)
                 strong_self->emitOnPlay();
@@ -466,11 +482,13 @@ void RtspSession::getRtpTrackInfo(bool use_gop) {
 
 void RtspSession::onAuthSuccess() {
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
-    MediaSource::findAsync(_media_info, weak_self.lock(), [weak_self](const MediaSource::Ptr &src){
+    auto cseq = _cseq;
+    MediaSource::findAsync(_media_info, weak_self.lock(), [weak_self, cseq](const MediaSource::Ptr &src){
         auto strong_self = weak_self.lock();
         if(!strong_self){
             return;
         }
+        strong_self->_cseq = cseq;
         auto rtsp_src = dynamic_pointer_cast<RtspMediaSource>(src);
         if (!rtsp_src) {
             //未找到相应的MediaSource
@@ -533,19 +551,21 @@ void RtspSession::onAuthBasic(const string &realm, const string &auth_base64) {
     auto user = user_pwd_vec[0];
     auto pwd = user_pwd_vec[1];
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
-    onAuth invoker = [pwd, realm, weak_self](bool encrypted, const string &good_pwd) {
+    auto cseq = _cseq;
+    onAuth invoker = [pwd, realm, weak_self, cseq](bool encrypted, const string &good_pwd) {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
             //本对象已经销毁
             return;
         }
         //切换到自己的线程执行
-        strong_self->async([weak_self, good_pwd, pwd, realm]() {
+        strong_self->async([weak_self, good_pwd, pwd, realm, cseq]() {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
                 //本对象已经销毁
                 return;
             }
+            strong_self->_cseq = cseq;
             //base64忽略encrypted参数，上层必须传入明文密码
             if (pwd == good_pwd) {
                 //提供的密码且匹配正确
@@ -594,7 +614,9 @@ void RtspSession::onAuthDigest(const string &realm,const string &auth_md5){
         return ;
     }
 
-    auto realInvoker = [this,realm,nonce,uri,username,response](bool ignoreAuth,bool encrypted,const string &good_pwd){
+    auto cseq = _cseq;
+    auto realInvoker = [this,realm,nonce,uri,username,response,cseq](bool ignoreAuth,bool encrypted,const string &good_pwd){
+        _cseq = cseq;
         if(ignoreAuth){
             //忽略认证
             TraceP(this) << "auth ignored";
@@ -911,6 +933,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         InfoP(this) << "only play selected track: " << getTrackString(_target_play_track);
     }
     size_t rtp_cout = 0;
+    auto cseq = _cseq;
     std::vector<RtspMediaSource::RingDataType> send_rtp_cache;
     _on_send_rtp = [=](const RtspMediaSource::RingDataType &pack, bool is_key) mutable {
         if (!use_gop) {
@@ -969,6 +992,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
             // 直播
             res_header.emplace("Range", "npt=0.00-");
         }
+        _cseq = cseq;
         sendRtspResponse("200 OK", res_header);
         for (auto &cache : send_rtp_cache) {
             sendRtpPacket(cache);
