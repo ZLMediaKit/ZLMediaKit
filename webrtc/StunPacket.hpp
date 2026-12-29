@@ -8,6 +8,35 @@
  * may be found in the AUTHORS file in the root of the source tree.
 */
 
+/*
+ * 本文件部分代码修改自 mediasoup(https://github.com/versatica/mediasoup)，上游文件如下，
+ * 这些代码适用本注释末尾所附的 mediasoup 许可证。
+ *
+ * Parts of this file are modified from mediasoup (https://github.com/versatica/mediasoup).
+ * The upstream files are listed below. These parts are covered by the mediasoup license
+ * reproduced at the end of this comment.
+ *
+ * - worker/include/RTC/StunPacket.hpp
+ *
+ * mediasoup license:
+ *
+ * ISC License
+ *
+ * Copyright © 2015, Iñaki Baz Castillo <ibc@aliax.net>
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
 #ifndef ZLMEDIAKIT_WEBRTC_STUN_PACKET_HPP
 #define ZLMEDIAKIT_WEBRTC_STUN_PACKET_HPP
 

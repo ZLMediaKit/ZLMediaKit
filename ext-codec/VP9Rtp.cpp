@@ -8,6 +8,84 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+/*
+ * 本文件部分代码修改自 Licode(https://github.com/lynckia/licode)和 WebRTC(https://webrtc.googlesource.com/src)，
+ * 上游文件及其版权声明如下，这些代码适用本注释末尾所附的 Licode 和 WebRTC 许可证。
+ * 其中 Licode 的 RtpVP9Parser.cpp 注明其包含 WebRTC 的代码。
+ * WebRTC 另外提供了专利授权，见 WebRTC 源码根目录下的 PATENTS 文件。
+ *
+ * Parts of this file are modified from Licode (https://github.com/lynckia/licode) and
+ * WebRTC (https://webrtc.googlesource.com/src).
+ * The upstream files and their copyright notices are listed below. These parts are
+ * covered by the Licode and WebRTC licenses reproduced at the end of this comment.
+ * RtpVP9Parser.cpp of Licode states that it contains code of WebRTC.
+ * WebRTC also provides a patent grant, see the PATENTS file in the root of the WebRTC source tree.
+ *
+ * - Licode: erizo/src/erizo/rtp/RtpVP9Parser.h
+ * - Licode: erizo/src/erizo/rtp/RtpVP9Parser.cpp
+ *   Copyright (c) 2012 The WebRTC project authors. All Rights Reserved.
+ * - WebRTC: modules/video_coding/codecs/interface/common_constants.h
+ *   Copyright (c) 2016 The WebRTC project authors. All Rights Reserved.
+ * - WebRTC: modules/rtp_rtcp/source/rtp_format_vp8.cc
+ *   Copyright (c) 2011 The WebRTC project authors. All Rights Reserved.
+ *
+ * Licode license:
+ *
+ * MIT License
+ *
+ * Copyright (c) 2012 Universidad Politécnica de Madrid
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * WebRTC license:
+ *
+ * Copyright (c) 2011, The WebRTC project authors. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met:
+ *
+ *   * Redistributions of source code must retain the above copyright
+ *     notice, this list of conditions and the following disclaimer.
+ *
+ *   * Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in
+ *     the documentation and/or other materials provided with the
+ *     distribution.
+ *
+ *   * Neither the name of Google nor the names of its contributors may
+ *     be used to endorse or promote products derived from this software
+ *     without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #include "VP9Rtp.h"
 #include "Extension/Frame.h"
 #include "Common/config.h"
