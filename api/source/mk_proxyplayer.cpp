@@ -107,5 +107,10 @@ API_EXPORT void API_CALL mk_proxy_player_set_on_play_result(mk_proxy_player ctx,
 API_EXPORT int API_CALL mk_proxy_player_total_reader_count(mk_proxy_player ctx){
     assert(ctx);
     PlayerProxy::Ptr &obj = *((PlayerProxy::Ptr *) ctx);
-    return obj->totalReaderCount();
+    try {
+        return obj->totalReaderCount();
+    } catch (std::exception &ex) {
+        WarnL << "totalReaderCount failed: " << ex.what();
+        return -1;
+    }
 }
