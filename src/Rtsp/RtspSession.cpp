@@ -981,9 +981,12 @@ void RtspSession::handleReq_Play(const Parser &parser) {
 
     setSocketFlags();
 
-    if (!_play_reader && _rtp_type != Rtsp::RTP_MULTICAST) {
+    if (!_play_reader) {
         weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
-        _play_reader = play_src->getRing()->attach(getPoller(), use_gop);
+        // 组播的rtp由RtpMultiCaster发送，此读取器只用于回复PLAY；播放器收不到gop缓存，所以等待下一个rtp
+        // The rtp packets of multicast are sent by RtpMultiCaster, and this reader is only used to reply to PLAY; the player does not
+        // receive the gop cache, so wait for the next rtp packet
+        _play_reader = play_src->getRing()->attach(getPoller(), use_gop && _rtp_type != Rtsp::RTP_MULTICAST);
         _play_reader->setGetInfoCB([weak_self]() {
             Any ret;
             ret.set(static_pointer_cast<Session>(weak_self.lock()));
@@ -1005,6 +1008,12 @@ void RtspSession::handleReq_Play(const Parser &parser) {
                 auto again = strong_self->_on_send_rtp(pack, is_key);
                 if (!again) {
                     strong_self->_on_send_rtp = nullptr;
+                    if (strong_self->_rtp_type == Rtsp::RTP_MULTICAST) {
+                        // 已回复PLAY，不再需要读取器；组播不使用gop缓存，所以不会在setReadCB2内部执行到此处，可以释放
+                        // PLAY is replied, so the reader is not needed any more; it can be released, because the gop cache is not used by
+                        // multicast and this is never executed inside setReadCB2
+                        strong_self->_play_reader = nullptr;
+                    }
                 }
                 return;
             }
