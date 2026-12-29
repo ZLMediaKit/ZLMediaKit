@@ -117,6 +117,8 @@ void test(const string &work_dir) {
     makeMP4(sibling, 200);
     makeMP4(vhost_a_file, 50);
     makeMP4(vhost_b_file, 200);
+    // 去掉点播目录前缀时必须按完整的目录名匹配，否则兄弟目录中的文件会变成该文件
+    makeMP4(root + "record/_other/c.mp4", 200);
     makeMP4(root + "record/semi;colon/a.mp4", 50);
 
     mINI::Instance()[Protocol::kMP4SavePath] = work_dir + "root";
@@ -217,6 +219,14 @@ void test(const string &work_dir) {
         openDuration("dir_with_symlink_subdir") == len_a + len_outside,
         "directory containing admin subdir symlink should remain playable");
 #endif
+
+    // 开启虚拟主机后，点播目录位于该虚拟主机的目录内
+    makeMP4(root + DEFAULT_VHOST + "/record/live/a.mp4", 150);
+    const auto len_vhost = openDuration("api", root + DEFAULT_VHOST + "/record/live/a.mp4");
+    mINI::Instance()[General::kEnableVhost] = 1;
+    NoticeCenter::Instance().emitEvent(Broadcast::kBroadcastReloadConfig);
+    expect(len_vhost > len_b && openDuration("live/a.mp4") == len_vhost, "vod should use the directory of the vhost");
+    expect(openDuration("live/a.mp4;live/a.mp4") == 2 * len_vhost, "multi files should use the directory of the vhost");
 }
 
 } // namespace
