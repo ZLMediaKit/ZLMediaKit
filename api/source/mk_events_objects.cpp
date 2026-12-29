@@ -313,6 +313,17 @@ API_EXPORT void API_CALL mk_media_source_set_speed(const mk_media_source ctx, fl
     src->getOwnerPoller()->async([=]() mutable {  src->speed(speed); });
 }
 
+API_EXPORT mk_thread API_CALL mk_media_source_get_owner_thread(const mk_media_source ctx) {
+    assert(ctx);
+    MediaSource *src = (MediaSource *)ctx;
+    try {
+        return (mk_thread)src->getOwnerPoller().get();
+    } catch (std::exception &ex) {
+        WarnL << "getOwnerPoller failed: " << ex.what();
+        return nullptr;
+    }
+}
+
 API_EXPORT void API_CALL mk_media_source_start_send_rtp(const mk_media_source ctx, const char *dst_url, uint16_t dst_port, const char *ssrc, int con_type, on_mk_media_source_send_rtp_result cb, void *user_data) {
     mk_media_source_start_send_rtp2(ctx, dst_url, dst_port, ssrc, con_type, cb, user_data, nullptr);
 }
