@@ -19,6 +19,7 @@
 #include <windows.h>
 #endif
 
+#include <cerrno>
 #include <csignal>
 #include <stdexcept>
 #include "Process.h"
@@ -252,6 +253,11 @@ static bool s_wait(pid_t pid, void *handle, int *exit_code_ptr, bool block) {
         *exit_code_ptr = exit_code;
     }
     if (p < 0) {
+        if (errno == EINTR) {
+            // 被信号打断，不代表子进程已经退出
+            // Interrupted by a signal, which does not mean that the child process has exited
+            return s_wait(pid, handle, exit_code_ptr, block);
+        }
         WarnL << "waitpid failed, pid=" << pid << ", err=" << get_uv_errmsg();
         return false;
     }
@@ -363,9 +369,8 @@ static void s_kill(pid_t pid, void *handle, int max_delay, bool force) {
 }
 
 void Process::kill(int max_delay, bool force) {
-    if (_pid <= 0) {
-        return;
-    }
+    // 子进程不存在或已被回收时，s_kill不做任何事，但下面的资源仍需释放
+    // s_kill does nothing if there is no child process or it is already reaped, but the resources below still have to be released
     s_kill(_pid, _handle, max_delay, force);
     _pid = -1;
 #ifdef _WIN32
@@ -388,7 +393,13 @@ Process::~Process() {
 Process::Process() {}
 
 bool Process::wait(bool block) {
-    return s_wait(_pid, _handle, &_exit_code, block);
+    if (s_wait(_pid, _handle, &_exit_code, block)) {
+        return true;
+    }
+    // 子进程已被回收，其pid可能被系统分配给其他进程，不能再使用
+    // The child process is reaped, its pid may be reused by another process, so it must not be used any more
+    _pid = -1;
+    return false;
 }
 
 int Process::exit_code() {

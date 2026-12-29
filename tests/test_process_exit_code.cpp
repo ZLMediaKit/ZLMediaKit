@@ -8,10 +8,12 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
-// 子进程被杀死或者无法获取其退出状态时，不能当作正常退出
-// A child process that is killed, or whose exit status is not available, must not be regarded as a normal exit
+// 子进程被杀死或者无法获取其退出状态时，不能当作正常退出；子进程被回收后，不能再使用其pid
+// A child process that is killed, or whose exit status is not available, must not be regarded as a normal exit. The pid of a child
+// process must not be used any more after it is reaped
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <fcntl.h>
@@ -26,12 +28,16 @@
 #include "Util/uv_errno.h"
 
 static int s_term_count = 0;
+static int s_stale_count = 0;
+static int s_block_count = 0;
+static bool s_interrupt_wait = false;
 
 // 只允许给还未回收的子进程发信号，否则可能误杀其他进程
 // Only send signals to a child process that is not reaped yet, otherwise another process may be killed
 static int hookKill(pid_t pid, int sig) {
     siginfo_t info;
     if (pid <= 1 || waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+        ++s_stale_count;
         errno = ESRCH;
         return -1;
     }
@@ -39,14 +45,50 @@ static int hookKill(pid_t pid, int sig) {
     return ::kill(pid, sig);
 }
 
+// 模拟等待时被信号打断
+// Simulate that it is interrupted by a signal
+static pid_t hookWaitpid(pid_t pid, int *status, int options) {
+    if (s_interrupt_wait) {
+        s_interrupt_wait = false;
+        errno = EINTR;
+        return -1;
+    }
+    return waitpid(pid, status, options);
+}
+
+// 检查子进程的栈是否释放
+// Check that the stack of the child process is released
+static void *hookMalloc(size_t size) {
+    ++s_block_count;
+    return malloc(size);
+}
+
+static void hookFree(void *ptr) {
+    --s_block_count;
+    free(ptr);
+}
+
 #define kill hookKill
+#define waitpid hookWaitpid
+#define malloc hookMalloc
+#define free hookFree
 #include "../server/Process.cpp"
+#undef waitpid
+#undef malloc
+#undef free
 
 static int s_failed = 0;
 
 static void check(const string &name, int exit_code, int expected) {
     if (exit_code != expected) {
         cerr << name << ": exit code is " << exit_code << ", expected " << expected << endl;
+        ++s_failed;
+    }
+}
+
+static void expect(bool cond, const string &message) {
+    if (!cond) {
+        cerr << message << endl;
         ++s_failed;
     }
 }
@@ -62,6 +104,17 @@ int main() {
     // It may be ignored by the launcher
     signal(SIGCHLD, SIG_DFL);
 
+    {
+        Process process;
+        check("run and destroy", runShell(process, "exit 3"), 3);
+        expect(!process.wait(false), "it is not running after it is reaped");
+        process.kill(0, true);
+        check("kill after it is reaped", process.exit_code(), 3);
+        check("run again", runShell(process, "exit 4"), 4);
+    }
+    expect(s_stale_count == 0, "no signal is sent after the child process is reaped");
+    expect(s_block_count == 0, "the stack is released after the child process is reaped");
+
     // 后面的用例复用同一个对象
     // The same object is reused by all the cases below
     Process process;
@@ -75,15 +128,15 @@ int main() {
 
     check("normal exit before kill", runShell(process, "exit 0"), 0);
     process.run("/bin/sh -c 'exec sleep 60'", "");
-    if (!process.wait(false)) {
-        cerr << "the process is expected to be running" << endl;
-        ++s_failed;
-    }
+    expect(process.wait(false), "it is running");
+    s_interrupt_wait = true;
+    expect(process.wait(false), "it is still running if waitpid is interrupted");
     process.kill(0, true);
-    if (s_term_count) {
-        cerr << "the process is expected to be killed at once" << endl;
-        ++s_failed;
-    }
+    // 重复调用时没有作用
+    // It does nothing if it is called again
+    process.kill(0, true);
+    expect(s_term_count == 0, "it is killed at once");
+    expect(!process.wait(false), "it is not running after it is killed");
     process.wait(true);
     check("wait after kill", process.exit_code(), -1);
     check("run after kill", runShell(process, "exit 5"), 5);
@@ -93,6 +146,7 @@ int main() {
     signal(SIGCHLD, SIG_IGN);
     check("exit status not available", runShell(process, "exit 0"), -1);
 
+    expect(s_stale_count == 0, "no signal is sent to a process that is already reaped");
     if (s_failed) {
         return 1;
     }
