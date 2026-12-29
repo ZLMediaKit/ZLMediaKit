@@ -21,6 +21,7 @@
 #include "Network/Socket.h"
 #include "Poller/EventPoller.h"
 #include "Util/NoticeCenter.h"
+#include "Util/TimeTicker.h"
 #include "../webrtc/IceTransport.hpp"
 
 using namespace std;
@@ -36,11 +37,44 @@ void expect(bool cond, const string &message) {
 }
 
 // allocation 存活计时改用 Ticker 后，无法回写绝对时间戳；
-// 通过“先休眠一段足够长的时间，再看 elapsedTime() 是否被 reset”来判定保活行为。
-constexpr uint64_t kIdleSleepMs = 40;
+// 通过“先等待 elapsedTime() 超过阈值，再看它是否被 reset”来判定保活行为。
 constexpr uint64_t kRefreshThresholdMs = 20;
-void sleepMs(uint64_t ms) {
-    this_thread::sleep_for(chrono::milliseconds(ms));
+
+// 端口池至少需要36个端口
+// The port pool requires at least 36 ports
+constexpr uint16_t kPortCount = 36;
+uint16_t s_first_port = 0;
+
+// socket在其所属的poller线程关闭，等待之前释放的socket全部关闭
+// A socket is closed in its poller thread, so wait for all the sockets released before to be closed
+void waitSocketClosed() {
+    EventPollerPool::Instance().for_each([](const TaskExecutor::Ptr &executor) { executor->sync([]() {}); });
+}
+
+// 查找一段空闲的端口作为中继端口，从30000开始可避开各系统的随机端口范围。这段端口之后的一个端口由返回的socket独占，
+// 同时运行的其他测试进程会因此跳过这一段
+// Find a range of free ports as the relay ports. Starting from 30000 avoids the random ports of all the systems. The port following
+// the range is exclusively used by the returned socket, so that this range is skipped by another process of this test
+Socket::Ptr reservePorts() {
+    auto poller = EventPollerPool::Instance().getPoller();
+    for (uint16_t first = 30000; first + kPortCount < 32768; first += kPortCount + 1) {
+        vector<Socket::Ptr> sockets;
+        for (int port = first + kPortCount; port >= first; --port) {
+            auto socket = Socket::createSocket(poller);
+            if (!socket->bindUdpSock(static_cast<uint16_t>(port), SockUtil::get_local_ip(), false)) {
+                break;
+            }
+            sockets.emplace_back(std::move(socket));
+        }
+        if (sockets.size() == kPortCount + 1u) {
+            s_first_port = first;
+            auto guard = sockets.front();
+            sockets.clear();
+            waitSocketClosed();
+            return guard;
+        }
+    }
+    throw runtime_error("no free ports for the test");
 }
 
 class TestSocketHelper : public SocketHelper {
@@ -85,6 +119,13 @@ public:
     }
     const string &allocationTransactionId() const { return _allocation_transaction_id; }
     uint64_t allocationElapsedTime() const { return _allocation_ticker.elapsedTime(); }
+    // 等待存活计时超过阈值，之后只要没有被 reset 就一直超过
+    // Wait for the elapsed time to exceed the threshold. It stays so unless it is reset
+    void waitIdle() const {
+        while (allocationElapsedTime() <= kRefreshThresholdMs) {
+            this_thread::sleep_for(chrono::milliseconds(1));
+        }
+    }
     size_t allocationCount() const { return _relayed_pairs.size(); }
     SocketHelper::Ptr relaySocket(const Pair::Ptr &pair) const {
         auto peer_addr = SockUtil::make_sockaddr(pair->get_peer_ip().data(), pair->get_peer_port());
@@ -134,7 +175,7 @@ void testAllocateHandlers() {
     auto retransmission = make_shared<TestIceServer>(poller);
     retransmission->seedAllocation(owner, original_id);
     auto seeded_socket = retransmission->relaySocket(owner);
-    sleepMs(kIdleSleepMs);
+    retransmission->waitIdle();
     retransmission->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, original_id.c_str()), owner);
     expectResponse(retransmission->response(), StunPacket::Class::SUCCESS_RESPONSE, StunPacket::Method::ALLOCATE);
     expect(retransmission->relaySocket(owner) == seeded_socket,
@@ -144,7 +185,7 @@ void testAllocateHandlers() {
 
     auto mismatch = make_shared<TestIceServer>(poller);
     mismatch->seedAllocation(owner, original_id);
-    sleepMs(kIdleSleepMs);
+    mismatch->waitIdle();
     mismatch->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0002"), owner);
     expectResponse(mismatch->response(), StunPacket::Class::ERROR_RESPONSE, StunPacket::Method::ALLOCATE,
                    StunAttrErrorCode::Code::AllocationMismatch);
@@ -164,7 +205,7 @@ void testRefreshHandlers() {
     for (int lifetime : {600, 0}) {
         auto server = make_shared<TestIceServer>(poller);
         server->seedAllocation(owner, allocation_id);
-        sleepMs(kIdleSleepMs);
+        server->waitIdle();
         server->handleRefreshRequest(makeRequest(StunPacket::Method::REFRESH,
                                                  lifetime ? "refresh00001" : "refresh00002", lifetime), other);
         expectResponse(server->response(), StunPacket::Class::ERROR_RESPONSE, StunPacket::Method::REFRESH,
@@ -176,10 +217,14 @@ void testRefreshHandlers() {
 
     auto refresh = make_shared<TestIceServer>(poller);
     refresh->seedAllocation(owner, allocation_id);
-    sleepMs(kIdleSleepMs);
+    refresh->waitIdle();
+    Ticker since_refresh;
     refresh->handleRefreshRequest(makeRequest(StunPacket::Method::REFRESH, "refresh00003", 600), owner);
     expectResponse(refresh->response(), StunPacket::Class::SUCCESS_RESPONSE, StunPacket::Method::REFRESH);
-    expect(refresh->allocationElapsedTime() <= kRefreshThresholdMs, "owner Refresh should update allocation lifetime");
+    // 存活计时在since_refresh之后被reset，所以不会比它大，与机器快慢无关
+    // The elapsed time is reset after since_refresh starts, so it can not be greater, no matter how slow the machine is
+    auto elapsed = refresh->allocationElapsedTime();
+    expect(elapsed <= since_refresh.elapsedTime(), "owner Refresh should update allocation lifetime");
     expect(refresh->allocationCount() == 1, "owner Refresh should preserve the allocation");
 
     auto remove = make_shared<TestIceServer>(poller);
@@ -194,7 +239,7 @@ void testRefreshHandlers() {
 void testAllocateCapacityFailure() {
     auto poller = EventPollerPool::Instance().getPoller();
     vector<TestIceServer::Ptr> allocations;
-    for (uint16_t index = 0; index < 36; ++index) {
+    for (uint16_t index = 0; index < kPortCount; ++index) {
         auto server = make_shared<TestIceServer>(poller);
         auto pair = makePair(poller, "127.0.0.1", static_cast<uint16_t>(41000 + index));
         server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "fillport0001"), pair);
@@ -234,17 +279,11 @@ void testAllocateInvalidLocalIp() {
 }
 
 #if !defined(_WIN32)
-// socket在其所属的poller线程关闭，等待之前释放的socket全部关闭
-// A socket is closed in its poller thread, so wait for all the sockets released before to be closed
-void waitSocketClosed() {
-    EventPollerPool::Instance().for_each([](const TaskExecutor::Ptr &executor) { executor->sync([]() {}); });
-}
-
 void testAllocateOccupiedPort() {
     auto poller = EventPollerPool::Instance().getPoller();
     set<uint16_t> free_ports;
-    for (uint16_t port = 61000; port < 61036; ++port) {
-        free_ports.emplace(port);
+    for (uint16_t index = 0; index < kPortCount; ++index) {
+        free_ports.emplace(static_cast<uint16_t>(s_first_port + index));
     }
     // 只留下3个空闲端口
     // Leave only 3 free ports
@@ -306,7 +345,10 @@ void testAllocateOccupiedPort() {
 
 int main() {
     try {
-        mINI::Instance()["rtc.port_range"] = "61000-61036";
+        auto guard = reservePorts();
+        // 左闭右开
+        // The end is exclusive
+        mINI::Instance()["rtc.port_range"] = to_string(s_first_port) + "-" + to_string(s_first_port + kPortCount);
         NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
 
         testAllocateHandlers();
