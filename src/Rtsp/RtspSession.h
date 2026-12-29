@@ -274,6 +274,9 @@ private:
     // QuickTime requests for RTSP will generate two TCP connections,
     // 一次发送 get 一次发送post，需要通过x-sessioncookie关联起来  [AUTO-TRANSLATED:f29a653f]
     // one for sending GET and one for sending POST. They need to be associated through x-sessioncookie.
+    // 会话只能是其中一端，发送过get的不能再作为post端
+    // The session can only be one end of them, it can not be the POST one after sending GET
+    bool _is_http_getter = false;
     std::string _http_x_sessioncookie;
     std::function<void(const toolkit::Buffer::Ptr &)> _on_recv;
     ////////// rtcp ////////////////

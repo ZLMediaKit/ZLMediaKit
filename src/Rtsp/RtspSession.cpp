@@ -1034,6 +1034,7 @@ void RtspSession::handleReq_Teardown(const Parser &parser) {
 }
 
 void RtspSession::handleReq_Get(const Parser &parser) {
+    _is_http_getter = true;
     _http_x_sessioncookie = parser["x-sessioncookie"];
     sendRtspResponse("200 OK",
                      {"Cache-Control","no-store",
@@ -1047,6 +1048,7 @@ void RtspSession::handleReq_Get(const Parser &parser) {
 }
 
 void RtspSession::handleReq_Post(const Parser &parser) {
+    CHECK(!_is_http_getter, "http getter can not be used as http poster");
     lock_guard<recursive_mutex> lock(g_mtxGetter);
     string sessioncookie = parser["x-sessioncookie"];
     //Poster 找到 Getter
