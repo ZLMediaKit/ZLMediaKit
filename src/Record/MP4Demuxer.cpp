@@ -249,15 +249,18 @@ static string canonicalizeExistingPath(const string &path) {
     if (handle == INVALID_HANDLE_VALUE) {
         return "";
     }
-    DWORD required = GetFinalPathNameByHandleA(handle, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (required == 0) {
-        CloseHandle(handle);
-        return "";
+    // 使用 VOLUME_NAME_NT（不依赖盘符），以兼容无盘符的 NTFS 挂载点与 SMB/UNC 共享
+    // Use VOLUME_NAME_NT (drive-letter-independent) so drive-less NTFS mount points and UNC shares resolve consistently
+    static constexpr DWORD kFinalPathFlags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
+    string resolved(MAX_PATH, '\0');
+    DWORD written = GetFinalPathNameByHandleA(handle, &resolved[0], static_cast<DWORD>(resolved.size()), kFinalPathFlags);
+    if (written >= resolved.size()) {
+        // 缓冲区不足时返回值包含末尾 '\0'，按需扩容后重取一次
+        resolved.resize(static_cast<size_t>(written) + 1, '\0');
+        written = GetFinalPathNameByHandleA(handle, &resolved[0], static_cast<DWORD>(resolved.size()), kFinalPathFlags);
     }
-    string resolved(required, '\0');
-    DWORD written = GetFinalPathNameByHandleA(handle, &resolved[0], required, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     CloseHandle(handle);
-    if (written == 0 || written >= required) {
+    if (written == 0 || written >= resolved.size()) {
         return "";
     }
     resolved.resize(written);
