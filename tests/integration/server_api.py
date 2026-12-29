@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks the hot update of the keep-alive hook, getSnap with force and close_streams with a real MediaServer.
 
-Run it by hand, it takes about 25 seconds and is not a part of ctest or the CI:
+Run it by hand, it takes about 30 seconds and is not a part of ctest or the CI:
     python3 tests/integration/server_api.py --server <path of MediaServer>
 Only the standard library of Python is needed: ffmpeg is replaced by a small script, and the server only binds loopback.
 
@@ -12,11 +12,13 @@ cover this.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import configparser
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
 import secrets
+import signal
 import socket
 import struct
 import subprocess
@@ -29,12 +31,14 @@ import urllib.request
 
 import av1_rtmp_metadata as integration
 
-# Each picture is different; exits with an error if the file "fail" exists.
+# Each picture is different; exits with an error if the file "fail" exists. The pictures requested at the same time are written before
+# any of them is read by the server, so a file shared by several requests is always noticed.
 FAKE_FFMPEG = '''import os, sys, time
 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fail')):
     sys.exit(1)
 with open(sys.argv[2], 'wb') as out:
     out.write(b'picture %d %d' % (os.getpid(), time.time_ns()))
+time.sleep(0.3)
 '''
 
 
@@ -100,10 +104,10 @@ def check_keepalive(api, hook, work):
     api.set_config(alive_interval=1)
     expect(len(hook.received('/a', 6, 2)) == 2, 'a shorter interval does not take effect')
 
-    api.set_config(alive_interval=3)
-    # The first one may be scheduled by the previous interval.
-    times = hook.received('/a', 10, 3)
-    expect(len(times) == 3 and times[2] - times[1] > 2.4, 'a longer interval does not take effect')
+    api.set_config(alive_interval=4)
+    # The first one may be scheduled by the previous interval. 2 seconds is far from both intervals, so a slow machine does not matter.
+    times = hook.received('/a', 15, 3)
+    expect(len(times) == 3 and times[2] - times[1] > 2, 'a longer interval does not take effect')
 
     api.set_config(alive_interval=1, on_server_keepalive=hook.url('/b'))
     expect(len(hook.received('/b', 6, 2)) == 2, 'another url does not take effect')
@@ -122,6 +126,7 @@ def check_keepalive(api, hook, work):
 
 
 def check_force_snap(api, hook, work):
+    """The server has several threads, otherwise the pictures would be taken one by one."""
     def files():
         return {path.relative_to(work): path.read_bytes() for path in (work / 'snap').rglob('*') if path.is_file()}
 
@@ -191,13 +196,36 @@ def check_close_streams(api, hook, work):
         publisher.close()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--server', type=Path, required=True)
-    server = parser.parse_args().server.resolve()
-    hook = HookServer()
-    failed = 0
-    with tempfile.TemporaryDirectory(prefix='zlm-api-') as tmp:
+def print_log(work):
+    for path in sorted(work.glob('server-*.log')):
+        print('---- the end of %s ----' % path.name)
+        print('\n'.join(path.read_text(errors='replace').splitlines()[-40:]), flush=True)
+
+
+def exit_on_sigterm(*args):
+    # The default action does not clean up anything. Another SIGTERM must not interrupt the cleanup.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(128 + signal.SIGTERM)
+
+
+@contextmanager
+def defer_sigterm():
+    """SIGTERM takes effect in the end, instead of interrupting the code inside."""
+    pending = []
+    previous = signal.signal(signal.SIGTERM, lambda *args: pending.append(args))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if pending:
+            exit_on_sigterm()
+
+
+@contextmanager
+def media_server(server, hook, threads):
+    """Starts a server in a temporary directory, both are cleaned up in the end."""
+    directory = tempfile.TemporaryDirectory(prefix='zlm-api-')
+    with directory as tmp:
         work = Path(tmp).resolve()
         (work / 'ffmpeg.py').write_text(FAKE_FFMPEG)
         cfg = configparser.ConfigParser(interpolation=None)
@@ -232,33 +260,50 @@ def main():
         processes = []
 
         def start(command, name):
-            # Only one thread, see check_close_streams
-            command[command.index('-t') + 1] = '1'
-            with (work / (name + '.log')).open('w') as log:
+            command[command.index('-t') + 1] = str(threads)
+            with (work / (name + '.log')).open('w') as log, defer_sigterm():
                 process = subprocess.Popen(command, cwd=work, stdout=log, stderr=subprocess.STDOUT)
-            processes.append(process)
+                processes.append(process)
             return process
 
         try:
-            _, http_port, _ = integration.start_server(server, cfg, work, start)
-            api = Api(http_port, rtsp_port, cfg['api']['secret'])
-            for check in (check_keepalive, check_force_snap, check_close_streams):
+            try:
+                _, http_port, _ = integration.start_server(server, cfg, work, start)
+            except RuntimeError:
+                print_log(work)
+                raise
+            yield Api(http_port, rtsp_port, cfg['api']['secret']), work
+        finally:
+            with defer_sigterm():
+                for process in processes:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                directory.cleanup()
+
+
+def main():
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--server', type=Path, required=True)
+    server = parser.parse_args().server.resolve()
+    hook = HookServer()
+    failed = 0
+    for threads, checks in ((1, (check_keepalive, check_close_streams)), (4, (check_force_snap,))):
+        with media_server(server, hook, threads) as (api, work):
+            for check in checks:
                 try:
                     check(api, hook, work)
                     print('PASS: ' + check.__name__, flush=True)
                 except (RuntimeError, OSError) as ex:
                     print('FAIL: %s: %s' % (check.__name__, ex), flush=True)
+                    print_log(work)
                     failed += 1
-        finally:
-            for process in processes:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-            hook.shutdown()
+    hook.shutdown()
     return failed
 
 
