@@ -1048,12 +1048,6 @@ SocketHelper::Ptr IceServer::allocateRelayed(const Pair::Ptr& pair) {
         return relayed_it->second.second->_socket;
     }
 
-    auto port = PortManager<0>::Instance().getSinglePort();
-    if (!port) {
-        WarnL << "No available TURN relay port";
-        return nullptr;
-    }
-
     std::string local_ip;
 
     GET_CONFIG_FUNC(std::vector<std::string>, interfaces, Rtc::kInterfaces, [](string str) {
@@ -1099,7 +1093,28 @@ SocketHelper::Ptr IceServer::allocateRelayed(const Pair::Ptr& pair) {
         }
     }
 
-    auto socket = createRelayedUdpSocket(pair->get_peer_ip(), pair->get_peer_port(), local_ip, *port);
+    // 端口池中的端口可能已被其他socket占用(例如系统分配的随机端口)，需更换端口重试；端口归还时放在队列末尾，
+    // 先取新端口再归还旧端口，确保不会重复尝试同一个
+    // A port of the pool may be in use by another socket, such as a random port allocated by the system, so try another one. A
+    // returned port is put at the end of the pool, and the new port is taken before the old one is returned, so that the same port is
+    // not tried again
+    std::shared_ptr<uint16_t> port;
+    SocketHelper::Ptr socket;
+    for (int try_count = 0; try_count < 3 && !socket; ++try_count) {
+        port = PortManager<0>::Instance().getSinglePort();
+        if (!port) {
+            break;
+        }
+        socket = createRelayedUdpSocket(pair->get_peer_ip(), pair->get_peer_port(), local_ip, *port);
+        if (!socket->getSock()->alive()) {
+            socket = nullptr;
+        }
+    }
+    if (!socket) {
+        WarnL << "No available TURN relay port, local ip: " << local_ip;
+        return nullptr;
+    }
+
     auto relayed_pair = std::make_shared<Pair>(socket);
     weak_ptr<IceServer> weak_self = static_pointer_cast<IceServer>(shared_from_this());
     _relayed_pairs.emplace(peer_addr, std::make_pair(std::move(port), relayed_pair));

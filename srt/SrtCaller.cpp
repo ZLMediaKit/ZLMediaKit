@@ -93,7 +93,18 @@ void SrtCaller::onConnect() {
     if (!_socket->bindUdpSock(0, _url._addr.ss_family == AF_INET ? "0.0.0.0" : "::", false)) {
         // 端口或文件描述符耗尽时会失败，此时应立即回调，否则要等到握手超时
         // It fails if the ports or the file descriptors are used up. Report it at once instead of waiting for the handshake timeout
-        onResult(SockException(Err_other, StrPrinter << "open udp socket failed: " << get_uv_errmsg(true)));
+        SockException ex(Err_other, StrPrinter << "open udp socket failed: " << get_uv_errmsg(true));
+        // 本函数可能在play/publish中同步执行，而回调中可能释放播放器或推流器，所以要延后到play/publish返回之后；
+        // 使用握手定时器，teardown或者重新连接时会一并取消
+        // This function may be executed synchronously by play/publish, and the player or the pusher may be released in the callback, so
+        // delay it until play/publish returns. The handshake timer is used, which is cancelled on teardown or reconnecting
+        weak_ptr<SrtCaller> weak_self = shared_from_this();
+        _handleshake_timer = std::make_shared<Timer>(0.0f, [weak_self, ex]() {
+            if (auto strong_self = weak_self.lock()) {
+                strong_self->onResult(ex);
+            }
+            return false;
+        }, getPoller());
         return;
     }
     _socket->bindPeerAddr((struct sockaddr *)&_url._addr, 0, true);

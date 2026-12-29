@@ -286,8 +286,8 @@ int main() {
     run([&]() { testPlay(poller, url, kTitle + kAudio, 1, ""); });
     run([&]() { testPlay(poller, url, kTitle + kVideo, 2, ""); });
 #if !defined(_WIN32)
-    // windows下其他socket设置SO_REUSEADDR后总是可以绑定，无法检查
-    // Another socket with SO_REUSEADDR can always be bound on windows, so it can not be checked
+    // windows下其他socket设置SO_REUSEADDR后仍可能绑定成功，无法检查
+    // Another socket with SO_REUSEADDR may still be bound on windows, so it can not be checked
     run([&]() { testMulticastRtcpPort(poller, url); });
 #endif
     run([&]() { testRetry(poller, url); });

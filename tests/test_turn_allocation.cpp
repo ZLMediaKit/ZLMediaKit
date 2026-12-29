@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -209,6 +210,98 @@ void testAllocateCapacityFailure() {
     expect(!server->hasAllocation(), "capacity failure must not create an allocation");
     expect(server->allocationTransactionId().empty(), "capacity failure must not record a transaction ID");
 }
+
+// 中继端口绑定失败时不能登记，应回复508
+// A relay port that can not be bound must not be registered, and 508 is replied
+void expectBindFailure(const EventPoller::Ptr &poller, uint16_t peer_port) {
+    auto server = make_shared<TestIceServer>(poller);
+    auto pair = makePair(poller, "127.0.0.1", peer_port);
+    server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0005"), pair);
+    expectResponse(server->response(), StunPacket::Class::ERROR_RESPONSE, StunPacket::Method::ALLOCATE,
+                   StunAttrErrorCode::Code::InsuficientCapacity);
+    expect(!server->hasAllocation(), "bind failure must not create an allocation");
+    expect(server->allocationTransactionId().empty(), "bind failure must not record a transaction ID");
+}
+
+void testAllocateInvalidLocalIp() {
+    // 192.0.2.1为文档专用地址，不会是本机地址
+    // 192.0.2.1 is reserved for documentation, so it is never a local address
+    mINI::Instance()["rtc.externIP"] = "192.0.2.1";
+    NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
+    expectBindFailure(EventPollerPool::Instance().getPoller(), 43000);
+    mINI::Instance()["rtc.externIP"] = "";
+    NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
+}
+
+#if !defined(_WIN32)
+// socket在其所属的poller线程关闭，等待之前释放的socket全部关闭
+// A socket is closed in its poller thread, so wait for all the sockets released before to be closed
+void waitSocketClosed() {
+    EventPollerPool::Instance().for_each([](const TaskExecutor::Ptr &executor) { executor->sync([]() {}); });
+}
+
+void testAllocateOccupiedPort() {
+    auto poller = EventPollerPool::Instance().getPoller();
+    set<uint16_t> free_ports;
+    for (uint16_t port = 61000; port < 61036; ++port) {
+        free_ports.emplace(port);
+    }
+    // 只留下3个空闲端口
+    // Leave only 3 free ports
+    vector<TestIceServer::Ptr> allocations;
+    while (free_ports.size() > 3) {
+        auto server = make_shared<TestIceServer>(poller);
+        auto pair = makePair(poller, "127.0.0.1", static_cast<uint16_t>(44000 + free_ports.size()));
+        server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "fillport0002"), pair);
+        expect(server->hasAllocation() && free_ports.erase(server->relaySocket(pair)->get_local_port()) == 1,
+               "test setup should allocate a free relay port");
+        allocations.emplace_back(std::move(server));
+    }
+
+    // 占用其中2个，应更换端口重试，直到使用剩下的1个
+    // Occupy 2 of them, and it should try other ports until the last one is used
+    vector<Socket::Ptr> occupied;
+    auto occupy = [&](uint16_t port) {
+        auto socket = Socket::createSocket(poller);
+        waitSocketClosed();
+        expect(socket->bindUdpSock(port, SockUtil::get_local_ip(), false), "test socket should bind the free relay port");
+        occupied.emplace_back(std::move(socket));
+    };
+    auto last_port = *free_ports.rbegin();
+    for (auto port : free_ports) {
+        if (port != last_port) {
+            occupy(port);
+        }
+    }
+    auto pair = makePair(poller, "127.0.0.1", 45000);
+    // 端口释放后回到队列末尾，所以第二次分配一定会先遇到2个被占用的端口
+    // A port is put at the end of the pool on release, so the second Allocate always meets the 2 occupied ports first
+    for (int i = 0; i < 2; ++i) {
+        auto server = make_shared<TestIceServer>(poller);
+        server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0006"), pair);
+        expectResponse(server->response(), StunPacket::Class::SUCCESS_RESPONSE, StunPacket::Method::ALLOCATE);
+        expect(server->relaySocket(pair) && server->relaySocket(pair)->get_local_port() == last_port,
+               "Allocate should skip the occupied relay ports");
+    }
+
+    // 全部被占用
+    // All of them are occupied
+    occupy(last_port);
+    expectBindFailure(poller, 45001);
+
+    // 尝试过的端口必须归还，不再被占用后可以继续分配
+    // The ports tried must be returned, and they can be allocated once they are no longer occupied
+    occupied.clear();
+    waitSocketClosed();
+    for (uint16_t index = 0; index < 3; ++index) {
+        auto server = make_shared<TestIceServer>(poller);
+        auto new_pair = makePair(poller, "127.0.0.1", static_cast<uint16_t>(45002 + index));
+        server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0007"), new_pair);
+        expect(server->hasAllocation(), "the ports tried should be returned to the pool");
+        allocations.emplace_back(std::move(server));
+    }
+}
+#endif
 } // namespace
 
 int main() {
@@ -219,6 +312,12 @@ int main() {
         testAllocateHandlers();
         testRefreshHandlers();
         testAllocateCapacityFailure();
+        testAllocateInvalidLocalIp();
+#if !defined(_WIN32)
+        // windows下端口被占用时仍可能绑定成功，不检查
+        // An occupied port may still be bound on windows, so it is not checked
+        testAllocateOccupiedPort();
+#endif
         cout << "test_turn_allocation passed" << endl;
         return 0;
     } catch (const exception &ex) {
