@@ -194,6 +194,7 @@ void Process::run(const string &cmd, string log_file) {
     }
     InfoL << "start child process " << _pid << ", log file:" << log_file;
 #endif // _WIN32
+    _log_file = log_file;
 }
 
 /**
@@ -404,4 +405,8 @@ bool Process::wait(bool block) {
 
 int Process::exit_code() {
     return _exit_code;
+}
+
+const string &Process::log_file() const {
+    return _log_file;
 }

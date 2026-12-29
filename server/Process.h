@@ -35,7 +35,11 @@ public:
     // 未能获取到退出代码时返回-1
     // Returns -1 if the exit code is not available
     int exit_code();
+    // 最近一次run实际使用的日志文件，文件名带有后缀
+    // The log file really used by the last run, its name has a suffix
+    const std::string &log_file() const;
 private:
+    std::string _log_file;
     int _exit_code = -1;
     pid_t _pid = -1;
     void *_handle = nullptr;

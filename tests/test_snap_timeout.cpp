@@ -115,6 +115,7 @@ string System::execute(const string &) {
 struct Result {
     int called = 0;
     bool success = false;
+    string message;
     // 执行回调时，子进程是否都已被回收
     // Whether all child processes are reaped when the callback is called
     bool reaped = false;
@@ -139,9 +140,10 @@ static Result makeSnap(const string &script, const string &path, float timeout_s
             promise->set_value(*ptr);
             delete ptr;
         });
-        FFmpegSnap::makeSnap(false, script, path, timeout_sec, [result](bool success, const string &) {
+        FFmpegSnap::makeSnap(false, script, path, timeout_sec, [result](bool success, const string &message) {
             ++result->called;
             result->success = success;
+            result->message = message;
             result->reaped = waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD;
             result->elapsed_ms = s_ticker.elapsedTime();
         });
@@ -170,14 +172,15 @@ static void runTests() {
     const string path = dir + "snap.jpeg";
     EXPECT(File::create_path(path, 0777));
 
-    EXPECT(makeSnap("echo picture > $1", path, 60).success);
+    auto result = makeSnap("echo picture > $1", path, 60);
+    EXPECT(result.success && result.message.empty());
     EXPECT(!makeSnap("echo half > $1; exit 1", path, 60).success);
     EXPECT(!makeSnap("exit 0", path, 60).success);
 
     // 在时限内完成，但超过时限后才发现，仍是成功
     // It is finished in time, but this is found out after the time is up, it is still a success
     s_sleep_until = 500;
-    auto result = makeSnap("sleep 0.05; echo picture > $1", path, 0.5);
+    result = makeSnap("sleep 0.05; echo picture > $1", path, 0.5);
     EXPECT(result.success && result.elapsed_ms > 500);
 
     // 超时后先通知子进程正常退出，即使退出代码为0也是失败
@@ -196,6 +199,27 @@ static void runTests() {
     WorkThreadPool::Instance().getPoller()->async([]() { usleep(900 * 1000); }, false);
     result = makeSnap("exec sleep 60", path, 1);
     EXPECT(!result.success && result.elapsed_ms < 1800);
+
+    // 没有日志文件时，没有失败的原因
+    // The reason of the failure is not available without a log file
+    EXPECT(makeSnap("echo reason; exit 1", path, 60).message.empty());
+
+    // 失败时得到本次的日志，即使超时；不包括文件中以前其他进程的日志
+    // The log of this process is available if it fails, even after a timeout, but not the ones of other processes before in the same file
+    mINI::Instance()[FFmpeg::kLog] = dir + "ffmpeg.log";
+    NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
+    result = makeSnap("echo reason >&2; exit 1", path, 60);
+    EXPECT(!result.success && start_with(result.message, "\r\n#### pid=") && end_with(result.message, "\nreason\n"));
+    result = makeSnap("echo reason; exec sleep 60", path, 1);
+    EXPECT(!result.success && end_with(result.message, "\nreason\n"));
+    result = makeSnap("printf \"old\\r\\n#### pid=1,cmd=new\"; exit 1", path, 60);
+    EXPECT(result.message == "\r\n#### pid=1,cmd=new");
+    EXPECT(makeSnap("echo picture > $1; echo log", path, 60).message.empty());
+
+    // 日志很大时只得到末尾部分
+    // Only the end of a large log is available
+    result = makeSnap("head -c 1000000 /dev/zero | tr \"\\0\" a; echo reason; exit 1", path, 60);
+    EXPECT(result.message.size() == 64 * 1024 && end_with(result.message, "areason\n"));
 
     File::delete_file(dir);
 }

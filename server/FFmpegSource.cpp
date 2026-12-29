@@ -449,6 +449,26 @@ static bool makeSnapAsync(const string &play_url, const string &save_path, float
 
 #endif
 
+// 获取本次截图的FFmpeg日志，失败时返回给api调用者
+// Get the FFmpeg log of this snapshot, which is returned to the caller of the api if it fails
+static string loadSnapLog(const string &log_file) {
+    auto fp = fopen(log_file.data(), "rb");
+    if (!fp) {
+        return "";
+    }
+    // 日志大小没有上限，失败的原因通常在末尾，所以只读取末尾的64KB；文件小于64KB时fseek失败，从头开始读取
+    // The size of the log is not limited, and the reason of the failure is usually at the end, so only read the last 64KB. fseek fails if
+    // the file is smaller, then it is read from the beginning
+    string log(64 * 1024, '\0');
+    fseek(fp, -(long)log.size(), SEEK_END);
+    log.resize(fread(&log[0], 1, log.size(), fp));
+    fclose(fp);
+    // 日志以追加方式写入，pid重复时文件中还有以前其他进程的日志，不能返回
+    // The log is written in append mode. If the pid is reused, the file also has the logs of other processes before, which must not be returned
+    auto pos = log.rfind("\r\n#### pid=");
+    return pos == string::npos ? log : log.substr(pos);
+}
+
 void FFmpegSnap::makeSnap(bool async, const string &play_url, const string &save_path, float timeout_sec, const onSnap &cb) {
 #if defined(ENABLE_FFMPEG)
     if (async) {
@@ -497,6 +517,6 @@ void FFmpegSnap::makeSnap(bool async, const string &play_url, const string &save
         // 执行回调函数  [AUTO-TRANSLATED:7309a900]
         // Execute the callback function
         bool success = process->exit_code() == 0 && File::fileSize(save_path);
-        cb(success, (!success && !log_file.empty()) ? File::loadFile(log_file) : "");
+        cb(success, success ? "" : loadSnapLog(process->log_file()));
     });
 }
