@@ -407,13 +407,14 @@ bool H264Track::ready() const {
 }
 
 bool H264Track::inputFrame(const Frame::Ptr &frame) {
-    if (frame->size() <= frame->prefixSize()) {
+    auto prefix_size = frame->prefixSize();
+    if (frame->size() <= prefix_size) {
         // 没有nalu数据，忽略该帧
         // No nalu data, ignore this frame
         return false;
     }
     using H264FrameInternal = FrameInternal<H264FrameNoCacheAble>;
-    int type = H264_TYPE(frame->data()[frame->prefixSize()]);
+    int type = H264_TYPE(frame->data()[prefix_size]);
     if ((type == H264Frame::NAL_B_P || type == H264Frame::NAL_IDR) && ready()) {
         return inputFrame_l(frame);
     }

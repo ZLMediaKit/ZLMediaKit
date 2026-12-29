@@ -89,12 +89,12 @@ public:
     }
 
     bool decodeAble() const override {
-        if (this->size() < this->prefixSize() + 3) {
+        if (Parent::size() < Parent::prefixSize() + 3) {
             // 至少需要2字节nalu头和1字节slice数据才能判断
             // At least 2 bytes of nalu header and 1 byte of slice data are required
             return false;
         }
-        auto nal_ptr = (uint8_t *) this->data() + this->prefixSize();
+        auto nal_ptr = (uint8_t *) Parent::data() + Parent::prefixSize();
         auto type = H265_TYPE(*nal_ptr);
         // 多slice情况下, first_slice_segment_in_pic_flag 表示其为一帧的开始  [AUTO-TRANSLATED:0427551b]
         // In the case of multiple slices, first_slice_segment_in_pic_flag indicates the beginning of a frame
@@ -104,8 +104,10 @@ public:
 private:
     // 获取nalu类型，没有nalu数据时返回-1
     // Get the nalu type, return -1 if there is no nalu data
+    // 数据由Parent保存，直接调用它的实现，每帧会多次判断类型，可以省去虚函数调用
+    // The data is held by Parent, whose implementation is called directly, because the type is checked several times per frame and virtual calls are saved
     int naluType() const {
-        return this->size() > this->prefixSize() ? H265_TYPE(this->data()[this->prefixSize()]) : -1;
+        return Parent::size() > Parent::prefixSize() ? H265_TYPE(Parent::data()[Parent::prefixSize()]) : -1;
     }
 };
 

@@ -135,6 +135,27 @@ void testTrack(CodecId codec, const string &sps, const string &slice) {
     }
 }
 
+// 配置帧齐全后，只有起始码的帧也必须忽略，不能把帧数据之后的内容当作nalu类型
+// After the config frames are complete, a frame with only a start code must also be ignored, the bytes after it must not be taken as the nalu type
+void testEmptyFrameWhenReady(CodecId codec, const vector<string> &configs, const string &slice) {
+    auto name = string(getCodecName(codec));
+    auto track = Factory::getTrackByCodecId(codec);
+    size_t count = 0;
+    track->addDelegate([&](const Frame::Ptr &) {
+        ++count;
+        return true;
+    });
+    const string start_code("\x00\x00\x00\x01", 4);
+    string buffer;
+    for (auto &config : configs) {
+        track->inputFrame(makeFrame(codec, buffer, start_code + config, ""));
+    }
+    require(track->ready(), name + " should be ready");
+    count = 0;
+    require(!track->inputFrame(makeFrame(codec, buffer, start_code, slice)) && !count, name + " empty frame must be ignored when the track is ready");
+    require(track->inputFrame(makeFrame(codec, buffer, start_code + slice, "")) && count, name + " slice must be accepted when the track is ready");
+}
+
 // 只有起始码、没有前缀长度的数据，不能读取数据之前的内容
 // Data with only a start code and no prefix length, the bytes before it must not be read
 void testSplitStartCode() {
@@ -153,6 +174,8 @@ int main() {
     testSplitStartCode();
     testTrack(CodecH264, "\x67", "\x65");
     testTrack(CodecH265, "\x42\x01", "\x26\x01");
+    testEmptyFrameWhenReady(CodecH264, { "\x67sps", "\x68pps" }, "\x41\x80");
+    testEmptyFrameWhenReady(CodecH265, { "\x40\x01vps", "\x42\x01sps", "\x44\x01pps" }, "\x02\x01\x80");
     if (failures) {
         cerr << failures << " check(s) failed" << endl;
         return 1;
