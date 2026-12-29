@@ -729,6 +729,8 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
         // 返回后可能立即创建同名的流，因此先注销所有协议，否则新流会因为协议已存在而注册失败
         // A stream with the same name may be created right after returning, so unregister all protocols first, otherwise the new stream fails
         // to register them because they already exist
+        // enableVhost关闭时，媒体源的vhost可能与复用器的不同
+        // The vhost of the sources may be different from the one of the muxer if enableVhost is off
         MediaSource::for_each_media([this](const MediaSource::Ptr &media) {
             try {
                 if (media->getMuxer().get() == this) {
@@ -740,7 +742,13 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
         }, "", "", _tuple.app, _tuple.stream);
     }
     poller->async([strong_self, strong_sender]() {
-        strong_self->MediaSourceEventInterceptor::close(strong_sender ? *strong_sender : MediaSource::NullMediaSource());
+        try {
+            strong_self->MediaSourceEventInterceptor::close(strong_sender ? *strong_sender : MediaSource::NullMediaSource());
+        } catch (std::exception &ex) {
+            // 已标记为关流，不会再执行一次，因此监听者抛异常时仍要清空
+            // It is marked as closed and this is not executed again, so the objects are still cleared if the listener throws an exception
+            WarnL << "Exception occurred: " << ex.what();
+        }
         strong_self->_rtmp = nullptr;
         strong_self->_rtsp = nullptr;
         strong_self->_fmp4 = nullptr;

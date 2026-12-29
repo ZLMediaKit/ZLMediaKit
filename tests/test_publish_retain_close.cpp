@@ -64,7 +64,9 @@ DevChannel::Ptr createDevice(const string &stream, bool all_schemas = false) {
     ProtocolOption option;
     option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = false;
     option.enable_ts = option.enable_fmp4 = all_schemas;
-    auto ret = make_shared<DevChannel>(MediaTuple(DEFAULT_VHOST, "live", stream), 0.0f, option);
+    // enableVhost默认关闭，因此媒体源的vhost仍是DEFAULT_VHOST
+    // enableVhost is off by default, so the vhost of the sources is still DEFAULT_VHOST
+    auto ret = make_shared<DevChannel>(MediaTuple("test_vhost", "live", stream), 0.0f, option);
     AudioInfo info;
     info.codecId = CodecG711A;
     info.iSampleRate = 8000;
@@ -78,6 +80,14 @@ DevChannel::Ptr createDevice(const string &stream, bool all_schemas = false) {
 void inputAudio(const DevChannel::Ptr &device, uint64_t stamp) {
     string data(160, '\0');
     device->inputFrame(Factory::getFrameFromPtr(CodecG711A, data.data(), data.size(), stamp, stamp));
+}
+
+// 协议在有输出后才会注册，fmp4会先缓存一段数据
+// A protocol is registered when it has output, and fmp4 caches some data first
+void inputAudios(const DevChannel::Ptr &device) {
+    for (int i = 0; i < 100; ++i) {
+        inputAudio(device, i * 20);
+    }
 }
 
 void waitFor(const function<bool()> &cond, const string &msg) {
@@ -609,13 +619,19 @@ void testCloseInOldThread(const string &schema) {
     waitFor([&]() { return events.equal(stream, 2, 2); }, "unexpected events in the end");
 }
 
-// 记录被通知关流的线程
-// Records the thread in which it is told to close
+// 记录被通知关流的线程，以及当时还注册着的协议个数
+// Records the thread in which it is told to close, and the number of the protocols that are still registered at that time
 class CloseListener : public MediaSourceEvent {
 public:
-    bool close(MediaSource &) override {
+    CloseListener(bool throw_exception = false) : _throw_exception(throw_exception) {}
+
+    bool close(MediaSource &sender) override {
         lock_guard<mutex> lck(_mtx);
         _pollers.emplace_back(EventPoller::getCurrentPoller());
+        _source_count = sourceCount(sender.getMediaTuple().stream);
+        if (_throw_exception) {
+            throw runtime_error("test exception");
+        }
         return true;
     }
 
@@ -624,7 +640,14 @@ public:
         return _pollers;
     }
 
+    size_t sourceCountOnClose() {
+        lock_guard<mutex> lck(_mtx);
+        return _source_count;
+    }
+
 private:
+    bool _throw_exception;
+    size_t _source_count = 0;
     mutex _mtx;
     vector<EventPoller::Ptr> _pollers;
 };
@@ -640,18 +663,11 @@ void testCloseFromOtherThread() {
         s_poller->sync([&]() { first = nullptr; });
         s_other_poller->sync([&]() { second = nullptr; });
     });
-    // 协议在有输出后才会注册，fmp4会先缓存一段数据
-    // A protocol is registered when it has output, and fmp4 caches some data first
-    auto input = [](const DevChannel::Ptr &device) {
-        for (int i = 0; i < 100; ++i) {
-            inputAudio(device, i * 20);
-        }
-    };
     RegistEvents events;
     s_poller->sync([&]() {
         first = createDevice(stream, true);
         first->setMediaListener(listener);
-        input(first);
+        inputAudios(first);
     });
     waitFor([&]() { return sourceCount(stream) == schemas().size(); }, "not all protocols are registered");
     vector<MediaSource::Ptr> sources;
@@ -683,7 +699,7 @@ void testCloseFromOtherThread() {
         expect(sourceCount(stream) == 0, "the closed stream is registered again");
         s_other_poller->sync([&]() {
             second = createDevice(stream, true);
-            input(second);
+            inputAudios(second);
         });
         expect(listener->pollers().empty(), "the listener is told to close in another thread");
         // 归属线程收到关流通知前流已被替换，仍要通知监听者
@@ -701,6 +717,81 @@ void testCloseFromOtherThread() {
     auto pollers = listener->pollers();
     expect(pollers.size() == 1 && pollers[0] == s_poller, "the listener is not told to close once in the owner thread");
     expect(sourceCount(stream) == schemas().size() && events.equal(stream, 2, 1), "the new stream is incomplete");
+}
+
+// 监听者和注销事件的回调都抛异常时，仍要完整关流，因为不会再执行一次
+// The stream is still closed completely if both the listener and the callbacks of the unregistration events throw exceptions, because the
+// closing is not executed again
+void testCloseWithException(bool owner_thread) {
+    string stream = string("close_with_exception_") + (owner_thread ? "owner" : "other");
+    auto listener = make_shared<CloseListener>(true);
+    DevChannel::Ptr device;
+    int tag;
+    onceToken token(nullptr, [&]() {
+        NoticeCenter::Instance().delListener(&tag, Broadcast::kBroadcastMediaChanged);
+        s_poller->sync([&]() { device = nullptr; });
+    });
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [stream](BroadcastMediaChangedArgs) {
+        if (!bRegist && sender.getMediaTuple().stream == stream) {
+            throw runtime_error("test exception");
+        }
+    });
+    s_poller->sync([&]() {
+        device = createDevice(stream, true);
+        device->setMediaListener(listener);
+        inputAudios(device);
+    });
+    expect(sourceCount(stream) == schemas().size(), "not all protocols are registered");
+    vector<weak_ptr<MediaSource>> outputs;
+    for (auto &schema : schemas()) {
+        outputs.emplace_back(findSource(schema, stream));
+    }
+
+    bool closed = false;
+    auto close = [&]() {
+        try {
+            closed = findSource(TS_SCHEMA, stream)->close(true);
+        } catch (exception &) {
+        }
+    };
+    if (owner_thread) {
+        s_poller->sync(close);
+    } else {
+        close();
+    }
+    expect(closed && sourceCount(stream) == 0, "the closing is interrupted by the exception");
+    for (auto &output : outputs) {
+        waitFor([&]() { return output.expired(); }, "the outputs are not cleared");
+    }
+    auto pollers = listener->pollers();
+    expect(pollers.size() == 1 && pollers[0] == s_poller, "the listener is not told to close once in the owner thread");
+    // 在归属线程关流时，先通知监听者再注销
+    // The listener is told before the protocols are unregistered if the stream is closed in the owner thread
+    expect(listener->sourceCountOnClose() == (owner_thread ? schemas().size() : 0), "unexpected order of closing");
+}
+
+// 已有同名的流而注册失败时，关流不影响已注册的那个
+// Closing a stream that failed to be registered, because there is already one with the same name, does not affect the registered one
+void testCloseUnregistered() {
+    string stream = "close_unregistered";
+    RegistEvents events;
+    DevChannel::Ptr first, second;
+    onceToken token(nullptr, [&]() { s_poller->sync([&]() { first = second = nullptr; }); });
+    bool failed = false;
+    s_poller->sync([&]() {
+        first = createDevice(stream, true);
+        inputAudios(first);
+        second = createDevice(stream, true);
+        try {
+            inputAudios(second);
+        } catch (exception &) {
+            failed = true;
+        }
+    });
+    expect(failed && events.equal(stream, 1, 0), "the second stream should fail to be registered");
+    expect(second->close(MediaSource::NullMediaSource()), "close failed");
+    s_poller->sync([]() {});
+    expect(events.equal(stream, 1, 0) && sourceCount(stream) == schemas().size(), "the other stream with the same name is closed");
 }
 
 // 原始源(例如拉流代理直接代理的源)析构时，在其注销事件里关流
@@ -928,6 +1019,9 @@ int main() {
     }
 
     run("close from other thread", testCloseFromOtherThread);
+    run("close with exception", []() { testCloseWithException(true); });
+    run("close with exception from other thread", []() { testCloseWithException(false); });
+    run("close unregistered", testCloseUnregistered);
     run("close in unregistration event", []() { testCloseInUnregistEvent(true); });
     run("close in unregistration event from other thread", []() { testCloseInUnregistEvent(false); });
 
