@@ -8,24 +8,19 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
-// RtpSession 上下文恢复搜索边界回归用例
-// 覆盖: findSSRC / findPsHeaderFlag 曾被从 offset 2 开始扫描，而调用方减去固定偏移
-// (kSSRCOffset=10 / kPSHeaderOffset=34) 回退读取 RTP 头，导致堆前置越界读 (CWE-125)。
-// 现在搜索偏移内聚在 searchBySSRC / searchByPsHeaderFlag 内部，测试同时覆盖：
-//   1) 底层 findSSRC / findPsHeaderFlag 的 min_offset 行为；
-//   2) 上层 searchBy* 在伪匹配位于缓冲区前部时返回 nullptr（而非 data 之前的指针），
-//      以及正常帧仍能成功恢复。前者可捕获“调用侧遗漏回退偏移”的回归；
-//   3) 真实 RtpSession 状态机：搜索得到的丢弃段比分包偏移量(2/4/260)更短时，
-//      长度不得下溢，且后续正常 rtp 必须能继续收到；恢复后再次错位也必须能恢复。
-//      覆盖2字节、4字节('$')和ehome的包头，以及不同的tcp分段。
-// Regression tests for RtpSession context-recovery searches. They cover both the scan
-// helpers' min_offset behavior and the end-to-end searchBy* results: a bogus match near
-// the buffer head must yield nullptr (never a pointer before data), while valid frames
-// must still recover. The end-to-end cases catch a caller-side offset regression.
-// The session cases feed a real RtpSession: a discarded segment shorter than the framing
-// offset (2/4/260) must not underflow the length, later packets must still be received, and the
-// session must recover again when the context is lost a second time. They cover the 2-byte, 4-byte ('$')
-// and ehome headers and different tcp segments.
+// RtpSession tcp上下文恢复的回归用例
+// 1) searchRtp：伪匹配位于缓冲区前部、数据不足时，返回值必须在缓冲区内，且不会读取缓冲区之外的数据(曾为堆前置越界读 CWE-125)；
+//    只有相邻的两个rtp吻合时才能恢复，无用的数据必须丢弃。
+// 2) 真实 RtpSession 状态机：搜索得到的丢弃段比分包偏移量(2/4/260)更短时，长度不得下溢，且后续正常 rtp 必须能继续收到；
+//    恢复后再次错位也必须能恢复。覆盖2字节、4字节('$')和ehome的包头，以及不同的tcp分段。
+// 3) 残留数据恰好像rtp、首包的包头也损坏、尚无ssrc或流对象、长时间无法恢复时，不得误判ssrc，也不得缓存过多数据。
+// Regression tests for the recovery of the tcp context in RtpSession
+// 1) searchRtp: if there is a bogus match near the head of the buffer or not enough data, the returned position must be inside the buffer, and no data outside of
+//    it may be read (it used to be a heap out-of-bounds read, CWE-125). It only recovers if two adjacent rtp packets match, and useless data must be discarded.
+// 2) A real RtpSession: a discarded segment shorter than the framing offset (2/4/260) must not underflow the length, later packets must still be received, and
+//    the session must recover again when the context is lost a second time. They cover the 2-byte, 4-byte ('$') and ehome headers and different tcp segments.
+// 3) If the residual data looks like rtp, the header of the first packet is damaged as well, there is no ssrc or process yet, or it can not be recovered for a
+//    long time, the ssrc must not be misjudged, and not too much data may be cached.
 
 #include <algorithm>
 #include <cstdint>
@@ -50,13 +45,10 @@ void expect(bool cond, const string &message) {
     }
 }
 
-// 通过派生类暴露受保护的静态辅助函数，无需构造 RtpSession 实例
+// 通过派生类暴露受保护的静态函数，无需构造 RtpSession 实例
 class TestAccess : public RtpSession {
 public:
-    using RtpSession::findSSRC;
-    using RtpSession::findPsHeaderFlag;
-    using RtpSession::searchBySSRC;
-    using RtpSession::searchByPsHeaderFlag;
+    using RtpSession::searchRtp;
 };
 
 void writeU32BE(vector<char> &buf, size_t offset, uint32_t value) {
@@ -65,17 +57,6 @@ void writeU32BE(vector<char> &buf, size_t offset, uint32_t value) {
     buf[offset + 2] = (char)((value >> 8) & 0xff);
     buf[offset + 3] = (char)(value & 0xff);
 }
-
-void writePSFlag(vector<char> &buf, size_t offset) {
-    buf[offset] = 0;
-    buf[offset + 1] = 0;
-    buf[offset + 2] = 1;
-    buf[offset + 3] = (char)0xbb;
-}
-
-// 前置可控区长度。把 data 指向大缓冲区中部，使旧实现回退读取落在可控内存中：
-// 既不依赖 ASan，又能让旧实现稳定地返回 data 之前的非空指针，从而确定性暴露回归。
-constexpr size_t kGuard = 64;
 
 // 在 buf 的 frame_offset 处写一帧 [2字节长度][12字节RTP头][payload]，SSRC 位于
 // frame_offset + 10。rtp_len 为长度字段值，等于 RTP 头 + payload 的总长。
@@ -90,194 +71,134 @@ void writeFramedRtp(vector<char> &buf, size_t frame_offset, uint32_t ssrc, uint1
     writeU32BE(buf, frame_offset + 10, ssrc); // SSRC
 }
 
-// ---------------- 底层扫描函数 ----------------
+// ---------------- searchRtp ----------------
 
-// 修复后第一个 SSRC 必须从 kSSRCOffset(10) 起搜索，跳过 offset 2..9 的伪匹配，
-// 保证调用方减去 10 后指针仍落在缓冲区内。
-void testFindSSRCRewindSafety() {
-    constexpr uint32_t ssrc = 0x11223344;
-    vector<char> buf(64, 0);
-    writeU32BE(buf, 2, ssrc);  // 攻击者放在 offset 2 的伪匹配
-    writeU32BE(buf, 12, ssrc); // 合法位置: 回退 10 字节后恰好是帧起始
+constexpr uint32_t kSSRC = 0x11223344;
 
-    auto ptr = TestAccess::findSSRC(buf.data(), (ssize_t)buf.size(), ssrc, 10);
-    expect(ptr == buf.data() + 12, "findSSRC(min_offset=10) should skip the early match");
+struct SearchResult {
+    ssize_t offset;
+    bool found;
+    bool interleaved;
+};
 
-    // 默认 min_offset=2 仍保留旧行为，供第二次 SSRC 搜索使用
-    ptr = TestAccess::findSSRC(buf.data(), (ssize_t)buf.size(), ssrc, 2);
-    expect(ptr == buf.data() + 2, "findSSRC(min_offset=2) should keep legacy behavior");
-
-    // 全零缓冲区搜索 ssrc=0: 最小偏移必须被尊重
-    vector<char> zeros(64, 0);
-    ptr = TestAccess::findSSRC(zeros.data(), (ssize_t)zeros.size(), 0, 10);
-    expect(ptr == zeros.data() + 10, "findSSRC should honor min_offset even for ssrc=0");
-
-    // 缓冲区短于 min_offset 时不得返回任何匹配
-    vector<char> tiny(12, 0);
-    writeU32BE(tiny, 2, ssrc);
-    ptr = TestAccess::findSSRC(tiny.data(), (ssize_t)tiny.size(), ssrc, 10);
-    expect(ptr == nullptr, "findSSRC should return nullptr when buffer is too short");
+// 搜索 buf 中 [begin, end) 的数据。分别在原缓冲区与刚好等长的内存中搜索，结果必须相同，即不得用到范围之外的数据；后者的越界读写可被ASan发现
+// Search the data [begin, end) of buf, both in the original buffer and in a memory of exactly the same size. The results must be the same, that is, no data outside
+// of the range may be used; ASan finds any access outside of the latter
+SearchResult search(const vector<char> &buf, size_t begin = 0, size_t end = SIZE_MAX, uint32_t ssrc = kSSRC) {
+    end = (std::min)(end, buf.size());
+    vector<char> copy(buf.begin() + begin, buf.begin() + end);
+    SearchResult ret[2];
+    for (int i = 0; i < 2; ++i) {
+        auto data = i ? copy.data() : buf.data() + begin;
+        ret[i].offset = TestAccess::searchRtp(data, end - begin, ssrc, ret[i].found, ret[i].interleaved) - data;
+        expect(ret[i].offset >= 0 && ret[i].offset <= (ssize_t)(end - begin), "the result must be inside the buffer");
+    }
+    expect(ret[0].found == ret[1].found && ret[0].offset == ret[1].offset, "data outside of the range must not be used");
+    return ret[1];
 }
 
-// 修复后 PS system header flag 必须从 kPSHeaderOffset(34) 起搜索，
-// 保证调用方减去 34 后 rtp_ptr 落在缓冲区内。
-void testFindPsHeaderFlagRewindSafety() {
-    vector<char> buf(80, 0);
-    writePSFlag(buf, 2);  // 伪匹配，回退 34 字节会越界
-    writePSFlag(buf, 40); // 合法位置: 回退 34 字节后 rtp_ptr = data+6
+void testSearchTwoBytes() {
+    // 前部的伪匹配: 其长度字段不在缓冲区内
+    // Bogus matches near the head: their length fields are not in the buffer
+    vector<char> head(64, 0);
+    for (size_t offset = 0; offset < 10; ++offset) {
+        writeU32BE(head, offset, kSSRC);
+    }
+    expect(!search(head).found, "matches whose length field is before the buffer must be rejected");
 
-    auto ptr = TestAccess::findPsHeaderFlag(buf.data(), (ssize_t)buf.size(), 34);
-    expect(ptr == buf.data() + 40, "findPsHeaderFlag(min_offset=34) should skip the early match");
+    for (uint32_t ssrc : { kSSRC, 0u }) {
+        vector<char> buf(5 + 32 * 2, 0);
+        writeFramedRtp(buf, 5, kSSRC);
+        writeFramedRtp(buf, 5 + 32, kSSRC); // 帧长 2 + 30 = 32
+        auto ret = search(buf, 0, SIZE_MAX, ssrc);
+        expect(ret.found && !ret.interleaved && ret.offset == 5, "it should recover from the first packet");
+        ret = search(buf, 5, SIZE_MAX, ssrc);
+        expect(ret.found && ret.offset == 0, "it should recover at the beginning of the buffer");
+        // 第二个rtp头不完整时，等待更多数据，且必须保留第一个
+        // If the second rtp header is not complete, wait for more data and keep the first one
+        for (size_t end = 5 + 14; end < 5 + 32 + 14; ++end) {
+            ret = search(buf, 0, end, ssrc);
+            expect(!ret.found && ret.offset <= 5 && ret.offset >= 3, "it should wait for the second packet and keep the first one");
+        }
+    }
 
-    ptr = TestAccess::findPsHeaderFlag(buf.data(), (ssize_t)buf.size(), 2);
-    expect(ptr == buf.data() + 2, "findPsHeaderFlag(min_offset=2) should keep legacy behavior");
+    // 首包的负载恰好像另一个rtp，两者都需等待更多数据时，必须保留首包
+    // If the payload of the first packet looks like another rtp, and both of them need more data, the first packet must be kept
+    vector<char> nested(2 * (2 + 300), 0);
+    writeFramedRtp(nested, 0, kSSRC, 300);
+    writeFramedRtp(nested, 100, kSSRC, 100);
+    writeFramedRtp(nested, 302, kSSRC, 300);
+    auto waiting = search(nested, 0, 150);
+    expect(!waiting.found && waiting.offset == 0, "it should keep the first position which can not be judged yet");
+    expect(search(nested).found && search(nested).offset == 0, "it should recover from the first packet");
 
-    // 只有 offset 2 处的伪匹配时，新搜索必须失败而非返回越界指针
-    vector<char> only_early(64, 0);
-    writePSFlag(only_early, 2);
-    ptr = TestAccess::findPsHeaderFlag(only_early.data(), (ssize_t)only_early.size(), 34);
-    expect(ptr == nullptr, "findPsHeaderFlag should reject buffers whose only match is before min_offset");
-}
-
-// ---------------- 上层搜索（端到端） ----------------
-
-// 变体 (a): 缓冲区前部（offset 2）出现 SSRC 伪匹配时，searchBySSRC 必须返回 nullptr，
-// 而不能回退到 data - 8 去读取长度字段。
-void testSearchBySSRCRejectsHeadMatch() {
-    constexpr uint32_t ssrc = 0x11223344;
-    vector<char> storage(kGuard + 64, 0);
-    char *data = storage.data() + kGuard;
-    // data-8/data-7 为 0，旧实现读到的 rtp_len=0，随后会在 data+6 找到第二个 ssrc，
-    // 于是返回 data-8（非空且越界）；修复后从 kSSRCOffset(10) 起搜，找不到任何匹配。
-    writeU32BE(storage, kGuard + 2, ssrc); // 伪匹配位于 offset 2
-    writeU32BE(storage, kGuard + 6, ssrc); // 供旧实现凑出 ssrc_offset == rtp_len + 4
-
-    bool finished = false, searching = true, interleaved = false;
-    auto ptr = TestAccess::searchBySSRC(data, 64, ssrc, finished, searching, interleaved);
-    expect(ptr == nullptr, "searchBySSRC must reject matches before kSSRCOffset");
-    expect(!finished && searching, "searchBySSRC must not mutate search state on failure");
-}
-
-// 正常帧仍可恢复: 两个完整的带长度前缀的 RTP 帧，返回帧起始 data。
-void testSearchBySSRCLegitRecovery() {
-    constexpr uint32_t ssrc = 0x11223344;
-    vector<char> buf(64, 0);
-    writeFramedRtp(buf, 0, ssrc);
-    writeFramedRtp(buf, 32, ssrc); // 帧长 2 + 30 = 32
-
-    bool finished = false, searching = true, interleaved = false;
-    auto ptr = TestAccess::searchBySSRC(buf.data(), buf.size(), ssrc, finished, searching, interleaved);
-    expect(ptr == buf.data(), "searchBySSRC should recover the first frame start");
-    expect(finished && !searching, "searchBySSRC should finish searching at the frame start");
-}
-
-// 变体 (b): 缓冲区前部（offset 2）出现 PS system header flag 时，searchByPsHeaderFlag
-// 必须返回 nullptr，且不得用越界读到的值覆盖 ssrc。
-void testSearchByPsHeaderFlagRejectsHeadMatch() {
-    vector<char> storage(kGuard + 64, 0);
-    char *data = storage.data() + kGuard;
-    // 旧实现会把 data-32 当帧起始并返回（非空且越界），同时读取 data-30..data-27；
-    // 这些地址都落在前置可控区内，不会崩溃，因此本断言可在普通构建下确定性捕获回归。
-    writePSFlag(storage, kGuard + 2); // 伪匹配位于 offset 2
-
-    uint32_t ssrc = 0xDEADBEEF;
-    bool finished = false, searching = true, interleaved = false;
-    auto ptr = TestAccess::searchByPsHeaderFlag(data, 64, ssrc, finished, searching, interleaved);
-    expect(ptr == nullptr, "searchByPsHeaderFlag must reject matches before kPSHeaderOffset");
-    expect(ssrc == 0xDEADBEEF, "searchByPsHeaderFlag must not overwrite ssrc on failure");
-    expect(!finished && searching, "searchByPsHeaderFlag must not mutate search state on failure");
-}
-
-// 正常帧仍可恢复: PS system header flag 位于 offset 34，回退后是帧起始，
-// 且应正确提取 SSRC 并停止搜索。
-void testSearchByPsHeaderFlagLegitRecovery() {
-    constexpr uint32_t expected_ssrc = 0x11223344;
-    vector<char> buf(64, 0);
-    // 帧起始 data: [0..1]长度字段, [2..13]RTP头, SSRC 在 data+10
-    writeFramedRtp(buf, 0, expected_ssrc);
-    writePSFlag(buf, 34); // PS system header 恰好位于 kPSHeaderOffset
-
-    uint32_t ssrc = 0;
-    bool finished = false, searching = true, interleaved = false;
-    auto ptr = TestAccess::searchByPsHeaderFlag(buf.data(), buf.size(), ssrc, finished, searching, interleaved);
-    expect(ptr == buf.data(), "searchByPsHeaderFlag should recover the frame start");
-    expect(finished && !searching, "searchByPsHeaderFlag should finish searching at the frame start");
-    expect(ssrc == expected_ssrc, "searchByPsHeaderFlag should extract ssrc from the RTP header");
+    // ssrc不同、长度不吻合、长度超过 rtpMaxSize 时不是恢复点
+    // It is not a recovery point if the ssrc is different, the length does not match, or the length is greater than rtpMaxSize
+    vector<char> buf(32 * 2, 0);
+    writeFramedRtp(buf, 0, kSSRC);
+    writeFramedRtp(buf, 32, kSSRC + 1);
+    expect(!search(buf).found && !search(buf, 0, SIZE_MAX, 0).found, "two packets with different ssrcs must be rejected");
+    expect(!search(buf, 0, SIZE_MAX, kSSRC + 2).found, "packets with another ssrc must be rejected");
+    writeFramedRtp(buf, 32, kSSRC);
+    writeFramedRtp(buf, 0, kSSRC, 29);
+    expect(!search(buf).found, "a wrong length must be rejected");
+    // 首包的长度字段小于rtp头，其后恰好是另一个rtp头
+    // The length of the first packet is less than the rtp header, and another rtp header happens to follow it
+    writeFramedRtp(buf, 0, kSSRC, 10);
+    writeFramedRtp(buf, 12, kSSRC);
+    writeU32BE(buf, 10, kSSRC);
+    expect(!search(buf, 0, 12 + 14).found, "a length less than the rtp header must be rejected");
+    for (size_t damaged : { 0, 32 }) {
+        buf.assign(32 * 2, 0);
+        writeFramedRtp(buf, 0, kSSRC);
+        writeFramedRtp(buf, 32, kSSRC);
+        expect(search(buf).found, "two adjacent packets should be found");
+        buf[damaged + 2] = 0;
+        expect(!search(buf).found, "both packets must have a valid rtp header");
+    }
+    vector<char> large(2 * (2 + 11 * 1024), 0);
+    writeFramedRtp(large, 0, kSSRC, 11 * 1024);
+    writeFramedRtp(large, 2 + 11 * 1024, kSSRC, 11 * 1024);
+    auto ret = search(large, 0, 1000);
+    expect(!ret.found && ret.offset == 1000 - 15, "it must not wait for a packet greater than rtpMaxSize");
+    expect(!search(large).found, "a packet greater than rtpMaxSize must be rejected");
 }
 
 // 4字节的rtp头('$' + 通道号 + 2字节长度)：恢复点必须包含'$'和通道号
 // The 4-byte rtp header ('$' + channel + 2 bytes of length): the recovery point must include '$' and the channel
 void testSearchInterleaved() {
-    constexpr uint32_t ssrc = 0x11223344;
-    constexpr size_t kFrame = 4 + 30;
-    auto write = [](vector<char> &buf, size_t offset) {
-        buf[offset] = '$';
-        writeFramedRtp(buf, offset + 2, ssrc);
-    };
-    auto search = [](const vector<char> &buf, size_t begin, bool &finished, bool &searching, bool &interleaved) {
-        finished = interleaved = false;
-        searching = true;
-        return TestAccess::searchBySSRC(buf.data() + begin, buf.size() - begin, ssrc, finished, searching, interleaved);
-    };
-    bool finished, searching, interleaved;
-
-    vector<char> buf(5 + kFrame * 2, 0);
-    write(buf, 5);
-    write(buf, 5 + kFrame);
-    auto ptr = search(buf, 0, finished, searching, interleaved);
-    expect(ptr == buf.data() + 5 && finished && searching && interleaved, "searchBySSRC should recover from '$'");
-    ptr = search(buf, 5, finished, searching, interleaved);
-    expect(ptr == buf.data() + 5 && finished && !searching && interleaved, "searchBySSRC should finish searching at '$'");
-    // 首包的'$'和通道号已不在缓冲区内，从第二个包恢复
-    // '$' and the channel of the first packet are no longer in the buffer, recover from the second one
-    for (size_t begin : { 6, 7 }) {
-        ptr = search(buf, begin, finished, searching, interleaved);
-        expect(ptr == buf.data() + 5 + kFrame && finished && searching && interleaved, "searchBySSRC should recover from the next '$'");
-    }
-    // 间隔恰好相等但不是'$'，不是rtp
-    // The interval happens to be equal, but it is not '$', so it is not rtp
-    buf[5 + kFrame] = 0;
-    ptr = search(buf, 0, finished, searching, interleaved);
-    expect(ptr && !finished && searching && !interleaved, "searchBySSRC should check '$'");
-
-    // 第一个ssrc不是rtp，继续搜索时要保留第二个包的'$'
-    // The first ssrc is not rtp; '$' of the second packet must be kept when the search goes on
-    vector<char> residual(20 + kFrame, 0);
-    writeU32BE(residual, 10, ssrc);
-    write(residual, 20);
-    ptr = search(residual, 0, finished, searching, interleaved);
-    expect(ptr == residual.data() + 20 && !finished && searching, "searchBySSRC should keep '$' of the next packet");
-    // 两个ssrc相邻时也必须向前推进，否则会进入死循环
-    // It must advance even if the two ssrcs are adjacent, otherwise it will enter an infinite loop
-    vector<char> adjacent(32, 0);
-    writeU32BE(adjacent, 10, ssrc);
-    writeU32BE(adjacent, 14, ssrc);
-    ptr = search(adjacent, 0, finished, searching, interleaved);
-    expect(ptr > adjacent.data() && !finished && searching, "searchBySSRC must advance");
-
-    // 通过ps头恢复；第一个flag推算出的位置不是rtp，应跳过
-    // Recover by the ps header; the position deduced from the first flag is not rtp, so it should be skipped
-    vector<char> ps(80 + kFrame + 10, 0);
-    writePSFlag(ps, 40);
-    write(ps, 80);
-    writePSFlag(ps, 80 + 2 + 34);
-    auto search_ps = [&](size_t begin, uint32_t &found_ssrc) {
-        finished = interleaved = false;
-        searching = true;
-        return TestAccess::searchByPsHeaderFlag(ps.data() + begin, ps.size() - begin, found_ssrc, finished, searching, interleaved);
-    };
-    uint32_t found_ssrc = 0;
-    ptr = search_ps(0, found_ssrc);
-    expect(ptr == ps.data() + 80 && finished && searching && interleaved, "searchByPsHeaderFlag should recover from '$'");
-    expect(found_ssrc == ssrc, "searchByPsHeaderFlag should get the ssrc after '$'");
-    // '$'和通道号不在缓冲区内时，不得读取缓冲区之前的数据；已知ssrc时等待下一个rtp
-    // If '$' and the channel are not in the buffer, the data before the buffer must not be read; if the ssrc is known, wait for the next rtp
-    for (size_t begin : { 81, 82 }) {
-        found_ssrc = 0;
-        ptr = search_ps(begin, found_ssrc);
-        expect(ptr == ps.data() + 82 && finished && !interleaved, "searchByPsHeaderFlag must not read before the buffer");
-        ptr = search_ps(begin, found_ssrc);
-        expect(!ptr && !finished && searching, "searchByPsHeaderFlag should wait if the header is unknown");
+    for (size_t private_header : { 0, 256 }) {
+        const size_t kFrame = private_header + 4 + 30;
+        vector<char> buf(5 + kFrame * 2, 0);
+        for (size_t offset : { 5 + private_header, 5 + kFrame + private_header }) {
+            buf[offset] = '$';
+            writeFramedRtp(buf, offset + 2, kSSRC);
+        }
+        const ssize_t first = 5 + private_header, second = first + kFrame;
+        auto ret = search(buf);
+        expect(ret.found && ret.interleaved && ret.offset == first, "it should recover from '$'");
+        ret = search(buf, first);
+        expect(ret.found && ret.interleaved && ret.offset == 0, "it should recover at '$' at the beginning of the buffer");
+        // 首包的'$'和通道号已不在缓冲区内，从第二个包恢复
+        // '$' and the channel of the first packet are no longer in the buffer, recover from the second one
+        for (size_t begin : { first + 1, first + 2 }) {
+            ret = search(buf, begin);
+            expect(ret.found && ret.interleaved && ret.offset == second - (ssize_t)begin, "it should recover from the next '$'");
+        }
+        // 数据不够时，保留'$'和通道号
+        // Keep '$' and the channel if there is not enough data
+        ret = search(buf, 0, first + 4 + 12);
+        expect(!ret.found && ret.offset == first, "it should keep '$' of the first packet");
+        // 首包的'$'损坏，从第二个包恢复
+        // '$' of the first packet is damaged, recover from the second one
+        buf[first] = 0;
+        ret = search(buf);
+        expect(ret.found && ret.interleaved && ret.offset == second, "it should recover from the second packet if '$' of the first one is damaged");
+        // 间隔恰好相等但不是'$'，不是rtp
+        // The interval happens to be equal, but it is not '$', so it is not rtp
+        buf[first] = '$';
+        buf[second] = 0;
+        expect(!search(buf).found, "'$' of the second packet should be checked");
     }
 }
 
@@ -292,6 +213,8 @@ enum Framing {
     kEhomeEach,  // 每包都带256字节私有头，其余同 kEhomeFirst
 };
 
+// ps_flag: 是否带ps头与system header，填充6字节，system header位于rtp头之后20字节
+// ps_flag: whether there are the ps header and the system header, with 6 bytes of stuffing, the system header is 20 bytes after the rtp header
 string makeRtp(uint16_t seq, bool ps_flag) {
     // 负载取300字节以上，保证丢弃段之后总有足够数据
     string rtp(320 + seq % 40, 'A');
@@ -329,15 +252,27 @@ string makeFrame(Framing framing, string rtp, bool first) {
 
 class RecoverySession : public RtpSession {
 public:
-    RecoverySession() : RtpSession(toolkit::Socket::createSocket()) {
+    // has_process: 是否已指定流对象，否则收到首个rtp时才创建；ssrc: 已指定的ssrc，0则未知
+    // has_process: whether the process of the stream is specified, otherwise it is created when the first rtp is received; ssrc: the specified ssrc, it is
+    // unknown if it is 0
+    RecoverySession(bool has_process = true, uint32_t ssrc = 0) : RtpSession(toolkit::Socket::createSocket()) {
         MediaTuple tuple;
         tuple.app = "rtp";
         tuple.stream = "recovery";
-        _rtp_process = RtpProcess::createProcess(tuple);
-        setRtpProcess(_rtp_process);
+        toolkit::mINI ini;
+        ini[kVhost] = DEFAULT_VHOST;
+        ini[kApp] = tuple.app;
+        ini[kStreamID] = tuple.stream;
+        ini[kSSRC] = ssrc;
+        setParams(ini);
+        if (has_process) {
+            _rtp_process = RtpProcess::createProcess(tuple);
+            setRtpProcess(_rtp_process);
+        }
     }
 
     void feed(const string &data) { onRecv(make_shared<toolkit::BufferString>(data)); }
+    size_t cachedSize() { return remainDataSize(); }
 
     size_t max_len = 0;
     size_t not_rtp = 0;
@@ -347,9 +282,9 @@ protected:
     void onRtpPacket(const char *data, size_t len) override {
         max_len = (std::max)(max_len, len);
         not_rtp += !isRtp(data, len);
-        auto packets = _rtp_process->getPackets();
+        auto packets = _rtp_process ? _rtp_process->getPackets() : 0;
         RtpSession::onRtpPacket(data, len);
-        if (_rtp_process->getPackets() != packets) {
+        if (_rtp_process ? _rtp_process->getPackets() != packets : isRtp(data, len) && len <= 10 * 1024) {
             received.emplace_back(data, len);
         }
     }
@@ -471,6 +406,101 @@ void testRecoverLengthLikeInterleaved() {
     expect(session->received == expected, "large packets with the 2-byte header should be received after recovery");
 }
 
+// 损坏的原因: 负载长度非法，或包长超过 rtpMaxSize(此时ssrc可能尚未知)
+// The reason of the damage: the payload length is invalid, or the packet is greater than rtpMaxSize (the ssrc may be still unknown in this case)
+string makeDamagedFrame(Framing framing, uint16_t seq, bool too_large) {
+    if (!too_large) {
+        return makeBadFrame(seq);
+    }
+    auto rtp = makeRtp(seq, false);
+    rtp.resize(11 * 1024, 'A');
+    return makeFrame(framing, rtp, seq == 0);
+}
+
+// 残留数据恰好像rtp，且之后的首包是ps关键帧时，不得误判ssrc；system header与rtp头的间隔随填充长度变化
+// If the residual data looks like rtp, and the first packet after it is a ps key frame, the ssrc must not be misjudged. The distance between the system header and
+// the rtp header depends on the length of the stuffing
+void testRecoverFromPs(Framing framing, bool known_ssrc, size_t stuffing) {
+    auto name = "framing=" + to_string(framing) + " known_ssrc=" + to_string(known_ssrc) + " stuffing=" + to_string(stuffing);
+    auto session = make_shared<RecoverySession>(true, known_ssrc ? kRecoverySSRC : 0);
+    session->feed(makeDamagedFrame(framing, 0, true));
+    string residual(100, '\0');
+    for (size_t i = 0; i < residual.size(); i += 2) {
+        residual[i] = (char)0x80;
+        residual[i + 1] = 0x60;
+    }
+    vector<string> expected;
+    for (uint16_t seq = 1; seq < 20; ++seq) {
+        auto rtp = makeRtp(seq, false);
+        if (seq == 1) {
+            string ps("\x00\x00\x01\xba\x44\x00\x04\x00\x04\x01\x00\x00\x03", 13);
+            ps += (char)(0xf8 | stuffing);
+            ps.append(stuffing, (char)0xff);
+            ps.append("\x00\x00\x01\xbb", 4);
+            rtp.replace(12, ps.size(), ps);
+        }
+        auto frame = makeFrame(framing, rtp, false);
+        session->feed(seq == 1 ? residual + frame : frame);
+        expected.emplace_back(rtp);
+    }
+    expect(session->received == expected, name + ": the ssrc must not be misjudged, received: " + to_string(session->received.size()));
+}
+
+// 损坏恰好到首包的包头为止，或首包的包头完好；流对象或ssrc可能尚未确定
+// The damage ends exactly in the header of the first packet, or its header is intact; the process or the ssrc may not be known yet
+void testRecoverFirstPacket(Framing framing, bool has_process, bool known_ssrc, bool header_damaged) {
+    auto name = "framing=" + to_string(framing) + " has_process=" + to_string(has_process) + " known_ssrc=" + to_string(known_ssrc) + " header_damaged=" + to_string(header_damaged);
+    auto session = make_shared<RecoverySession>(has_process, known_ssrc ? kRecoverySSRC : 0);
+    session->feed(makeDamagedFrame(framing, 0, true));
+    vector<string> expected;
+    for (uint16_t seq = 1; seq < 20; ++seq) {
+        auto rtp = makeRtp(seq, false);
+        auto frame = makeFrame(framing, rtp, false);
+        if (seq == 1 && header_damaged) {
+            // 仅'$'损坏，其他数据完好
+            // Only '$' is damaged, the other data is intact
+            frame[frame.size() - rtp.size() - (framing == kTwoBytes ? 2 : (framing == kFourBytes ? 4 : 5))] = 0;
+        } else {
+            expected.emplace_back(rtp);
+        }
+        session->feed(frame);
+    }
+    expect(session->received == expected, name + ": all packets with an intact header should be received, received: " + to_string(session->received.size()));
+}
+
+// 长时间无法恢复时，缓存必须有上限；之后仍能恢复，即使包头被拆分到多次接收
+// If it can not be recovered for a long time, the cached data must be limited; it can still be recovered later, even if the headers are split
+void testRecoverAfterGarbage(Framing framing, bool known_ssrc) {
+    auto name = "framing=" + to_string(framing) + " known_ssrc=" + to_string(known_ssrc);
+    auto session = make_shared<RecoverySession>(true, known_ssrc ? kRecoverySSRC : 0);
+    session->feed(makeDamagedFrame(framing, 0, true));
+    uint32_t random = 1;
+    size_t max_cached = 0;
+    for (int i = 0; i < 1000; ++i) {
+        string garbage(1000, '\0');
+        for (auto &ch : garbage) {
+            random = random * 1103515245 + 12345;
+            ch = (char)(random >> 16);
+        }
+        session->feed(garbage);
+        max_cached = (std::max)(max_cached, session->cachedSize());
+    }
+    // 最多保留一个最大的rtp与下一个rtp的包头
+    // At most the largest rtp and the header of the next one are kept
+    expect(max_cached <= 10 * 1024 + 300, name + ": too much data is cached: " + to_string(max_cached));
+    if (known_ssrc) {
+        expect(max_cached <= 15, name + ": data without the ssrc should not be kept: " + to_string(max_cached));
+    }
+    vector<string> expected;
+    for (uint16_t seq = 1; seq < 10; ++seq) {
+        expected.emplace_back(makeRtp(seq, false));
+        for (auto ch : makeFrame(framing, expected.back(), false)) {
+            session->feed(string(1, ch));
+        }
+    }
+    expect(session->received == expected, name + ": all packets after the garbage should be received, received: " + to_string(session->received.size()));
+}
+
 // 2字节包头的流，开始与恢复后的包长恰为256字节时，不得误判为ehome。char有符号的平台上旧代码也能通过，需加-funsigned-char编译才能重现
 // If the packets of a stream with the 2-byte header have exactly 256 bytes at the beginning and after the recovery, it must not be misjudged as ehome.
 // The old code also passes if char is signed, it only fails if it is compiled with -funsigned-char
@@ -506,16 +536,23 @@ int main() {
     static int s_tag;
     toolkit::NoticeCenter::Instance().addListener(&s_tag, Broadcast::kBroadcastMediaPublish, [](BroadcastMediaPublishArgs) {});
     try {
-        testFindSSRCRewindSafety();
-        testFindPsHeaderFlagRewindSafety();
-        testSearchBySSRCRejectsHeadMatch();
-        testSearchBySSRCLegitRecovery();
-        testSearchByPsHeaderFlagRejectsHeadMatch();
-        testSearchByPsHeaderFlagLegitRecovery();
+        testSearchTwoBytes();
         testSearchInterleaved();
         testRecoverAfterShortDiscard();
         for (auto framing : { kTwoBytes, kFourBytes, kEhomeFirst, kEhomeEach }) {
             testRecoverAgain(framing);
+            for (bool known_ssrc : { false, true }) {
+                for (size_t stuffing = 0; stuffing < 8; ++stuffing) {
+                    testRecoverFromPs(framing, known_ssrc, stuffing);
+                }
+                for (bool has_process : { false, true }) {
+                    testRecoverFirstPacket(framing, has_process, known_ssrc, false);
+                    if (framing != kTwoBytes) {
+                        testRecoverFirstPacket(framing, has_process, known_ssrc, true);
+                    }
+                }
+                testRecoverAfterGarbage(framing, known_ssrc);
+            }
         }
         testRecoverLengthLikeInterleaved();
         testLengthLikeEhome();
