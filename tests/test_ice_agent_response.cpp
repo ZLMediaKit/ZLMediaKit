@@ -61,9 +61,11 @@ public:
     using IceAgent::createUdpSocket;
     using IceAgent::gatheringRelayCandidate;
     using IceAgent::gatheringSrflxCandidate;
+    using IceAgent::sendCreatePermissionRequest;
     using IceAgent::sendRequest;
 
     bool hasNominatedPair() const { return _nominated_pair != nullptr; }
+    bool hasChannelBinding() const { return !_channel_bindings.empty(); }
 };
 
 // 除原子变量外，成员只在 poller 线程访问
@@ -81,6 +83,9 @@ public:
             }
             for (auto &make_response : _make_responses) {
                 auto response = make_response(request);
+                if (!response) {
+                    continue;
+                }
                 response->serialize();
                 _peer->send(response, addr, addr_len);
             }
@@ -128,6 +133,12 @@ public:
     bool hasNominatedPair() {
         bool ret = false;
         _poller->sync([&]() { ret = _agent->hasNominatedPair(); });
+        return ret;
+    }
+
+    bool hasChannelBinding() {
+        bool ret = false;
+        _poller->sync([&]() { ret = _agent->hasChannelBinding(); });
         return ret;
     }
 
@@ -180,6 +191,9 @@ void gatherSrflx(TestIceAgent &agent, const IceTransport::Pair::Ptr &pair, Candi
 void gatherRelay(TestIceAgent &agent, const IceTransport::Pair::Ptr &pair, CandidateTuple &) { agent.gatheringRelayCandidate(pair); }
 void checkPair(TestIceAgent &agent, const IceTransport::Pair::Ptr &pair, CandidateTuple &remote) { agent.connectivityCheck(pair, remote); }
 void nominatePair(TestIceAgent &agent, const IceTransport::Pair::Ptr &pair, CandidateTuple &remote) { agent.nominated(pair, remote); }
+void createPermission(TestIceAgent &agent, const IceTransport::Pair::Ptr &pair, CandidateTuple &) {
+    agent.sendCreatePermissionRequest(pair, SockUtil::make_sockaddr("127.0.0.1", kMappedPort));
+}
 
 // 先收到不合格的响应，再在同一个 socket 上用合格的响应完成一次收集
 // An unacceptable response first, then one gathering with an acceptable response on the same socket
@@ -270,6 +284,79 @@ void testCredential(const EventPoller::Ptr &poller) {
     expect(waitUntil([&]() { return session.candidates() == 1; }), "credential: a candidate should be reported");
 }
 
+// 携带凭证后仍然回复401，不能再重试
+// If the response is still 401 after the credential is sent, the request must not be retried again
+void testCredentialRejected(const EventPoller::Ptr &poller) {
+    auto requests = make_shared<atomic<size_t>>(0);
+    auto reject = [requests](const StunPacket::Ptr &request) {
+        ++*requests;
+        return makeError(request, StunAttrErrorCode::Code::Unauthorized, true, true);
+    };
+    auto good = [](const StunPacket::Ptr &request) { return makeResponse(request, true, true); };
+    TestSession session(poller);
+    expect(session.request({ reject }, gatherRelay), "credential rejected: the agent should receive the response");
+    expect(waitUntil([&]() { return *requests >= 2; }), "credential rejected: the credential should be sent");
+    // 再完成一次收集，如果有第三个请求，则一定先于它收到
+    // Complete another gathering. If there were a third request, it must have been received before that
+    expect(session.request({ good }, gatherSrflx), "credential rejected: the agent should receive the response");
+    expect(waitUntil([&]() { return session.candidates() >= 1; }), "credential rejected: a candidate should be reported");
+    expect(*requests == 2 && session.candidates() == 1, "credential rejected: the request must not be retried again");
+}
+
+// 携带凭证的请求，其响应必须携带MESSAGE-INTEGRITY
+// The response of a request with the credential must have MESSAGE-INTEGRITY
+void testCredentialWithoutIntegrity(const EventPoller::Ptr &poller) {
+    auto no_integrity = [](const StunPacket::Ptr &request) -> StunPacket::Ptr {
+        if (!request->hasAttribute(StunAttribute::Type::NONCE)) {
+            return makeError(request, StunAttrErrorCode::Code::Unauthorized, true, true);
+        }
+        auto response = makeResponse(request, true, true, kPeerPassword, kMappedPort + 1);
+        response->setNeedMessageIntegrity(false);
+        return response;
+    };
+    auto good = [](const StunPacket::Ptr &request) -> StunPacket::Ptr {
+        return request->hasAttribute(StunAttribute::Type::NONCE) ? makeResponse(request, true, true) : nullptr;
+    };
+    TestSession session(poller);
+    expect(session.request({ no_integrity, good }, gatherRelay), "credential without integrity: the agent should receive the responses");
+    expect(waitUntil([&]() { return session.candidates() >= 1; }), "credential without integrity: a candidate should be reported");
+    expect(session.candidatePort() == kMappedPort, "credential without integrity: the acceptable response should be handled");
+}
+
+// 不要求认证的TURN服务器，其响应没有MESSAGE-INTEGRITY，应可以使用；如果携带了则仍需校验
+// The responses of a TURN server without authentication do not have MESSAGE-INTEGRITY, and the server should be usable. They are
+// still checked if it is present
+void testAnonymousServer(const EventPoller::Ptr &poller) {
+    auto plain = [](const StunPacket::Ptr &request) {
+        auto response = makeResponse(request, true, true);
+        response->setNeedMessageIntegrity(false);
+        return response;
+    };
+    {
+        TestSession session(poller);
+        expect(session.request({ plain }, createPermission), "anonymous server: the agent should receive the response");
+        expect(waitUntil([&]() { return session.hasChannelBinding(); }), "anonymous server: the channel should be bound");
+    }
+    auto channel_requests = make_shared<atomic<size_t>>(0);
+    auto count_channel = [channel_requests](const StunPacket::Ptr &request) {
+        if (request->getMethod() == StunPacket::Method::CHANNELBIND) {
+            ++*channel_requests;
+        }
+    };
+    auto wrong_password = [count_channel](const StunPacket::Ptr &request) {
+        count_channel(request);
+        return makeResponse(request, true, true, "wrong");
+    };
+    auto good = [count_channel](const StunPacket::Ptr &request) {
+        count_channel(request);
+        return makeResponse(request, true, true);
+    };
+    TestSession session(poller);
+    expect(session.request({ wrong_password }, createPermission), "anonymous server: the agent should receive the response");
+    expect(session.request({ good }, gatherSrflx), "anonymous server: the agent should receive the response");
+    expect(*channel_requests == 0, "anonymous server: a response with wrong message integrity must be dropped");
+}
+
 // 合格的响应仍需正常处理
 // Acceptable responses must still be handled
 void testGoodResponse(const EventPoller::Ptr &poller) {
@@ -320,6 +407,17 @@ int main() {
     auto only_nonce = [](const StunPacket::Ptr &request) { return makeError(request, StunAttrErrorCode::Code::Unauthorized, true, false); };
     auto only_realm = [](const StunPacket::Ptr &request) { return makeError(request, StunAttrErrorCode::Code::Unauthorized, false, true); };
     auto stale_nonce = [](const StunPacket::Ptr &request) { return makeError(request, StunAttrErrorCode::Code::StaleNonce, true, true); };
+    // 只有错误响应才能要求认证
+    // Only an error response can ask for the credential
+    auto success_401 = [](const StunPacket::Ptr &request) {
+        auto response = makeResponse(request, true, true, kPeerPassword, kMappedPort + 1);
+        auto error = makeError(request, StunAttrErrorCode::Code::Unauthorized, true, true);
+        for (auto type : { StunAttribute::Type::ERROR_CODE, StunAttribute::Type::NONCE, StunAttribute::Type::REALM }) {
+            response->addAttribute(error->getAttribute(type));
+        }
+        response->setNeedMessageIntegrity(false);
+        return response;
+    };
     auto role_conflict = [](const StunPacket::Ptr &request) { return request->createErrorResponse(StunAttrErrorCode::Code::RoleConflict); };
 
     run([&]() { testGoodResponse(poller); });
@@ -339,9 +437,13 @@ int main() {
     run([&]() { testDiscardResponse(poller, "discard unauthorized error without nonce", only_realm); });
     run([&]() { testDiscardResponse(poller, "discard stale nonce error", stale_nonce); });
     run([&]() { testDiscardResponse(poller, "discard role conflict error", role_conflict); });
+    run([&]() { testDiscardResponse(poller, "discard success response with unauthorized error code", success_401); });
     run([&]() { testPlainResponse(poller); });
     run([&]() { testErrorResponse(poller); });
     run([&]() { testCredential(poller); });
+    run([&]() { testCredentialRejected(poller); });
+    run([&]() { testCredentialWithoutIntegrity(poller); });
+    run([&]() { testAnonymousServer(poller); });
 
     if (failed) {
         return EXIT_FAILURE;

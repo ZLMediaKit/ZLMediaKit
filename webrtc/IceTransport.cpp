@@ -250,8 +250,13 @@ StunPacket::Authentication IceTransport::checkResponseAuthentication(const StunP
     // 请求携带了哪些校验属性，响应就必须携带哪些；请求没有携带的不能要求，例如第三方STUN服务器的响应可能没有FINGERPRINT
     // The response must carry the same check attributes as the request. Those not carried by the request can not be required, for
     // example, the response of a third-party STUN server may not have FINGERPRINT
+    // TURN服务器没有要求认证(没有回复NONCE)时，其响应可能没有MESSAGE-INTEGRITY；携带了的仍需校验
+    // The response of a TURN server which does not ask for the credential, that is to say no NONCE is received from it, may not have
+    // MESSAGE-INTEGRITY, but it is still checked if present
+    bool need_integrity = request->getNeedMessageIntegrity()
+        && (request->getMethod() == StunPacket::Method::BINDING || request->hasAttribute(StunAttribute::Type::NONCE));
     if ((request->getNeedFingerprint() && !packet->hasAttribute(StunAttribute::Type::FINGERPRINT))
-        || (request->getNeedMessageIntegrity() && !packet->hasAttribute(StunAttribute::Type::MESSAGE_INTEGRITY))) {
+        || (need_integrity && !packet->hasAttribute(StunAttribute::Type::MESSAGE_INTEGRITY))) {
         return StunPacket::Authentication::UNAUTHORIZED;
     }
 #if 0
@@ -335,6 +340,13 @@ bool IceTransport::processChannelData(const uint8_t* data, size_t len, const Pai
 
 void IceTransport::processUnauthorizedResponse(const StunPacket::Ptr& response, const StunPacket::Ptr& request, const Pair::Ptr& pair, MsgHandler handler) {
     // TraceL;
+    if (request->hasAttribute(StunAttribute::Type::NONCE)) {
+        // 已携带凭证仍被拒绝，凭证没有变化时不能再重试(rfc5389 10.2.3)
+        // The credential has been sent and is rejected, so the request must not be retried with the same credential (rfc5389 10.2.3)
+        WarnL << "credential is rejected: " << response->dumpString();
+        return;
+    }
+
     auto attr_nonce = response->getAttribute<StunAttrNonce>();
     auto attr_realm = response->getAttribute<StunAttrRealm>();
 
