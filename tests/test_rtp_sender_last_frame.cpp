@@ -12,14 +12,15 @@
 // 覆盖:
 // 1. 以es/ps/ts、udp/tcp发送视频时，停止发送或源流自然结束后，缓存的最后一帧应发送出去，且不能触发发送中断事件。
 // 2. 以相同ssrc重新发送时，旧的最后一帧不能插入到新的流中间：不停止直接重新发送；源流的归属线程变更后，停止发送、关闭或销毁源流，再重新发送；
-//    源流的关闭被延后，此时已用相同ssrc发送另一个源流。
+//    源流的关闭被延后，此时已用相同ssrc发送另一个源流；拉流代理被删除(在归属线程延后关闭)时，也不应发送最后一帧。
 // 3. 限制源流接收时，停止发送后不能再暂停源流，且必须恢复已被暂停的源流；但不能恢复被其他对象暂停的源流。
 // Regression test for the last frame when the rtp sending stops:
 // 1. For es/ps/ts by udp/tcp, the last video frame in the cache should be sent after the sending is stopped or the source ends by itself, and the
 //    event of the interrupted sending must not be triggered.
 // 2. If the sending is restarted with the same ssrc, the last frame of the old one must not be inserted into the new stream: restarted
 //    without being stopped, and restarted after the owning thread of the source has changed and the sending is stopped, or the source is closed or destroyed;
-//    and another source is sent with the same ssrc before a delayed close of the first one is executed.
+//    and another source is sent with the same ssrc before a delayed close of the first one is executed. The last frame should not be sent either if a
+//    player proxy is deleted, which is closed later in its owning thread.
 // 3. If the receiving of the source is limited, the source must not be paused any more when the sending stops, and it must be resumed if it
 //    has been paused; but it must not be resumed if it is paused by others.
 
@@ -38,7 +39,11 @@
 #include "Common/config.h"
 #include "Extension/Factory.h"
 #include "Network/Socket.h"
+#include "Network/TcpServer.h"
+#include "Player/PlayerProxy.h"
+#include "Rtmp/RtmpSession.h"
 #include "Rtp/RtpSender.h"
+#include "Util/NoticeCenter.h"
 #include "Util/TimeTicker.h"
 #include "ext-codec/H264.h"
 
@@ -171,8 +176,8 @@ class LiveSource : public MediaSourceEvent, public std::enable_shared_from_this<
 public:
     LiveSource(const string &stream = "test") {
         ProtocolOption option;
-        option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = option.enable_rtmp = option.enable_ts = option.enable_fmp4 = false;
-        option.enable_rtsp = true;
+        option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = option.enable_ts = option.enable_fmp4 = false;
+        option.enable_rtsp = option.enable_rtmp = true;
         option.add_mute_audio = false;
         // 不修改时间戳
         // Do not modify the timestamps
@@ -279,6 +284,47 @@ private:
     MultiMediaSourceMuxer::Ptr _muxer;
 };
 
+// 记录每个包的来源端口与最后一个字节(帧序号)，每次发送的来源端口不同
+// Records the source port and the last byte (the index of the frame) of each packet, each sending has a different source port
+class UdpReceiver {
+public:
+    UdpReceiver(const EventPoller::Ptr &poller) {
+        _poller = poller;
+        _sock = Socket::createSocket(poller);
+        if (!_sock->bindUdpSock(0, "127.0.0.1", false)) {
+            throw runtime_error("bind udp port failed");
+        }
+        _sock->setOnRead([this](Buffer::Ptr &buf, struct sockaddr *addr, int) {
+            lock_guard<mutex> lck(_mtx);
+            _packets.emplace_back(SockUtil::inet_port(addr), (uint8_t)buf->data()[buf->size() - 1]);
+        });
+    }
+
+    ~UdpReceiver() {
+        _poller->sync([this]() { _sock = nullptr; });
+    }
+
+    uint16_t port() { return _sock->get_local_port(); }
+
+    vector<pair<uint16_t, int>> packets() {
+        lock_guard<mutex> lck(_mtx);
+        return _packets;
+    }
+
+    // 最后收到的包是否属于该帧
+    // Whether the last packet received belongs to this frame
+    bool received(int index) {
+        lock_guard<mutex> lck(_mtx);
+        return !_packets.empty() && _packets.back().second == index;
+    }
+
+private:
+    EventPoller::Ptr _poller;
+    Socket::Ptr _sock;
+    mutex _mtx;
+    vector<pair<uint16_t, int>> _packets;
+};
+
 EventPoller::Ptr getOtherPoller(const EventPoller::Ptr &poller) {
     EventPoller::Ptr ret;
     EventPollerPool::Instance().for_each([&](const TaskExecutor::Ptr &executor) {
@@ -316,28 +362,13 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
     // The old thread will be blocked, so another one is used for the new owning thread and the receiver
     auto new_poller = getOtherPoller(old_poller);
 
-    // 记录每个包的来源端口与最后一个字节(帧序号)，两次发送的来源端口不同
-    // Records the source port and the last byte (the index of the frame) of each packet, the two sendings have different source ports
-    mutex mtx;
-    vector<pair<uint16_t, int>> packets;
-    auto receiver = Socket::createSocket(new_poller);
-    if (!receiver->bindUdpSock(0, "127.0.0.1", false)) {
-        throw runtime_error("bind udp port failed");
-    }
-    receiver->setOnRead([&](Buffer::Ptr &buf, struct sockaddr *addr, int) {
-        lock_guard<mutex> lck(mtx);
-        packets.emplace_back(SockUtil::inet_port(addr), (uint8_t)buf->data()[buf->size() - 1]);
-    });
-    auto received = [&](int index) {
-        lock_guard<mutex> lck(mtx);
-        return !packets.empty() && packets.back().second == index;
-    };
+    UdpReceiver receiver(new_poller);
 
     SendRtpArgs args;
     args.data_type = data_type;
     args.ssrc = "1";
     args.dst_url = "127.0.0.1";
-    args.dst_port = receiver->get_local_port();
+    args.dst_port = receiver.port();
     auto stop_ssrc = mode == RestartMode::kStopAll ? string() : args.ssrc;
     source->startSend(args);
     source->input(kFrameCount);
@@ -376,7 +407,7 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
             source->input(kFrameCount * 2);
             // 最后一帧仍在缓存中
             // The last frame is still in the cache
-            waitFor([&]() { return received(source->lastIndex() - 1); }, "the new stream is not received, " + name);
+            waitFor([&]() { return receiver.received(source->lastIndex() - 1); }, "the new stream is not received, " + name);
         } catch (...) {
             unblock.set_value();
             throw;
@@ -386,17 +417,15 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
         source->input(kFrameCount);
     }
     source->stopSend(stop_ssrc);
-    waitFor([&]() { return received(source->lastIndex()); }, "the last frame is not received, " + name);
+    waitFor([&]() { return receiver.received(source->lastIndex()); }, "the last frame is not received, " + name);
 
-    {
-        lock_guard<mutex> lck(mtx);
-        int changed = 0;
-        for (size_t i = 1; i < packets.size(); ++i) {
-            changed += packets[i].first != packets[i - 1].first;
-        }
-        if (changed != 1) {
-            throw runtime_error("the old stream is mixed with the new one, " + name);
-        }
+    auto packets = receiver.packets();
+    int changed = 0;
+    for (size_t i = 1; i < packets.size(); ++i) {
+        changed += packets[i].first != packets[i - 1].first;
+    }
+    if (changed != 1) {
+        throw runtime_error("the old stream is mixed with the new one, " + name);
     }
 
     // 源流自然结束时，只会在其归属线程被销毁，也应发送最后一帧
@@ -405,8 +434,7 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
     source->input(kFrameCount);
     auto last_index = source->lastIndex();
     source = nullptr;
-    waitFor([&]() { return received(last_index); }, "the last frame is not received when the source ends, " + name);
-    new_poller->sync([&]() { receiver = nullptr; });
+    waitFor([&]() { return receiver.received(last_index); }, "the last frame is not received when the source ends, " + name);
 }
 
 enum class PauseMode {
@@ -525,6 +553,76 @@ void testPause(PauseMode mode) {
     }
 }
 
+// 发送拉流代理的流时，代理被删除则不发送最后一帧(与主动关闭源流相同)，拉流自行结束则应发送
+// When the stream of a player proxy is sent, the last frame is not sent if the proxy is deleted (the same as closing a source actively), but it
+// should be sent if the pulling ends by itself
+void testProxy(bool deleted) {
+    string name = deleted ? "the proxy is deleted" : "the pulling ends";
+    auto source = std::make_shared<LiveSource>("origin");
+    source->start();
+    source->input(kFrameCount);
+    auto server = std::make_shared<TcpServer>();
+    server->start<RtmpSession>(0, "127.0.0.1");
+
+    ProtocolOption option;
+    option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = option.enable_ts = option.enable_fmp4 = false;
+    option.add_mute_audio = false;
+    auto proxy = std::make_shared<PlayerProxy>(MediaTuple { DEFAULT_VHOST, "live", "proxy", "" }, option, 0);
+    auto poller = proxy->getPoller();
+    atomic<bool> closed { false };
+    proxy->setOnClose([&](const SockException &) { closed = true; });
+    poller->sync([&]() { proxy->play("rtmp://127.0.0.1:" + to_string(server->getPort()) + "/live/origin"); });
+    MediaSource::Ptr src;
+    waitFor([&]() { return (src = MediaSource::find(DEFAULT_VHOST, "live", "proxy")) != nullptr; }, "the proxy is not online, " + name);
+
+    UdpReceiver receiver(poller);
+    SendRtpArgs args;
+    args.ssrc = "1";
+    args.dst_url = "127.0.0.1";
+    args.dst_port = receiver.port();
+    poller->sync([&]() { src->getMuxer()->startSendRtp(args, [](uint16_t, const SockException &) {}); });
+    src = nullptr;
+    source->input(kFrameCount);
+    // 源流的rtmp缓存了最后一帧，因此代理收到的最后一帧是倒数第二帧，它仍在发送者的缓存中
+    // The last frame is cached by the rtmp of the source, so the last one that the proxy receives is the second to last one, which is still in the
+    // cache of the sender
+    auto last_index = source->lastIndex() - 1;
+    waitFor([&]() { return receiver.received(last_index - 1); }, "the stream is not received, " + name);
+
+    if (!deleted) {
+        source = nullptr;
+        waitFor([&]() { return closed.load(); }, "the proxy is not closed, " + name);
+        waitFor([&]() { return receiver.packets().back().second >= last_index; }, "the last frame is not received, " + name);
+        return;
+    }
+    // 代理在当前线程被删除，但其流必须在归属线程关闭
+    // The proxy is deleted in the current thread, but its stream must be closed in the owning thread
+    atomic<bool> in_owner_thread { true };
+    NoticeCenter::Instance().addListener(&in_owner_thread, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (!poller->isCurrentThread()) {
+            in_owner_thread = false;
+        }
+    });
+    proxy = nullptr;
+    waitFor([&]() { return !MediaSource::find(DEFAULT_VHOST, "live", "proxy"); }, "the stream is not closed, " + name);
+    poller->sync([]() {});
+    NoticeCenter::Instance().delListener(&in_owner_thread);
+    if (!in_owner_thread) {
+        throw runtime_error("the stream is not closed in its owning thread, " + name);
+    }
+    // 代理的流关闭后再发送其他流，收到后检查之前的发送
+    // Send another stream after the one of the proxy is closed, and check the previous sending after receiving it
+    source->startSend(args);
+    source->input(kFrameCount);
+    waitFor([&]() { return receiver.received(source->lastIndex() - 1); }, "the new stream is not received, " + name);
+    auto packets = receiver.packets();
+    for (auto &packet : packets) {
+        if (packet.first == packets.front().first && packet.second >= last_index) {
+            throw runtime_error("the last frame is sent, " + name);
+        }
+    }
+}
+
 } // namespace
 #endif // defined(ENABLE_RTPPROXY)
 
@@ -546,6 +644,8 @@ int main() {
                 testRestart(data_type, mode);
             }
         }
+        testProxy(true);
+        testProxy(false);
         for (auto mode : { PauseMode::kStop, PauseMode::kReplace, PauseMode::kPeerClosed, PauseMode::kOwnerChanged, PauseMode::kSourceDestroyed,
                            PauseMode::kPausedByOthers }) {
             testPause(mode);
