@@ -34,11 +34,11 @@ using namespace toolkit;
 
 #ifndef _WIN32
 
-// 从这里到runChildProcess的函数在子进程exec之前执行，不要在其中分配内存、加锁或打印日志:
+// 从这里到runChildProcess的函数在子进程exec之前执行，只能调用异步信号安全的函数(见man 7 signal-safety)，不要分配内存、加锁或打印日志:
 // linux下此时与父进程共享内存，任何改动都会留在父进程；其他系统下fork时被其他线程持有的锁不会再释放
-// The functions from here to runChildProcess are called in the child process before exec. Do not allocate memory, lock or print logs:
-// on linux it shares the memory with the parent process, so every change is left there; on other systems, a lock held by another
-// thread when fork is called is never released.
+// The functions from here to runChildProcess are called in the child process before exec. Only call async-signal-safe functions
+// (see man 7 signal-safety), do not allocate memory, lock or print logs: on linux it shares the memory with the parent process,
+// so every change is left there; on other systems, a lock held by another thread when fork is called is never released.
 static void writeStderr(const char *str) {
     if (write(STDERR_FILENO, str, strlen(str)) < 0) {
         // 无法处理
@@ -46,28 +46,36 @@ static void writeStderr(const char *str) {
     }
 }
 
+// snprintf不是异步信号安全函数
+// snprintf is not async-signal-safe
+static const char *toDecimal(unsigned int num, char (&buf)[16]) {
+    auto str = buf + sizeof(buf) - 1;
+    *str = '\0';
+    do {
+        *--str = '0' + num % 10;
+        num /= 10;
+    } while (num);
+    return str;
+}
+
 static void writeError(const char *what, const char *file) {
-    char str[PATH_MAX + 128];
-    snprintf(str, sizeof(str), "%s%s failed:%d(%s)\r\n", what, file, get_uv_error(), get_uv_errmsg());
-    writeStderr(str);
+    // write会修改errno，所以先转换
+    // Convert errno first, because it may be changed by write
+    char buf[16];
+    auto err = toDecimal(errno, buf);
+    writeStderr(what);
+    writeStderr(file);
+    writeStderr(" failed, errno:");
+    writeStderr(err);
+    writeStderr("\r\n");
 }
 
 static void setupChildProcess(const sigset_t &sig_mask) {
-#if (defined(__linux) || defined(__linux__)) && !defined(ANDROID)
-    // 取消cpu亲和性设置，防止FFmpeg进程cpu占用率不能超过100%的问题  [AUTO-TRANSLATED:d168129d]
-    // Cancel CPU affinity settings to prevent FFmpeg process from exceeding 100% CPU usage.
-    // 主线程不会绑定cpu，所以改用它的设置，这样不会超出taskset等限定的范围；获取失败(例如cpu数超过cpu_set_t)时保持不变
-    // The main thread is never bound to a cpu, so use its setting, which does not exceed the limit set by taskset for example.
-    // It is not changed if the setting is not available (for example, there are more cpus than cpu_set_t can hold).
-    // 不能用setThreadAffinity，pthread_self此时还是父进程的线程
-    // Do not use setThreadAffinity, pthread_self is still the thread of the parent process.
-    cpu_set_t cpus;
-    if (sched_getaffinity(getppid(), sizeof(cpus), &cpus) == 0) {
-        sched_setaffinity(0, sizeof(cpus), &cpus);
-    }
-#endif
     // 子进程关闭core文件生成  [AUTO-TRANSLATED:721d2925]
     // Disable core file generation for child processes.
+    // setrlimit不在异步信号安全函数名单中，但只能由子进程自己调用；它只是系统调用的封装，不分配内存也不加锁
+    // setrlimit is not in the list of async-signal-safe functions, but only the child process can call it for itself.
+    // It is a wrapper of the system call, which does not allocate memory or lock.
     struct rlimit rlim = { 0, 0 };
     setrlimit(RLIMIT_CORE, &rlim);
     // 子进程恢复默认信号处理  [AUTO-TRANSLATED:1bc7387b]
@@ -76,23 +84,31 @@ static void setupChildProcess(const sigset_t &sig_mask) {
     signal(SIGTERM, SIG_DFL);
     signal(SIGSEGV, SIG_DFL);
     signal(SIGABRT, SIG_DFL);
-    signal(SIGHUP, SIG_DFL);
+    // 其他信号的处理函数也要恢复，否则解除屏蔽后、exec之前仍可能执行父进程的处理函数；被忽略的信号在exec后仍被忽略，保持不变
+    // Reset the handlers of the other signals too, otherwise a handler of the parent process may be called after the signals are
+    // unblocked and before exec. An ignored signal is still ignored after exec, so it is not changed.
+    for (int sig = 1; sig < NSIG; ++sig) {
+        struct sigaction action;
+        if (sigaction(sig, nullptr, &action) == 0 && action.sa_handler != SIG_DFL && action.sa_handler != SIG_IGN) {
+            signal(sig, SIG_DFL);
+        }
+    }
     sigprocmask(SIG_SETMASK, &sig_mask, nullptr);
 }
 
 /* Start function for child process, it never returns */
-static void runChildProcess(char *log_file, const char *log_head, char *const *argv, const sigset_t &sig_mask) {
+static void runChildProcess(char *log_file, const char *log_head, char *const *argv, const sigset_t &sig_mask, bool ignore_stdin) {
     setupChildProcess(sig_mask);
 
-    char pid[16];
-    snprintf(pid, sizeof(pid), "%d", getpid());
+    char buf[16];
+    auto pid = toDecimal(getpid(), buf);
     if (log_file) {
         // 调用者已预留空间
         // The space is reserved by the caller
         strcat(log_file, pid);
     }
 
-    if (isatty(STDIN_FILENO)) {
+    if (ignore_stdin) {
         /* bb_error_msg("ignoring input"); */
         close(STDIN_FILENO);
         open("/dev/null", O_RDONLY, 0666); /* will be fd 0 (STDIN_FILENO) */
@@ -129,6 +145,18 @@ static void runChildProcess(char *log_file, const char *log_head, char *const *a
 // vfork的子进程与父线程共用栈，所以该函数不能内联
 // The child process of vfork shares the stack with the parent thread, so this function must not be inlined
 __attribute__((noinline)) static pid_t startChildProcess(char *log_file, const char *log_head, char *const *argv) {
+    // 以下函数不是异步信号安全的，所以在父进程调用
+    // The following functions are not async-signal-safe, so call them in the parent process
+    const bool ignore_stdin = isatty(STDIN_FILENO);
+#if (defined(__linux) || defined(__linux__)) && !defined(ANDROID)
+    // 取消cpu亲和性设置，防止FFmpeg进程cpu占用率不能超过100%的问题  [AUTO-TRANSLATED:d168129d]
+    // Cancel CPU affinity settings to prevent FFmpeg process from exceeding 100% CPU usage.
+    // 主线程不会绑定cpu，所以改用它的设置，这样不会超出taskset等限定的范围；获取失败(例如cpu数超过cpu_set_t)时保持不变
+    // The main thread is never bound to a cpu, so use its setting, which does not exceed the limit set by taskset for example.
+    // It is not changed if the setting is not available (for example, there are more cpus than cpu_set_t can hold).
+    cpu_set_t cpus;
+    const bool has_cpus = sched_getaffinity(getpid(), sizeof(cpus), &cpus) == 0;
+#endif
     // 屏蔽所有信号，防止子进程执行父进程的信号处理函数
     // Block all signals, so that the child process does not call the signal handlers of the parent process
     sigset_t all, old;
@@ -145,7 +173,15 @@ __attribute__((noinline)) static pid_t startChildProcess(char *log_file, const c
     auto pid = fork();
 #endif
     if (pid == 0) {
-        runChildProcess(log_file, log_head, argv, old);
+#if (defined(__linux) || defined(__linux__)) && !defined(ANDROID)
+        // 与setrlimit一样只是系统调用的封装。不能用setThreadAffinity，pthread_self此时还是父进程的线程
+        // It is a wrapper of the system call as setrlimit. Do not use setThreadAffinity, pthread_self is still the thread of the
+        // parent process.
+        if (has_cpus) {
+            sched_setaffinity(0, sizeof(cpus), &cpus);
+        }
+#endif
+        runChildProcess(log_file, log_head, argv, old, ignore_stdin);
     }
     pthread_sigmask(SIG_SETMASK, &old, nullptr);
     return pid;

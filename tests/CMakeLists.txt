@@ -53,7 +53,7 @@ set(GATING_TESTS
   test_media_source_tracks
   test_mp4_vod_path_limit
   test_muxer_duplicate_track
-  test_process_cpu_affinity
+  test_process_run
   test_rtcp_xr_bounds
   test_player_proxy_multi_track
   test_rtcp_sdes_bounds
@@ -126,8 +126,4 @@ endforeach()
 if(TARGET test_rtp_pcap)
   target_include_directories(test_rtp_pcap SYSTEM PRIVATE ${PCAP_INCLUDE_DIRS})
   target_link_libraries(test_rtp_pcap  ${PCAP_LIBRARIES})
-endif()
-
-if(TARGET test_process_cpu_affinity)
-  target_sources(test_process_cpu_affinity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../server/Process.cpp)
 endif()
