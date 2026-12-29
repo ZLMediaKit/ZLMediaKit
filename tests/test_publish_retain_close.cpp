@@ -44,6 +44,7 @@ constexpr uint32_t kShortRetainMS = 500;
 
 atomic<uint32_t> s_retain_ms { kLongRetainMS };
 EventPoller::Ptr s_poller;
+EventPoller::Ptr s_other_poller;
 DevChannel::Ptr s_device;
 // 第一组服务器在s_poller运行，第二组在另一个线程运行
 // The first group of servers runs in s_poller, and the second one runs in another thread
@@ -130,7 +131,10 @@ public:
         s_poller->sync([&]() {
             auto url = schema + "://127.0.0.1:" + to_string(port) + "/live/" + stream;
             _pusher = PusherBase::createPusher(s_poller, findSource(schema, "device"), url);
-            _pusher->setOnPublished([this](const SockException &) { _replied = true; });
+            _pusher->setOnPublished([this](const SockException &ex) {
+                _refused = (bool)ex;
+                _replied = true;
+            });
             _pusher->setOnShutdown([this](const SockException &) { _closed = true; });
             _pusher->publish(url);
         });
@@ -159,10 +163,12 @@ public:
     }
 
     bool replied() const { return _replied; }
+    bool refused() const { return _refused; }
     bool closed() const { return _closed; }
 
 private:
     atomic<bool> _replied { false };
+    atomic<bool> _refused { false };
     atomic<bool> _closed { false };
     PusherBase::Ptr _pusher;
 };
@@ -326,6 +332,50 @@ void testCloseWhenTakingOver(const string &schema) {
     waitUnregistered(stream);
 }
 
+// 新的推流端取得所有权后、设置监听者前刚好关流，且之前的推流端还没有释放：关流通知的是之前的推流端，因此新的推流端不能继续推到已关闭的源
+// The stream is closed right after a new publisher gets the ownership and right before it sets the listener, and the previous publisher is
+// not released yet: the previous publisher is the one told to close, so the new one must not go on publishing to the closed source
+void testCloseBeforeListening(const string &schema) {
+    // 取得所有权时会在新推流端的线程查询是否已关流，在查询刚结束时关流
+    // Whether the stream is closed is queried in the thread of the new publisher when getting the ownership, close it right after the query
+    struct CloseAfterQuery : public MediaSourceEventInterceptor {
+        shared_ptr<MultiMediaSourceMuxer> getMuxer(MediaSource &sender) const override {
+            auto muxer = MediaSourceEventInterceptor::getMuxer(sender);
+            auto src = sender.shared_from_this();
+            return shared_ptr<MultiMediaSourceMuxer>(muxer.get(), [this, muxer, src](MultiMediaSourceMuxer *) {
+                if (s_other_poller->isCurrentThread() && !_queried.exchange(true)) {
+                    _ok = src->close(true);
+                    // 等待之前的推流端的线程执行完关流
+                    // Wait for the closing to be finished in the thread of the previous publisher
+                    s_poller->sync([]() {});
+                }
+            });
+        }
+        mutable atomic<bool> _queried { false };
+        mutable atomic<bool> _ok { false };
+    };
+
+    auto stream = "before_listening_" + schema;
+    Publisher first(schema, stream);
+    auto src = findSource(schema, stream);
+    // 不让之前的推流端释放
+    // Keep the previous publisher from being released
+    auto session = src->getOriginSock();
+    first.disconnect();
+    waitFor([&]() { return src->getOwnership() != nullptr; }, "the publisher is not disconnected");
+
+    auto listener = make_shared<CloseAfterQuery>();
+    listener->setDelegate(src->getMuxer());
+    src->MediaSource::setListener(listener);
+    Publisher second;
+    second.publish(schema, stream, 1);
+    waitFor([&]() { return second.replied(); }, "no reply of publishing again");
+    expect(listener->_ok, "close failed");
+    expect(second.refused(), "the publisher keeps publishing to the closed source");
+    waitUnregistered(stream);
+    Publisher third(schema, stream);
+}
+
 // 推流端异常断开的过程中关流(例如在流量统计事件中)，也不能再断连续推
 // It can not continue publishing either if the stream is closed while the publisher is being disconnected (e.g. in the flow report event)
 void testCloseWhenDisconnecting(const string &schema) {
@@ -380,6 +430,9 @@ void startServer() {
 
     EventPollerPool::Instance().for_each([](const TaskExecutor::Ptr &executor) {
         auto poller = static_pointer_cast<EventPoller>(executor);
+        if (poller != s_poller) {
+            s_other_poller = poller;
+        }
         auto &servers = s_servers[poller == s_poller ? 0 : 1];
         servers[RTMP_SCHEMA] = make_shared<TcpServer>(poller);
         servers[RTMP_SCHEMA]->start<RtmpSession>(0, "127.0.0.1");
@@ -442,6 +495,7 @@ int main() {
         run(schema + " continue and close", [&]() { testContinue(schema); });
         run(schema + " close and publish", [&]() { testCloseAndPublish(schema); });
         run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });
+        run(schema + " close before listening", [&]() { testCloseBeforeListening(schema); });
         run(schema + " close when disconnecting", [&]() { testCloseWhenDisconnecting(schema); });
         run(schema + " expire", [&]() { testExpire(schema, false); });
         run(schema + " close and expire", [&]() { testExpire(schema, true); });

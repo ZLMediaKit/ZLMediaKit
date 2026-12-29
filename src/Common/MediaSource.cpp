@@ -94,12 +94,17 @@ MediaSource::~MediaSource() {
     }
 }
 
-// 推流产生的媒体源关流后可能还没有释放，不能再注册、被接管或触发无人观看事件
-// The source of a publisher may not be released yet after being closed; it can not be registered, taken over or trigger the none reader
-// event again
+// 媒体源关流后可能还没有释放，不能再注册、被接管或触发无人观看事件
+// The source may not be released yet after being closed; it can not be registered, taken over or trigger the none reader event again
 static bool isClosed(const MediaSource &src) {
-    auto muxer = dynamic_pointer_cast<MultiMediaSourceMuxer>(src.getListener().lock());
-    return muxer && muxer->isClosed();
+    try {
+        auto muxer = src.getMuxer();
+        return muxer && muxer->isClosed();
+    } catch (std::exception &) {
+        // 没有复用器
+        // There is no muxer
+        return false;
+    }
 }
 
 std::shared_ptr<void> MediaSource::getOwnership() {

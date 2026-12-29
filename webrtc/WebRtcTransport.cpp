@@ -2115,6 +2115,13 @@ void push_plugin(SocketHelper& sender, const std::string &type, const WebRtcArgs
         auto rtc = Type::create(EventPollerPool::Instance().getPoller(), push_src, push_src_ownership, info, option,
             WebRtcTransport::Role::PEER, WebRtcTransport::SignalingProtocols::WHEP_WHIP);
         push_src->setListener(rtc);
+        if (push_src->getMuxer()->isClosed()) {
+            // 设置监听者前刚好被关流，关流时无法通知rtc断开，因此不能继续推流；rtc在握手超时后释放
+            // It was closed right before the listener is set, so rtc could not be told to disconnect, and can not continue publishing; rtc is
+            // released after the handshake timeout
+            cb(WebRtcException(SockException(Err_other, "already publishing")));
+            return;
+        }
         cb(*rtc);
     };
 
