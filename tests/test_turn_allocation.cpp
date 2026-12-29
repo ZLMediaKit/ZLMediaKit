@@ -51,13 +51,14 @@ void waitSocketClosed() {
     EventPollerPool::Instance().for_each([](const TaskExecutor::Ptr &executor) { executor->sync([]() {}); });
 }
 
-// 查找一段空闲的端口作为中继端口，从30000开始可避开各系统的随机端口范围。这段端口之后的一个端口由返回的socket独占，
-// 同时运行的其他测试进程会因此跳过这一段
-// Find a range of free ports as the relay ports. Starting from 30000 avoids the random ports of all the systems. The port following
-// the range is exclusively used by the returned socket, so that this range is skipped by another process of this test
+// 在15000-20000内查找一段空闲的端口作为中继端口，可避开各系统的随机端口范围，以及ZLMediaKit默认的rtp端口范围(30000-35000)。
+// 这段端口之后的一个端口由返回的socket独占，同时运行的其他测试进程会因此跳过这一段
+// Find a range of free ports within 15000-20000 as the relay ports, to avoid the random ports of all the systems and the default rtp
+// ports of ZLMediaKit (30000-35000). The port following the range is exclusively used by the returned socket, so that this range is
+// skipped by another process of this test
 Socket::Ptr reservePorts() {
     auto poller = EventPollerPool::Instance().getPoller();
-    for (uint16_t first = 30000; first + kPortCount < 32768; first += kPortCount + 1) {
+    for (uint16_t first = 15000; first + kPortCount < 20000; first += kPortCount + 1) {
         vector<Socket::Ptr> sockets;
         for (int port = first + kPortCount; port >= first; --port) {
             auto socket = Socket::createSocket(poller);
