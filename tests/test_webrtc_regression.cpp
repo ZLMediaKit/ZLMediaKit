@@ -203,11 +203,34 @@ public:
     explicit TestIceAgent(const toolkit::EventPoller::Ptr &poller)
         : IceAgent(nullptr, Implementation::Full, Role::Controlling, "localUfrag", "localPassword1234567890", poller) {}
 
+    using IceAgent::createSocket;
     using IceAgent::processResponse;
     using IceAgent::sendRequest;
 
     void sendSocketData(const toolkit::Buffer::Ptr &, const Pair::Ptr &, bool) override {}
 };
+
+// 打开udp socket失败时应抛出异常，不能返回端口为0的socket
+// An exception should be thrown if the udp socket can not be opened, instead of returning a socket with port 0
+void testIceOpenSocketFailed() {
+    auto poller = toolkit::EventPollerPool::Instance().getPoller();
+    bool opened = false;
+    bool failed = false;
+    poller->sync([&]() {
+        auto agent = make_shared<TestIceAgent>(poller);
+        auto udp = RTC::CandidateTuple::TransportType::UDP;
+        opened = agent->createSocket(udp, "127.0.0.1", 9000, "127.0.0.1")->get_local_port() != 0;
+        try {
+            // 本机没有该地址，绑定失败
+            // The host does not have this address, so binding fails
+            agent->createSocket(udp, "127.0.0.1", 9000, "192.0.2.1");
+        } catch (const exception &) {
+            failed = true;
+        }
+    });
+    expect(opened, "the udp socket should be opened");
+    expect(failed, "a socket that can not be opened should not be returned");
+}
 
 // transaction id 是可能含有 0 的随机字节，每个请求都必须收到自己的响应
 // A transaction id is random bytes that may contain zeros, every request must get its own response
@@ -242,6 +265,7 @@ int main() {
         testDeleteWebrtcLocationQueryRoundTrip();
         testFmtpWithoutParameters();
         testPlayCameraStreamWithoutFmtpParams();
+        testIceOpenSocketFailed();
         testIceTransactionIdWithZeroByte();
         cout << "test_webrtc_regression passed" << endl;
         return 0;

@@ -13,6 +13,7 @@
 #include "srt/SrtTransport.hpp"
 #include "Common/config.h"
 #include "Common/Parser.h"
+#include "Util/uv_errno.h"
 #include <algorithm>
 #include <random>
 
@@ -89,7 +90,12 @@ void SrtCaller::onConnect() {
     // 随机端口不能开启端口复用，否则系统可能分配其他socket正在使用的端口，导致互相收走对方的数据
     // Port reuse must be disabled for a random port, otherwise the system may allocate a port used by another socket, and they
     // would receive the data of each other
-    _socket->bindUdpSock(0, _url._addr.ss_family == AF_INET ? "0.0.0.0" : "::", false);
+    if (!_socket->bindUdpSock(0, _url._addr.ss_family == AF_INET ? "0.0.0.0" : "::", false)) {
+        // 端口或文件描述符耗尽时会失败，此时应立即回调，否则要等到握手超时
+        // It fails if the ports or the file descriptors are used up. Report it at once instead of waiting for the handshake timeout
+        onResult(SockException(Err_other, StrPrinter << "open udp socket failed: " << get_uv_errmsg(true)));
+        return;
+    }
     _socket->bindPeerAddr((struct sockaddr *)&_url._addr, 0, true);
 
     weak_ptr<SrtCaller> weak_self = shared_from_this();

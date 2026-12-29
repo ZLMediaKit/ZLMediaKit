@@ -469,7 +469,13 @@ SocketHelper::Ptr IceTransport::createSocket(CandidateTuple::TransportType type,
     if (type != CandidateTuple::TransportType::UDP) {
         throw std::invalid_argument("not support transport type: TCP");
     }
-    return createUdpSocket(peer_host, peer_port, local_ip, local_port);
+    auto socket = createUdpSocket(peer_host, peer_port, local_ip, local_port);
+    if (!socket->getSock()->alive()) {
+        // 端口或文件描述符耗尽时会失败，不能把端口为0的地址作为候选地址
+        // It fails if the ports or the file descriptors are used up. An address with port 0 must not be used as a candidate
+        throw std::runtime_error("open udp socket failed: " + local_ip);
+    }
+    return socket;
 }
 
 SocketHelper::Ptr IceTransport::createUdpSocket(const std::string &peer_host, uint16_t peer_port, const std::string &local_ip, uint16_t local_port) {

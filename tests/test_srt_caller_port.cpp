@@ -8,19 +8,61 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
-// srt主动连接使用的随机端口不能被其他socket共用
-// The random port used by an active srt connection must not be shared by other sockets
+// srt主动连接使用的随机端口不能被其他socket共用；打开socket失败时应立即回调
+// The random port used by an active srt connection must not be shared by other sockets, and a failure to open the socket must be
+// reported at once
 #include <atomic>
 #include <chrono>
 #include <iostream>
 #include <string>
 #include <thread>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 #include "Network/Socket.h"
 #include "Player/MediaPlayer.h"
 
 using namespace std;
 using namespace toolkit;
 using namespace mediakit;
+
+#if !defined(_WIN32)
+// 文件描述符耗尽，打开socket失败
+// The file descriptors are used up, so the socket can not be opened
+static bool testOpenSocketFailed(const EventPoller::Ptr &poller) {
+    MediaPlayer::Ptr player;
+    string error;
+    poller->sync([&]() {
+        player = make_shared<MediaPlayer>(poller);
+        player->setOnPlayResult([&](const SockException &ex) { error = ex.what(); });
+        // 将上限设为最小的可用文件描述符，已打开的不受影响
+        // Set the limit to the lowest available file descriptor, those already open are not affected
+        int fd = ::open("/dev/null", O_RDONLY);
+        ::close(fd);
+        struct rlimit limit;
+        getrlimit(RLIMIT_NOFILE, &limit);
+        auto old_limit = limit;
+        limit.rlim_cur = fd;
+        setrlimit(RLIMIT_NOFILE, &limit);
+        // 在poller线程调用，返回时已经尝试打开socket
+        // It is called in the poller thread, so opening the socket has been tried when it returns
+        player->play("srt://127.0.0.1:9000?streamid=#!::r=live/test,m=request");
+        setrlimit(RLIMIT_NOFILE, &old_limit);
+    });
+    string result;
+    poller->sync([&]() {
+        result = error;
+        player = nullptr;
+    });
+    if (result.find("open udp socket failed") == string::npos) {
+        cerr << "the failure to open the socket is not reported at once: " << result << endl;
+        return false;
+    }
+    return true;
+}
+#endif
 
 int main() {
 #if defined(_WIN32)
@@ -62,6 +104,9 @@ int main() {
     }
     if (shared) {
         cerr << "the port of srt caller can be shared by another socket" << endl;
+        return 1;
+    }
+    if (!testOpenSocketFailed(poller)) {
         return 1;
     }
     cout << "all srt caller port tests passed" << endl;

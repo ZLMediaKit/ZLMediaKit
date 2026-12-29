@@ -41,6 +41,9 @@ const string kAudio = "m=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=control:
 // The SDP returned by the upstream for each connection in order, the last one is used repeatedly; these are only accessed in the poller thread
 vector<string> s_sdps;
 size_t s_connections;
+// 不为空时以组播方式回复SETUP
+// SETUP is answered with multicast if it is not empty
+string s_multicast_transport;
 // 收到SETUP的track
 // The tracks for which SETUP is received
 string s_setups;
@@ -72,10 +75,11 @@ private:
             _setups.emplace_back(url.substr(url.rfind('/') + 1));
             s_setups += _setups.back() + " ";
             auto channel = (_setups.size() - 1) * 2;
-            header = "Session: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=" + to_string(channel) + "-" + to_string(channel + 1) + "\r\n";
+            auto transport = "RTP/AVP/TCP;unicast;interleaved=" + to_string(channel) + "-" + to_string(channel + 1);
+            header = "Session: 1\r\nTransport: " + (s_multicast_transport.empty() ? transport : s_multicast_transport) + "\r\n";
         }
         send("RTSP/1.0 200 OK\r\nCSeq: " + parser["CSeq"] + "\r\n" + header + "\r\n" + body);
-        if (method == "PLAY") {
+        if (method == "PLAY" && s_multicast_transport.empty()) {
             for (size_t i = 0; i < 10; ++i) {
                 for (size_t track = 0; track < _setups.size(); ++track) {
                     sendRtp(track, i);
@@ -177,6 +181,55 @@ void testPlay(const EventPoller::Ptr &poller, const string &url, const string &s
     expect(playing, name + "not all the tracks have data");
 }
 
+#if !defined(_WIN32)
+// 组播播放时，发送rtcp使用的随机端口不能被其他socket共用
+// The random port used to send rtcp must not be shared by other sockets when playing with multicast
+void testMulticastRtcpPort(const EventPoller::Ptr &poller, const string &url) {
+    // 上游的组播端口，允许播放器复用
+    // The multicast port of the upstream, which can be reused by the player
+    auto upstream = Socket::createSocket(poller, false);
+    expect(upstream->bindUdpSock(0, "0.0.0.0", true), "multicast: bind upstream port failed");
+    auto rtp_port = upstream->get_local_port();
+
+    MediaPlayer::Ptr player;
+    vector<Socket::Ptr> sockets;
+    vector<SockException> results;
+    poller->sync([&]() {
+        s_sdps = { kTitle + kVideo };
+        s_connections = 0;
+        s_multicast_transport = "RTP/AVP;multicast;destination=239.255.0.1;port=" + to_string(rtp_port) + "-" + to_string(rtp_port + 1);
+        player = make_shared<MediaPlayer>(poller);
+        (*player)[Client::kRtpType] = Rtsp::RTP_MULTICAST;
+        (*player)[Client::kWaitTrackReady] = false;
+        player->setOnCreateSocket([&](const EventPoller::Ptr &) {
+            sockets.emplace_back(Socket::createSocket(poller, true));
+            return sockets.back();
+        });
+        player->setOnPlayResult([&](const SockException &ex) { results.emplace_back(ex); });
+        player->play(url);
+    });
+    bool finished = waitFor(poller, [&]() { return !results.empty(); });
+    size_t count = 0;
+    bool shared = false;
+    poller->sync([&]() {
+        for (auto &sock : sockets) {
+            if (sock->sockType() == SockNum::Sock_UDP && sock->get_local_port() != rtp_port) {
+                ++count;
+                shared = Socket::createSocket(poller, false)->bindUdpSock(sock->get_local_port(), "0.0.0.0", true);
+            }
+        }
+        player = nullptr;
+        sockets.clear();
+        upstream = nullptr;
+        s_multicast_transport.clear();
+    });
+    expect(finished, "multicast: no play result");
+    expect(!results[0], string("multicast: playing failed: ") + results[0].what());
+    expect(count == 1, "multicast: unexpected number of rtcp sockets: " + to_string(count));
+    expect(!shared, "multicast: the rtcp port can be shared by another socket");
+}
+#endif
+
 // 上游暂时没有所选的track时由重试恢复
 // If the selected track is temporarily missing in the upstream, playing is recovered by retrying
 void testRetry(const EventPoller::Ptr &poller, const string &url) {
@@ -232,6 +285,11 @@ int main() {
     run([&]() { testPlay(poller, url, both, TrackTitle + 1, ""); });
     run([&]() { testPlay(poller, url, kTitle + kAudio, 1, ""); });
     run([&]() { testPlay(poller, url, kTitle + kVideo, 2, ""); });
+#if !defined(_WIN32)
+    // windows下其他socket设置SO_REUSEADDR后总是可以绑定，无法检查
+    // Another socket with SO_REUSEADDR can always be bound on windows, so it can not be checked
+    run([&]() { testMulticastRtcpPort(poller, url); });
+#endif
     run([&]() { testRetry(poller, url); });
 
     poller->sync([&]() { server = nullptr; });
