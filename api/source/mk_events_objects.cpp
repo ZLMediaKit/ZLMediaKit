@@ -280,11 +280,16 @@ API_EXPORT uint64_t API_CALL mk_media_source_get_create_stamp(const mk_media_sou
 API_EXPORT int API_CALL mk_media_source_is_recording(const mk_media_source ctx,int type) {
     assert(ctx);
     MediaSource *src = (MediaSource *)ctx;
-    // ctx可能是mk_media_source_find2返回的借用指针：持有强引用跨越派发与执行，
-    // 防止任务执行前归属线程释放流的最后一个引用导致野指针
-    // Retain a strong reference across dispatch and completion: ctx may be a borrowed pointer
-    // from mk_media_source_find2, and the owner poller may drop the last source owner between
-    // enqueue and execution of the queued task.
+    // C API外发的mk_media_source一律是非持有借用指针：mk_media_source_find2直接返回src.get()，
+    // mk_media_source_find/mk_media_source_for_each回调同样传入裸指针，且无retain接口。
+    // 归属poller可能在任务入队后、执行前释放流的最后一个引用（如PlayerProxy关闭、注销流程），
+    // 故用shared_from_this()持有强引用跨越派发与执行，防止野指针
+    // Every mk_media_source handed out by the C API is a non-owning borrowed pointer:
+    // mk_media_source_find2 returns src.get() directly, the mk_media_source_find /
+    // mk_media_source_for_each callbacks receive the same raw pointer, and no retain API exists.
+    // The owner poller may drop the last source owner between enqueue and execution (e.g.
+    // PlayerProxy teardown, unregistration), so retain via shared_from_this() across dispatch
+    // and completion.
     std::shared_ptr<MediaSource> strong_src;
     try {
         strong_src = src->shared_from_this();
@@ -323,11 +328,16 @@ API_EXPORT uint64_t API_CALL mk_media_source_get_alive_second(const mk_media_sou
 API_EXPORT int API_CALL mk_media_source_close(const mk_media_source ctx,int force){
     assert(ctx);
     MediaSource *src = (MediaSource *)ctx;
-    // ctx可能是mk_media_source_find2返回的借用指针：持有强引用跨越派发与执行，
-    // 防止任务执行前归属线程释放流的最后一个引用导致野指针
-    // Retain a strong reference across dispatch and completion: ctx may be a borrowed pointer
-    // from mk_media_source_find2, and the owner poller may drop the last source owner between
-    // enqueue and execution of the queued task.
+    // C API外发的mk_media_source一律是非持有借用指针：mk_media_source_find2直接返回src.get()，
+    // mk_media_source_find/mk_media_source_for_each回调同样传入裸指针，且无retain接口。
+    // 归属poller可能在任务入队后、执行前释放流的最后一个引用（如PlayerProxy关闭、注销流程），
+    // 故用shared_from_this()持有强引用跨越派发与执行，防止野指针
+    // Every mk_media_source handed out by the C API is a non-owning borrowed pointer:
+    // mk_media_source_find2 returns src.get() directly, the mk_media_source_find /
+    // mk_media_source_for_each callbacks receive the same raw pointer, and no retain API exists.
+    // The owner poller may drop the last source owner between enqueue and execution (e.g.
+    // PlayerProxy teardown, unregistration), so retain via shared_from_this() across dispatch
+    // and completion.
     std::shared_ptr<MediaSource> strong_src;
     try {
         strong_src = src->shared_from_this();
