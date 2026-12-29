@@ -27,6 +27,9 @@ public:
     Process();
     ~Process();
     void run(const std::string &cmd, std::string log_file);
+    // 通知进程退出，max_delay毫秒后仍未退出则强制关闭(windows下总是立即强制关闭)；force为true时等待进程退出后才返回
+    // Ask the process to exit, and force close it if it is still running after max_delay milliseconds (it is always closed by force
+    // at once on Windows). If force is true, return after the process exits
     void kill(int max_delay,bool force = false);
     bool wait(bool block = true);
     // 未能获取到退出代码时返回-1

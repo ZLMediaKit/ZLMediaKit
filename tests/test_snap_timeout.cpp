@@ -1,0 +1,209 @@
+﻿/*
+ * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
+ *
+ * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
+ *
+ * Use of this source code is governed by MIT-like license that can be found in the
+ * LICENSE file in the root of the source tree. All contributing project authors
+ * may be found in the AUTHORS file in the root of the source tree.
+ */
+
+// 用shell脚本代替ffmpeg，验证截图的结果，以及超时后子进程被结束并回收
+// Use shell scripts instead of ffmpeg to test the result of a snapshot, and that the child process is closed and reaped after a timeout
+#include <iostream>
+#ifndef _WIN32
+#include <cerrno>
+#include <csignal>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "Codec/Transcode.h"
+#include "Common/MediaSource.h"
+#include "Common/MultiMediaSourceMuxer.h"
+#include "Common/config.h"
+#include "Network/sockutil.h"
+#include "Player/MediaPlayer.h"
+#include "Poller/EventPoller.h"
+#include "Thread/WorkThreadPool.h"
+#include "Util/File.h"
+#include "Util/TimeTicker.h"
+#include "Util/logger.h"
+#include "Util/util.h"
+#include "Util/uv_errno.h"
+
+using namespace std;
+using namespace toolkit;
+
+// 操作过子进程的线程
+// The threads that used the child process
+static mutex s_mtx;
+static set<thread::id> s_threads;
+// 大于0时，第一次等待直到子进程退出，且从开始截图起经过了该时间(毫秒)
+// If it is greater than 0, the first sleep lasts until the child process exits, and this time (ms) has passed since the snapshot is started
+static uint64_t s_sleep_until = 0;
+static Ticker s_ticker;
+
+static void recordThread() {
+    lock_guard<mutex> lock(s_mtx);
+    s_threads.emplace(this_thread::get_id());
+}
+
+// 只允许给还未回收的子进程发信号，否则可能误杀其他进程
+// Only send signals to a child process that is not reaped yet, otherwise another process may be killed
+static int hookKill(pid_t pid, int sig) {
+    recordThread();
+    siginfo_t info;
+    if (pid <= 1 || waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+        errno = ESRCH;
+        return -1;
+    }
+    return ::kill(pid, sig);
+}
+
+static pid_t hookWaitpid(pid_t pid, int *status, int options) {
+    recordThread();
+    return waitpid(pid, status, options);
+}
+
+static void hookUsleep(int us) {
+    if (s_sleep_until) {
+        siginfo_t info;
+        waitid(P_ALL, 0, &info, WEXITED | WNOWAIT);
+        while (s_ticker.elapsedTime() <= s_sleep_until) {
+            usleep(1000);
+        }
+        s_sleep_until = 0;
+    }
+    usleep(us);
+}
+
+#define kill hookKill
+#define waitpid hookWaitpid
+#define usleep hookUsleep
+#include "../server/Process.cpp"
+#include "../server/FFmpegSource.cpp"
+#undef kill
+#undef waitpid
+#undef usleep
+
+// 代替System.cpp
+// Instead of System.cpp
+string System::execute(const string &) {
+    return "";
+}
+
+#define EXPECT(exp) \
+    do { \
+        if (!(exp)) { \
+            throw runtime_error(string("line ") + to_string(__LINE__) + ": " #exp); \
+        } \
+    } while (0)
+
+struct Result {
+    int called = 0;
+    bool success = false;
+    // 执行回调时，子进程是否都已被回收
+    // Whether all child processes are reaped when the callback is called
+    bool reaped = false;
+    uint64_t elapsed_ms = 0;
+};
+
+// 脚本中的$1为截图文件路径
+// $1 in the script is the path of the picture
+static Result makeSnap(const string &script, const string &path, float timeout_sec) {
+    {
+        lock_guard<mutex> lock(s_mtx);
+        s_threads.clear();
+    }
+    File::delete_file(path);
+    // 回调被释放后才得到结果，所以未执行或重复执行都能发现
+    // The result is available after the callback is released, so it is found out if the callback is not called or called again
+    auto promise = make_shared<std::promise<Result>>();
+    auto future = promise->get_future();
+    s_ticker.resetTime();
+    {
+        shared_ptr<Result> result(new Result, [promise](Result *ptr) {
+            promise->set_value(*ptr);
+            delete ptr;
+        });
+        FFmpegSnap::makeSnap(false, script, path, timeout_sec, [result](bool success, const string &) {
+            ++result->called;
+            result->success = success;
+            result->reaped = waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD;
+            result->elapsed_ms = s_ticker.elapsedTime();
+        });
+    }
+    auto ret = future.get();
+    EXPECT(ret.called == 1);
+    EXPECT(ret.reaped);
+    lock_guard<mutex> lock(s_mtx);
+    EXPECT(s_threads.size() == 1);
+    return ret;
+}
+
+static void runTests() {
+    // 启动者可能忽略了SIGCHLD，此时无法获取退出代码
+    // SIGCHLD may be ignored by the launcher, then the exit code is not available
+    signal(SIGCHLD, SIG_DFL);
+    // 只用一个后台线程，以便测试排队的时间
+    // Only use one work thread, to test the time waiting for it
+    WorkThreadPool::setPoolSize(1);
+    mINI::Instance()[FFmpeg::kBin] = "/bin/sh";
+    mINI::Instance()[FFmpeg::kSnap] = "%s -c '%s' sh %s";
+    mINI::Instance()[FFmpeg::kLog] = "";
+
+    const string dir = exeDir() + "test_snap_timeout_tmp/";
+    const string path = dir + "snap.jpeg";
+    EXPECT(File::create_path(path, 0777));
+
+    EXPECT(makeSnap("echo picture > $1", path, 60).success);
+    EXPECT(!makeSnap("echo half > $1; exit 1", path, 60).success);
+    EXPECT(!makeSnap("exit 0", path, 60).success);
+
+    // 在时限内完成，但超过时限后才发现，仍是成功
+    // It is finished in time, but this is found out after the time is up, it is still a success
+    s_sleep_until = 500;
+    auto result = makeSnap("sleep 0.05; echo picture > $1", path, 0.5);
+    EXPECT(result.success && result.elapsed_ms > 500);
+
+    // 超时后先通知子进程正常退出，即使退出代码为0也是失败
+    // The child process is asked to exit normally after the timeout. It is a failure even if the exit code is 0
+    result = makeSnap("trap \"echo 1 > $1.term; exit 0\" TERM; echo half > $1; while :; do sleep 0.01; done", path, 1);
+    EXPECT(!result.success && result.elapsed_ms >= 1000 && result.elapsed_ms < 3000);
+    EXPECT(File::fileExist(path + ".term"));
+
+    // 子进程忽略该通知时，2秒后强制结束
+    // If the child process ignores it, it is closed by force after 2 seconds
+    result = makeSnap("trap \"\" TERM; echo half > $1; exec sleep 60", path, 1);
+    EXPECT(!result.success && result.elapsed_ms >= 3000 && result.elapsed_ms < 10000);
+
+    // 等待后台线程的时间也计入超时
+    // The time waiting for the work thread is included in the timeout
+    WorkThreadPool::Instance().getPoller()->async([]() { usleep(900 * 1000); }, false);
+    result = makeSnap("exec sleep 60", path, 1);
+    EXPECT(!result.success && result.elapsed_ms < 1800);
+
+    File::delete_file(dir);
+}
+#endif // _WIN32
+
+int main() {
+#ifndef _WIN32
+    try {
+        runTests();
+    } catch (std::exception &ex) {
+        cerr << "test_snap_timeout failed, " << ex.what() << endl;
+        return 1;
+    }
+    cout << "test_snap_timeout passed" << endl;
+#endif
+    return 0;
+}

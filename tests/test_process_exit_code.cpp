@@ -10,12 +10,37 @@
 
 // 子进程被杀死或者无法获取其退出状态时，不能当作正常退出
 // A child process that is killed, or whose exit status is not available, must not be regarded as a normal exit
+#include <cerrno>
 #include <csignal>
 #include <iostream>
 #include <string>
-#include "../server/Process.h"
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "Poller/EventPoller.h"
+#include "Util/File.h"
+#include "Util/TimeTicker.h"
+#include "Util/logger.h"
+#include "Util/util.h"
+#include "Util/uv_errno.h"
 
-using namespace std;
+static int s_term_count = 0;
+
+// 只允许给还未回收的子进程发信号，否则可能误杀其他进程
+// Only send signals to a child process that is not reaped yet, otherwise another process may be killed
+static int hookKill(pid_t pid, int sig) {
+    siginfo_t info;
+    if (pid <= 1 || waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+        errno = ESRCH;
+        return -1;
+    }
+    s_term_count += sig == SIGTERM;
+    return ::kill(pid, sig);
+}
+
+#define kill hookKill
+#include "../server/Process.cpp"
 
 static int s_failed = 0;
 
@@ -55,6 +80,10 @@ int main() {
         ++s_failed;
     }
     process.kill(0, true);
+    if (s_term_count) {
+        cerr << "the process is expected to be killed at once" << endl;
+        ++s_failed;
+    }
     process.wait(true);
     check("wait after kill", process.exit_code(), -1);
     check("run after kill", runShell(process, "exit 5"), 5);

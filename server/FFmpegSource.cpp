@@ -477,24 +477,23 @@ void FFmpegSnap::makeSnap(bool async, const string &play_url, const string &save
         auto log_file = ffmpeg_log.empty() ? ffmpeg_log : File::absolutePath("", ffmpeg_log);
         process->run(cmd, log_file);
 
-        // 定时器延时应该减去后台任务启动的延时  [AUTO-TRANSLATED:7d224687]
-        // The timer delay should be reduced by the delay of the background task startup
-        auto delayTask = EventPollerPool::Instance().getPoller()->doDelayTask(
-            (uint64_t)(timeout_sec * 1000 - elapsed_ms), [process, cb, log_file, save_path]() {
-                if (process->wait(false)) {
-                    // FFmpeg进程还在运行，超时就关闭它  [AUTO-TRANSLATED:bd907d0c]
-                    // The FFmpeg process is still running, close it if it times out
-                    process->kill(2000);
-                }
-                return 0;
-            });
-
         // 等待FFmpeg进程退出  [AUTO-TRANSLATED:0a179187]
         // Wait for the FFmpeg process to exit
-        process->wait(true);
-        // FFmpeg进程退出了可以取消定时器了  [AUTO-TRANSLATED:c8a4b513]
-        // The FFmpeg process has exited, the timer can be canceled
-        delayTask->cancel();
+        // 只能在本线程操作process，如果子进程被其他线程回收，可能获取不到退出代码，其pid也可能已经属于其他进程
+        // Only use process in this thread. If the child process is reaped by another thread, the exit code may not be available,
+        // and its pid may already belong to another process
+        while (process->wait(false)) {
+            // 超时时间包含后台任务启动的延时
+            // The delay of the background task startup is included in the timeout
+            if (ticker.elapsedTime() >= timeout_sec * 1000) {
+                // FFmpeg进程还在运行，超时就关闭它，等它退出后才能执行回调，否则它可能还在写截图文件
+                // The FFmpeg process is still running, close it if it times out. The callback must be called after it exits, otherwise it
+                // may still write the picture
+                process->kill(2000, true);
+                break;
+            }
+            usleep(5 * 1000);
+        }
         // 执行回调函数  [AUTO-TRANSLATED:7309a900]
         // Execute the callback function
         bool success = process->exit_code() == 0 && File::fileSize(save_path);

@@ -59,6 +59,7 @@ set(GATING_TESTS
   test_rtcp_xr_bounds
   test_player_proxy_multi_track
   test_process_exit_code
+  test_snap_timeout
   test_rtcp_sdes_bounds
   test_rtmp_audio_bounds
   test_rtp_encoder_safety
@@ -138,10 +139,6 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
     set_tests_properties(${TEST_EXE_NAME} PROPERTIES TIMEOUT 120)
   endif()
 endforeach()
-
-if(TARGET test_process_exit_code)
-  target_sources(test_process_exit_code PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../server/Process.cpp)
-endif()
 
 if(TARGET test_rtp_pcap)
   target_include_directories(test_rtp_pcap SYSTEM PRIVATE ${PCAP_INCLUDE_DIRS})

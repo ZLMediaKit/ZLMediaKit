@@ -24,6 +24,7 @@
 #include "Process.h"
 #include "Util/File.h"
 #include "Util/util.h"
+#include "Util/TimeTicker.h"
 #include "Util/logger.h"
 #include "Util/uv_errno.h"
 #include "Poller/EventPoller.h"
@@ -318,6 +319,17 @@ static void s_kill(pid_t pid, void *handle, int max_delay, bool force) {
         signalCtrl(pid, CTRL_C_EVENT);
     }
 #else
+    if (force && max_delay > 0) {
+        // 先通知它正常退出，以便它通知拉流的服务器释放会话等，超时后再强制关闭
+        // Ask it to exit normally first, so that it can tell the server it pulls from to release the session, and force close it
+        // after the timeout
+        ::kill(pid, SIGTERM);
+        for (Ticker ticker; ticker.elapsedTime() < (uint64_t)max_delay; usleep(5 * 1000)) {
+            if (!s_wait(pid, handle, nullptr, false)) {
+                return;
+            }
+        }
+    }
     if (::kill(pid, force ? SIGKILL : SIGTERM) == -1) {
         // 进程可能已经退出了  [AUTO-TRANSLATED:682a8b61]
         // The process may have already exited.
