@@ -70,6 +70,7 @@ set(GATING_TESTS
   test_session_media_info
   test_srt_caller_port
   test_srt_crypto_bounds
+  test_srt_packet_bounds
   test_sortor
   test_sdp_parser
   test_stun_attribute_bounds
@@ -96,7 +97,7 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
 
   if(NOT TARGET ZLMediaKit::SRT)
     # SRT 未开启时跳过依赖 srt 头的用例
-    if("${TEST_EXE_NAME}" MATCHES "test_srt_caller_port|test_srt_crypto_bounds")
+    if("${TEST_EXE_NAME}" MATCHES "test_srt_caller_port|test_srt_crypto_bounds|test_srt_packet_bounds")
       continue()
     endif()
   endif()
