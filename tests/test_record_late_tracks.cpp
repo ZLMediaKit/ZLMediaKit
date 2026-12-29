@@ -364,6 +364,53 @@ void testRecord(const string &dir) {
     }
 }
 
+// 事件录制需要立即返回文件路径，因此track未全部就绪时应返回失败且不生成文件；就绪后录制的文件应包含所有track
+// The event recording returns the path of the file immediately, so it should fail without creating a file if the tracks are not all ready; the file
+// recorded after they are ready should contain all of them
+void testEventRecord(const string &dir) {
+#ifdef ENABLE_MP4
+    mINI::Instance()[Protocol::kMP4SavePath] = dir;
+    for (auto audio_data : { true, false }) {
+        setAudioTimeout(audio_data);
+        for (auto &moment : s_moments) {
+            string ret;
+            EventPollerPool::Instance().getPoller()->sync([&]() {
+                string path;
+                auto stream = std::make_shared<Stream>(moment.first, audio_data, [&](MultiMediaSourceMuxer &muxer) {
+                    // 与startSendRtp一样，会提前创建gop缓存
+                    // It creates the gop cache in advance, the same as startSendRtp
+                    muxer.getFrameReader();
+                    try {
+                        path = muxer.startRecord("event.mp4", 1000, 1000);
+                    } catch (const std::exception &) {
+                        ret = "failed";
+                    }
+                });
+                stream->create();
+                stream->play();
+                ret += path;
+            });
+            if (start_with(ret, "failed")) {
+                File::scanDir(dir, [&](const string &path, bool) {
+                    ret += " " + path;
+                    return true;
+                }, true);
+            } else {
+                // 文件在后台线程关闭，此时可能还未写完
+                // The file is closed in a background thread, so it may not be completely written yet
+                auto path = ret;
+                Ticker ticker;
+                while ((ret = getMP4Tracks(File::loadFile(path))) != "va" && ticker.elapsedTime() < 10 * 1000) {
+                    usleep(10 * 1000);
+                }
+            }
+            check("event", moment, audio_data, ret, moment.first == kInAllTrackReady || moment.first == kAfterReady ? "va" : "failed");
+            File::delete_file(dir);
+        }
+    }
+#endif
+}
+
 // 不能写入init.mp4的track应返回失败，且不出现在dash的codecs属性中
 // Adding a track that cannot be written to the init.mp4 should fail, and it should not be in the codecs attribute of dash
 void testUnreadyTrack() {
@@ -457,6 +504,7 @@ int main() {
     mINI::Instance()[Hls::kSegmentKeep] = 1;
     try {
         testRecord(dir);
+        testEventRecord(dir);
         testUnreadyTrack();
         testSendRtp();
     } catch (const std::exception &ex) {
