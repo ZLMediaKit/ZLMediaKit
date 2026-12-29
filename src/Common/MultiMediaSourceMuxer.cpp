@@ -689,6 +689,12 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
         // listener未重载getOwnerPoller  [AUTO-TRANSLATED:0ebf2e53]
         // Listener did not reload getOwnerPoller
         return _poller;
+    } catch (std::exception &ex) {
+        // listener暂时无法确定归属线程，使用之前的归属线程，否则关流会中途失败且不会再执行一次
+        // The listener can not tell its owner thread for now. Use the previous one, otherwise closing the stream would fail halfway, and it is not
+        // executed again
+        WarnL << "Exception occurred: " << ex.what();
+        return _poller;
     }
 }
 

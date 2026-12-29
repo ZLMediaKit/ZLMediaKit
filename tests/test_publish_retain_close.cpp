@@ -623,7 +623,16 @@ void testCloseInOldThread(const string &schema) {
 // Records the thread in which it is told to close, and the number of the protocols that are still registered at that time
 class CloseListener : public MediaSourceEvent {
 public:
-    CloseListener(bool throw_exception = false) : _throw_exception(throw_exception) {}
+    // 之后被通知关流或查询归属线程时抛异常
+    // Throw an exception when it is told to close or asked for the owner thread from now on
+    void throwException() { _throw_exception = true; }
+
+    EventPoller::Ptr getOwnerPoller(MediaSource &sender) override {
+        if (_throw_exception) {
+            throw runtime_error("test exception");
+        }
+        return MediaSourceEvent::getOwnerPoller(sender);
+    }
 
     bool close(MediaSource &sender) override {
         lock_guard<mutex> lck(_mtx);
@@ -646,7 +655,7 @@ public:
     }
 
 private:
-    bool _throw_exception;
+    atomic<bool> _throw_exception { false };
     size_t _source_count = 0;
     mutex _mtx;
     vector<EventPoller::Ptr> _pollers;
@@ -724,7 +733,7 @@ void testCloseFromOtherThread() {
 // closing is not executed again
 void testCloseWithException(bool owner_thread) {
     string stream = string("close_with_exception_") + (owner_thread ? "owner" : "other");
-    auto listener = make_shared<CloseListener>(true);
+    auto listener = make_shared<CloseListener>();
     DevChannel::Ptr device;
     int tag;
     onceToken token(nullptr, [&]() {
@@ -747,6 +756,7 @@ void testCloseWithException(bool owner_thread) {
         outputs.emplace_back(findSource(schema, stream));
     }
 
+    listener->throwException();
     bool closed = false;
     auto close = [&]() {
         try {
