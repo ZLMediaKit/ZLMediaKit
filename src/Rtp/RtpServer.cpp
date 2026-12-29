@@ -201,7 +201,10 @@ void RtpServer::start(uint16_t local_port, const char *local_ip, const MediaTupl
         (*udp_server)[RtpSession::kVhost] = tuple.vhost;
         (*udp_server)[RtpSession::kApp] = tuple.app;
         udp_server->start<RtpSession>(local_port, local_ip);
-        rtp_socket = nullptr;
+        // 关闭fd，否则系统会把一部分udp包分给它而丢失；对象由_on_cleanup持有，它占用着随机端口，提前销毁会导致使用中的端口被再次分配
+        // Close the fd, otherwise a part of the udp packets are delivered to it and lost. The object is held by _on_cleanup, because it occupies the random
+        // port, which would be allocated again while it is still in use
+        rtp_socket->closeSock();
     }
 
     TcpServer::Ptr tcp_server;
@@ -237,7 +240,7 @@ void RtpServer::start(uint16_t local_port, const char *local_ip, const MediaTupl
 
     _tcp_server = tcp_server;
     _udp_server = udp_server;
-    _rtp_socket = rtp_socket;
+    _rtp_socket = udp_server ? nullptr : rtp_socket;
     _rtcp_helper = helper;
     _tcp_mode = tcp_mode;
 }
