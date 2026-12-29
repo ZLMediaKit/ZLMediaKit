@@ -25,6 +25,7 @@
 #include "Http/WebSocketSession.h"
 #include "Rtp/RtpServer.h"
 #include "WebApi.h"
+#include "ApiSecret.h"
 #include "WebHook.h"
 
 #if defined(ENABLE_WEBRTC)
@@ -298,7 +299,7 @@ int start_main(int argc,char *argv[]) {
         loadIniConfig(g_ini_file.data());
 
         auto &secret = mINI::Instance()[API::kSecret];
-        if (secret == "035c73f7-bb6b-4889-a715-d9eb2d1925cc" || secret.empty()) {
+        if (secret == API::kDefaultSecret || secret.empty()) {
             // 使用默认secret被禁止启动  [AUTO-TRANSLATED:6295164b]
             // Starting with the default secret is prohibited
             secret = makeRandStr(32, true);
