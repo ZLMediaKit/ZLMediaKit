@@ -206,7 +206,12 @@ API_EXPORT int API_CALL mk_media_source_get_reader_count(const mk_media_source c
 API_EXPORT int API_CALL mk_media_source_get_total_reader_count(const mk_media_source ctx){
     assert(ctx);
     MediaSource *src = (MediaSource *)ctx;
-    return src->totalReaderCount();
+    try {
+        return src->totalReaderCount();
+    } catch (std::exception &ex) {
+        WarnL << "totalReaderCount failed: " << ex.what();
+        return -1;
+    }
 }
 
 API_EXPORT int API_CALL mk_media_source_get_track_count(const mk_media_source ctx) {
@@ -280,7 +285,12 @@ API_EXPORT uint64_t API_CALL mk_media_source_get_create_stamp(const mk_media_sou
 API_EXPORT int API_CALL mk_media_source_is_recording(const mk_media_source ctx,int type) {
     assert(ctx);
     MediaSource *src = (MediaSource *)ctx;
-    return src->isRecording((Recorder::type)type);
+    try {
+        return src->isRecording((Recorder::type)type);
+    } catch (std::exception &ex) {
+        WarnL << "isRecording failed: " << ex.what();
+        return -1;
+    }
 }
 
 API_EXPORT int API_CALL mk_media_source_get_bytes_speed(const mk_media_source ctx) {
