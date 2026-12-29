@@ -55,9 +55,9 @@ struct Shared {
     // 子进程exec之前调用了不能调用的函数
     // The child process called a function before exec that it must not call
     volatile sig_atomic_t unsafe_call;
-    // 子进程exec之前仍为默认处理的、会生成core的信号
-    // A signal that dumps core and still has the default action in the child process before exec
-    volatile sig_atomic_t core_signal;
+    // 子进程解除信号屏蔽时，会生成core的信号都不是默认处理
+    // None of the signals that dump core has the default action when the child process unblocks the signals
+    volatile sig_atomic_t core_handled;
 };
 
 static Shared *s_shared = nullptr;
@@ -86,8 +86,9 @@ void operator delete(void *ptr) noexcept {
     free(ptr);
 }
 
-// 子进程最先调用的函数是设置core文件大小，在此给自己发信号
-// The first function called in the child process sets the size of core files, send the signal to itself there
+// 子进程设置core文件大小时给自己发信号，此时信号仍被屏蔽，处理函数也还未恢复
+// The child process sends the signal to itself when it sets the size of core files. The signals are still blocked, and the handlers are
+// not reset yet
 static void sendChildSignal() {
     auto pid = getpid();
     if (s_child_signal && pid > 1 && pid != s_parent_pid) {
@@ -95,8 +96,10 @@ static void sendChildSignal() {
     }
 }
 
-#if defined(__linux__) && !defined(ANDROID)
-static int hookPrlimit(pid_t pid, decltype(RLIMIT_CORE) resource, const struct rlimit *rlim, struct rlimit *old) {
+// musl
+#if defined(__linux__) && !defined(ANDROID) && !defined(__GLIBC__)
+#define TEST_PRLIMIT
+static int hookPrlimit(pid_t pid, int resource, const struct rlimit *rlim, struct rlimit *old) {
     sendChildSignal();
     return prlimit(pid, resource, rlim, old);
 }
@@ -104,7 +107,7 @@ static int hookPrlimit(pid_t pid, decltype(RLIMIT_CORE) resource, const struct r
 
 static int hookSetrlimit(int resource, const struct rlimit *rlim) {
     sendChildSignal();
-#if defined(__linux__) && !defined(ANDROID)
+#if defined(TEST_PRLIMIT)
     // 老版本musl的setrlimit会给父进程的线程发信号，见Process.cpp
     // setrlimit of old musl sends a signal to the threads of the parent process, see Process.cpp
     s_shared->unsafe_call = 1;
@@ -114,16 +117,23 @@ static int hookSetrlimit(int resource, const struct rlimit *rlim) {
 
 // 默认会生成core的信号
 // The signals that dump core by default
-static const int kCoreSignals[] = { SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGXCPU, SIGXFSZ, SIGSYS };
+static const int kCoreSignals[] = {
+    SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGXCPU, SIGXFSZ, SIGSYS,
+#ifdef SIGEMT
+    SIGEMT,
+#endif
+};
 
-static int hookExecv(const char *path, char *const argv[]) {
+// 只有子进程调用，用于解除信号屏蔽
+// Only called in the child process to unblock the signals
+static int hookSigprocmask(int how, const sigset_t *set, sigset_t *old) {
+    bool handled = true;
     for (auto sig : kCoreSignals) {
         struct sigaction action;
-        if (sigaction(sig, nullptr, &action) != 0 || action.sa_handler == SIG_DFL) {
-            s_shared->core_signal = sig;
-        }
+        handled = handled && sigaction(sig, nullptr, &action) == 0 && action.sa_handler != SIG_DFL;
     }
-    return execv(path, argv);
+    s_shared->core_handled = handled;
+    return sigprocmask(how, set, old);
 }
 
 static int hookIsatty(int) {
@@ -151,14 +161,14 @@ static int hookKill(pid_t pid, int sig) {
 #define kill hookKill
 #define prlimit hookPrlimit
 #define setrlimit hookSetrlimit
-#define execv hookExecv
+#define sigprocmask hookSigprocmask
 #define isatty hookIsatty
 #define sched_getaffinity hookGetaffinity
 #include "../server/Process.cpp"
 #undef kill
 #undef prlimit
 #undef setrlimit
-#undef execv
+#undef sigprocmask
 #undef isatty
 #undef sched_getaffinity
 
@@ -280,6 +290,7 @@ static void testDecimal() {
 // Start normally, the state of the child process is checked by childMain
 static void testNormal(const string &dir, bool stdin_is_tty, const string &cpus) {
     s_stdin_is_tty = stdin_is_tty;
+    s_shared->core_handled = 0;
     const string arg = stdin_is_tty ? "null" : "keep";
     const string cmd = quoted(exePath()) + " " + arg + " 'a b'";
     auto result = runAndWait(cmd, dir);
@@ -294,7 +305,7 @@ static void testNormal(const string &dir, bool stdin_is_tty, const string &cpus)
     CHECK(result.log == expected);
     CHECK(result.exit_code == kChildExitCode);
     CHECK(!s_shared->unsafe_call);
-    CHECK(!s_shared->core_signal);
+    CHECK(s_shared->core_handled);
 
     // 不能改变调用线程的信号屏蔽
     // The signal mask of the calling thread must not be changed
@@ -465,6 +476,7 @@ static void runTests() {
     signal(SIGCHLD, SIG_DFL);
     signal(SIGUSR1, SIG_IGN);
     signal(SIGQUIT, SIG_DFL);
+    signal(SIGXCPU, SIG_DFL);
     for (auto sig : kResetSignals) {
         signal(sig, SIG_IGN);
     }

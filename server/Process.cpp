@@ -35,10 +35,10 @@ using namespace toolkit;
 #ifndef _WIN32
 
 // 从这里到runChildProcess的函数在子进程exec之前执行，只能调用异步信号安全的函数(见man 7 signal-safety)，不要分配内存、加锁或打印日志:
-// linux下此时与父进程共享内存，任何改动都会留在父进程；其他系统下fork时被其他线程持有的锁不会再释放
+// linux(不包括Android)下此时与父进程共享内存，任何改动都会留在父进程；其他系统下fork时被其他线程持有的锁不会再释放
 // The functions from here to runChildProcess are called in the child process before exec. Only call async-signal-safe functions
-// (see man 7 signal-safety), do not allocate memory, lock or print logs: on linux it shares the memory with the parent process,
-// so every change is left there; on other systems, a lock held by another thread when fork is called is never released.
+// (see man 7 signal-safety), do not allocate memory, lock or print logs: on linux (except Android) it shares the memory with the parent
+// process, so every change is left there; on other systems, a lock held by another thread when fork is called is never released.
 static void writeStderr(const char *str) {
     if (write(STDERR_FILENO, str, strlen(str)) < 0) {
         // 无法处理
@@ -77,14 +77,14 @@ static void exitBySignal(int sig) {
 static void setupChildProcess(const sigset_t &sig_mask) {
     // 子进程关闭core文件生成  [AUTO-TRANSLATED:721d2925]
     // Disable core file generation for child processes.
+    // setrlimit和prlimit不在异步信号安全函数名单中，但只能由子进程自己调用；它们只是系统调用的封装，不分配内存也不加锁
+    // setrlimit and prlimit are not in the list of async-signal-safe functions, but only the child process can call them for itself.
+    // They are wrappers of the system calls, which do not allocate memory or lock.
     struct rlimit rlim = { 0, 0 };
-#if (defined(__linux) || defined(__linux__)) && !defined(ANDROID)
-    // prlimit不在异步信号安全函数名单中，但只能由子进程自己调用；它只是系统调用的封装，不分配内存也不加锁
-    // 不能用setrlimit，老版本musl(例如1.1.24)的setrlimit会给所有线程发信号，此时发给了父进程的线程，会使父进程被结束
-    // prlimit is not in the list of async-signal-safe functions, but only the child process can call it for itself. It is a wrapper of
-    // the system call, which does not allocate memory or lock.
-    // Do not use setrlimit. In old musl (for example 1.1.24) it sends a signal to all threads, which are the ones of the parent process
-    // here, and the parent process is terminated by it.
+#if (defined(__linux) || defined(__linux__)) && !defined(ANDROID) && !defined(__GLIBC__)
+    // 老版本musl(例如1.1.24)的setrlimit会给所有线程发信号，此时发给了父进程的线程，会使父进程被结束；老版本glibc没有prlimit
+    // setrlimit of old musl (for example 1.1.24) sends a signal to all threads, which are the ones of the parent process here, and the
+    // parent process is terminated by it. Old glibc does not have prlimit.
     prlimit(0, RLIMIT_CORE, &rlim, nullptr);
 #else
     setrlimit(RLIMIT_CORE, &rlim);
@@ -109,7 +109,12 @@ static void setupChildProcess(const sigset_t &sig_mask) {
     // The following signals dump core by default. Kernels before linux 5.16 terminate all processes that share the memory then,
     // including the parent process, regardless of RLIMIT_CORE. So exit directly if one is received before exec, which resets the
     // handlers to the default action.
-    static const int core_signals[] = { SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGXCPU, SIGXFSZ, SIGSYS };
+    static const int core_signals[] = {
+        SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGXCPU, SIGXFSZ, SIGSYS,
+#ifdef SIGEMT
+        SIGEMT,
+#endif
+    };
     for (auto sig : core_signals) {
         struct sigaction action;
         if (sigaction(sig, nullptr, &action) == 0 && action.sa_handler != SIG_IGN) {
@@ -185,20 +190,23 @@ __attribute__((noinline)) static pid_t startChildProcess(char *log_file, const c
     sigset_t all, old;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old);
-#if (defined(__linux) || defined(__linux__))
+#if (defined(__linux) || defined(__linux__)) && !defined(ANDROID)
     // vfork只阻塞当前线程至exec，不复制页表，所以不会像fork那样让其他线程停顿
     // 不能直接用clone：复制内存时，如果其他线程正持有malloc的锁，子进程会死锁；共享内存时，老版本glibc会改坏父线程的tid
     // vfork only blocks the current thread until exec. It does not copy the page tables, which makes other threads pause as fork does.
     // Do not call clone directly: if the memory is copied, the child process deadlocks when another thread holds a lock of malloc;
     // if it is shared, old glibc breaks the tid of the parent thread.
+    // 不能用于Android：其运行时会拦截signal，把SIGSEGV等信号的处理函数记录在内存中，共享内存时会改掉父进程的崩溃处理
+    // Do not use it on Android: the runtime intercepts signal and keeps the handlers of some signals (such as SIGSEGV) in memory, so
+    // the crash handling of the parent process would be changed if the memory is shared.
     auto pid = vfork();
 #else
     auto pid = fork();
 #endif
     if (pid == 0) {
 #if (defined(__linux) || defined(__linux__)) && !defined(ANDROID)
-        // 与prlimit一样只是系统调用的封装。不能用setThreadAffinity，pthread_self此时还是父进程的线程
-        // It is a wrapper of the system call as prlimit. Do not use setThreadAffinity, pthread_self is still the thread of the
+        // 与setrlimit一样只是系统调用的封装。不能用setThreadAffinity，pthread_self此时还是父进程的线程
+        // It is a wrapper of the system call as setrlimit. Do not use setThreadAffinity, pthread_self is still the thread of the
         // parent process.
         if (has_cpus) {
             sched_setaffinity(0, sizeof(cpus), &cpus);
