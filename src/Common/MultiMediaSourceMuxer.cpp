@@ -658,15 +658,17 @@ size_t MultiMediaSourceMuxer::removeRtpSender(const string &ssrc, bool replaced)
     auto range = ssrc.empty() ? std::make_pair(_rtp_sender.begin(), _rtp_sender.end()) : _rtp_sender.equal_range(ssrc);
     size_t count = 0;
     for (auto it = range.first; it != range.second; ++it, ++count) {
-        // 发送者在其所属线程析构时才发送最后一帧。如果不是当前线程(源流的归属线程已变更，或在其他线程销毁源流)，析构会延后，
-        // 那时可能已用相同ssrc重新发送，最后一帧会插入到新的流中间，因此丢弃
-        // The sender sends its last frame when it is destroyed in its own thread. If that is not the current thread (the owning thread of
-        // the source has changed, or the source is destroyed in another thread), it is destroyed later. The sending may have been restarted
-        // with the same ssrc by then, and the last frame would be inserted into the new stream, so it is discarded
         auto sender = std::get<1>(it->second).lock();
-        if (sender && (replaced || !sender->getPoller()->isCurrentThread())) {
-            sender->discardLastFrame();
+        if (!sender) {
+            continue;
         }
+        // 发送者须在其所属线程停止。如果不是当前线程(源流的归属线程已变更，或在其他线程销毁源流)，停止会延后，
+        // 那时可能已用相同ssrc重新发送，最后一帧会插入到新的流中间，因此丢弃
+        // The sender must be stopped in its own thread. If that is not the current thread (the owning thread of the source has changed, or the
+        // source is destroyed in another thread), it is stopped later. The sending may have been restarted with the same ssrc by then, and the
+        // last frame would be inserted into the new stream, so it is discarded
+        auto send_last_frame = !replaced && sender->getPoller()->isCurrentThread();
+        sender->getPoller()->async([sender, send_last_frame]() { sender->stop(send_last_frame); });
     }
     _rtp_sender.erase(range.first, range.second);
     return count;

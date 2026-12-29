@@ -11,6 +11,7 @@
 #ifndef ZLMEDIAKIT_RTPSENDER_H
 #define ZLMEDIAKIT_RTPSENDER_H
 #if defined(ENABLE_RTPPROXY)
+#include <atomic>
 #include "PSEncoder.h"
 #include "Extension/CommonRtp.h"
 #include "Rtcp/RtcpContext.h"
@@ -28,7 +29,6 @@ public:
     using Ptr = std::shared_ptr<RtpSender>;
 
     RtpSender(toolkit::EventPoller::Ptr poller = nullptr);
-    ~RtpSender() override;
 
     /**
      * 开始发送ps-rtp包
@@ -95,14 +95,17 @@ public:
     void setOnClose(std::function<void(const toolkit::SockException &ex)> on_close);
 
     /**
-     * 析构时丢弃缓存的最后一帧，而不是发送出去
-     * Discard the cached last frame in the destructor instead of sending it
+     * 停止发送，须在所属线程执行。之后不再触发发送中断事件；如果源流因对端接收过慢而被本对象暂停，则恢复它
+     * @param send_last_frame 是否发送缓存的最后一帧
+     * Stop sending, it must be called in the thread of this sender. No event of the interrupted sending is triggered after that. If the source
+     * has been paused by this sender because the peer receives too slowly, it is resumed
+     * @param send_last_frame Whether to send the cached last frame
      */
-    void discardLastFrame() { _discard_last_frame = true; }
+    void stop(bool send_last_frame);
 
     /**
-     * 获取所属线程，即创建与析构时的线程，不受源流归属线程变更的影响；对讲时socket借自收流，其线程可能不同
-     * Get the thread in which this sender is created and destroyed, it does not change with the owning thread of the source;
+     * 获取所属线程，即创建与停止时的线程，不受源流归属线程变更的影响；对讲时socket借自收流，其线程可能不同
+     * Get the thread in which this sender is created and stopped, it does not change with the owning thread of the source;
      * for the voice talk the socket is borrowed from the receiving, and its thread may be different
      */
     const toolkit::EventPoller::Ptr &getPoller() const { return _poller; }
@@ -129,7 +132,9 @@ private:
 
 private:
     bool _is_connect = false;
-    bool _discard_last_frame = false;
+    // 源流是否被本对象暂停；对讲时发送与socket写事件可能在不同线程
+    // Whether the source is paused by this sender; for the voice talk the sending and the write event of the socket may be in different threads
+    std::atomic<bool> _source_paused { false };
     MediaSourceEvent::SendRtpArgs _args;
     toolkit::Socket::Ptr _socket_rtp;
     toolkit::Socket::Ptr _socket_rtcp;

@@ -28,18 +28,24 @@ RtpSender::RtpSender(EventPoller::Ptr poller) {
     _socket_rtp = Socket::createSocket(_poller, false);
 }
 
-RtpSender::~RtpSender() {
-    if (_discard_last_frame) {
-        return;
-    }
-    // 仅发送剩余的缓存，不再触发发送中断事件，也不再暂停源流(没有机会恢复了)
-    // Only send the remaining cache: no more event of the interrupted sending, and no more pausing of the source, because it could not be resumed
+void RtpSender::stop(bool send_last_frame) {
     _on_close = nullptr;
+    if (_source_paused) {
+        if (auto muxer = _muxer.lock()) {
+            // 可能归属线程发生变更；延后执行，防止在移除发送者的过程中重入
+            // The owning thread may change; it is deferred, so that the removal of the senders is not reentered
+            muxer->getOwnerPoller(MediaSource::NullMediaSource())->async([muxer]() { muxer->pause(MediaSource::NullMediaSource(), false); }, false);
+        }
+    }
+    // 之后不能再暂停源流，否则没有机会恢复了
+    // The source must not be paused any more after that, because it could not be resumed
     _muxer.reset();
-    try {
-        flush();
-    } catch (std::exception &ex) {
-        WarnL << "Exception occurred: " << ex.what();
+    if (send_last_frame) {
+        try {
+            flush();
+        } catch (std::exception &ex) {
+            WarnL << "Exception occurred: " << ex.what();
+        }
     }
 }
 
@@ -330,6 +336,7 @@ void RtpSender::onConnect() {
             if (auto strong_self = weak_self.lock()) {
                 auto muxer = strong_self->_muxer.lock();
                 if (muxer) {
+                    strong_self->_source_paused.store(false, std::memory_order_relaxed);
                     muxer->pause(MediaSource::NullMediaSource(), false);
                 }
                 return true;
@@ -472,13 +479,14 @@ void RtpSender::onFlushRtpList(shared_ptr<List<Buffer::Ptr>> rtp_list) {
             if (_args.enable_origin_recv_limit && _socket_rtp->sockType() == toolkit::SockNum::Sock_TCP && _socket_rtp->isSocketBusy()) {
                 auto muxer = _muxer.lock();
                 if (muxer) {
+                    _source_paused.store(true, std::memory_order_relaxed);
                     muxer->pause(MediaSource::NullMediaSource(), true);
                 }
             }
         });
     };
-    // 已在socket所属线程时直接发送；析构时也会执行到此处，那时不能调用shared_from_this
-    // Send directly if it is already in the thread of the socket; this is also reached from the destructor, where shared_from_this can not be called
+    // 已在socket所属线程时直接发送，不必每次都创建异步任务
+    // Send directly if it is already in the thread of the socket, so that no asynchronous task is created each time
     if (_args.con_type != MediaSourceEvent::SendRtpArgs::kVoiceTalk && !_socket_rtp->getPoller()->isCurrentThread()) {
         weak_ptr<RtpSender> weak_self = shared_from_this();
         _socket_rtp->getPoller()->async([weak_self, rtp_list, send_func]() {

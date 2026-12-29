@@ -12,15 +12,17 @@
 // 覆盖:
 // 1. 以es/ps/ts、udp/tcp发送视频时，停止发送后，缓存的最后一帧应发送出去，且不能触发发送中断事件。
 // 2. 以相同ssrc重新发送时，旧的最后一帧不能插入到新的流中间：不停止直接重新发送；源流的归属线程变更后，停止发送、关闭或销毁源流，再重新发送。
-// 3. 限制源流接收时，停止发送后不能再暂停源流。
+// 3. 限制源流接收时，停止发送后不能再暂停源流，且必须恢复已被暂停的源流；但不能恢复被其他对象暂停的源流。
 // Regression test for the last frame when the rtp sending stops:
 // 1. For es/ps/ts by udp/tcp, the last video frame in the cache should be sent, and the event of the interrupted sending must not be triggered.
 // 2. If the sending is restarted with the same ssrc, the last frame of the old one must not be inserted into the new stream: restarted
 //    without being stopped, and restarted after the owning thread of the source has changed and the sending is stopped, or the source is closed or destroyed.
-// 3. If the receiving of the source is limited, the source must not be paused any more when the sending stops.
+// 3. If the receiving of the source is limited, the source must not be paused any more when the sending stops, and it must be resumed if it
+//    has been paused; but it must not be resumed if it is paused by others.
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <mutex>
@@ -34,6 +36,7 @@
 #include "Extension/Factory.h"
 #include "Network/Socket.h"
 #include "Rtp/RtpSender.h"
+#include "Util/TimeTicker.h"
 #include "ext-codec/H264.h"
 
 using namespace std;
@@ -142,6 +145,7 @@ void test(SendRtpArgs::DataType data_type, SendRtpArgs::ConType con_type) {
     this_thread::sleep_for(chrono::milliseconds(100));
     poller->sync([&]() {
         closed = false;
+        sender->stop(true);
         sender = nullptr;
     });
     waitFor([&]() { return last_byte == 0x80 + kFrameCount - 1; }, "the last frame is not received, " + name);
@@ -228,23 +232,59 @@ public:
 
     int lastIndex() const { return 0x80 + _index - 1; }
     int pauseCount() const { return _pause_count; }
+    bool paused() const { return _paused; }
+    // 最近一次暂停或恢复是否在归属线程执行
+    // Whether the source was paused or resumed in its owning thread the last time
+    bool inOwnerThread() const { return _in_owner_thread; }
+    // 下一次被暂停时执行一次
+    // Executed once when it is paused the next time
+    void setOnPause(function<void()> cb) { _on_pause = std::move(cb); }
+    // 每次被恢复时执行
+    // Executed each time it is resumed
+    void setOnResume(function<void()> cb) { _on_resume = std::move(cb); }
+    // 被其他对象暂停或恢复，例如播放器
+    // Paused or resumed by others, for example a player
+    void setPaused(bool paused) { _paused = paused; }
 
 private:
     EventPoller::Ptr getOwnerPoller(MediaSource &) override { return _poller; }
     bool pause(MediaSource &, bool pause) override {
         if (pause) {
             ++_pause_count;
+            if (_on_pause) {
+                auto cb = std::move(_on_pause);
+                _on_pause = nullptr;
+                cb();
+            }
+        } else if (_on_resume) {
+            _on_resume();
         }
+        _in_owner_thread = _poller->isCurrentThread();
+        _paused = pause;
         return true;
     }
 
 private:
     int _index = 0;
     atomic<int> _pause_count { 0 };
+    atomic<bool> _paused { false };
+    atomic<bool> _in_owner_thread { false };
+    function<void()> _on_pause;
+    function<void()> _on_resume;
     Track::Ptr _track;
     EventPoller::Ptr _poller;
     MultiMediaSourceMuxer::Ptr _muxer;
 };
+
+EventPoller::Ptr getOtherPoller(const EventPoller::Ptr &poller) {
+    EventPoller::Ptr ret;
+    EventPollerPool::Instance().for_each([&](const TaskExecutor::Ptr &executor) {
+        if (executor != poller) {
+            ret = static_pointer_cast<EventPoller>(executor);
+        }
+    });
+    return ret;
+}
 
 enum class RestartMode {
     // 不停止直接重新发送
@@ -267,12 +307,7 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
     auto old_poller = source->poller();
     // 旧线程会被阻塞，因此新的归属线程与接收都使用另一个线程
     // The old thread will be blocked, so another one is used for the new owning thread and the receiver
-    EventPoller::Ptr new_poller;
-    EventPollerPool::Instance().for_each([&](const TaskExecutor::Ptr &executor) {
-        if (executor != old_poller) {
-            new_poller = static_pointer_cast<EventPoller>(executor);
-        }
-    });
+    auto new_poller = getOtherPoller(old_poller);
 
     // 记录每个包的来源端口与最后一个字节(帧序号)，两次发送的来源端口不同
     // Records the source port and the last byte (the index of the frame) of each packet, the two sendings have different source ports
@@ -349,13 +384,32 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
     }
 }
 
-void testPause() {
+enum class PauseMode {
+    // 源流被暂停后：停止发送、以相同ssrc重新发送、对端断开、归属线程变更后停止发送、销毁源流
+    // After the source is paused: stop the sending, restart it with the same ssrc, the peer disconnects, stop it after the owning thread has changed, or
+    // destroy the source
+    kStop,
+    kReplace,
+    kPeerClosed,
+    kOwnerChanged,
+    kSourceDestroyed,
+    // 对端恢复接收后，源流被其他对象暂停，再停止发送
+    // After the peer receives again, the source is paused by others, and then the sending is stopped
+    kPausedByOthers,
+};
+
+void testPause(PauseMode mode) {
+    auto name = "pause mode=" + to_string((int)mode);
     // 对端不接收，使发送缓存一直是满的
     // The peer does not receive, so that the sending buffer is always full
     auto fd = SockUtil::listen(0, "127.0.0.1");
     if (fd == -1) {
         throw runtime_error("listen tcp port failed");
     }
+    // 减小接收缓存，否则发送缓存满后系统仍会继续接收，使源流恢复
+    // Reduce the receiving buffer, otherwise the system goes on receiving after the sending buffer is full, and the source is resumed
+    SockUtil::setRecvBuf(fd, 4096);
+    std::shared_ptr<void> fd_closer(nullptr, [&](void *) { close(fd); });
     auto source = std::make_shared<LiveSource>();
     source->start();
     SendRtpArgs args;
@@ -369,14 +423,80 @@ void testPause() {
         source->input(1, 200 * 1024);
     }
     auto count = source->pauseCount();
-    source->stopSend(args.ssrc);
-    auto count_after_stop = source->pauseCount();
-    close(fd);
-    if (!count) {
-        throw runtime_error("the source is not paused when the peer does not receive");
+    if (!count || !source->paused()) {
+        throw runtime_error("the source is not paused when the peer does not receive, " + name);
     }
-    if (count_after_stop != count) {
-        throw runtime_error("the source is paused when the sending stops");
+
+    switch (mode) {
+        case PauseMode::kStop: {
+            // 恢复源流的回调里可以再次停止发送
+            // The sending can be stopped again in the callback of resuming the source
+            source->setOnResume([&]() { source->stopSend(args.ssrc); });
+            source->stopSend(args.ssrc);
+            if (source->pauseCount() != count) {
+                throw runtime_error("the source is paused when the sending stops, " + name);
+            }
+            break;
+        }
+        case PauseMode::kReplace: {
+            args.con_type = SendRtpArgs::kUdpActive;
+            source->startSend(args);
+            break;
+        }
+        case PauseMode::kPeerClosed: {
+            fd_closer = nullptr;
+            break;
+        }
+        case PauseMode::kOwnerChanged: {
+            // 旧线程正在暂停源流时，在新的归属线程停止发送
+            // Stop the sending in the new owning thread while the old thread is pausing the source
+            auto old_poller = source->poller();
+            promise<void> pausing, unblock;
+            auto unblocked = unblock.get_future().share();
+            source->setOnPause([&pausing, unblocked]() {
+                pausing.set_value();
+                unblocked.wait();
+            });
+            source->setPoller(getOtherPoller(old_poller));
+            source->input(1);
+            if (pausing.get_future().wait_for(chrono::seconds(10)) != future_status::ready) {
+                throw runtime_error("the source should be paused again by the old thread, " + name);
+            }
+            source->stopSend(args.ssrc);
+            unblock.set_value();
+            old_poller->sync([]() {});
+            break;
+        }
+        case PauseMode::kSourceDestroyed: {
+            source = nullptr;
+            return;
+        }
+        case PauseMode::kPausedByOthers: {
+            auto peer = accept(fd, nullptr, nullptr);
+            SockUtil::setNoBlocked(peer);
+            std::shared_ptr<void> peer_closer(nullptr, [&](void *) { close(peer); });
+            vector<char> buf(64 * 1024);
+            Ticker ticker;
+            while (source->paused()) {
+                if (recv(peer, buf.data(), buf.size(), 0) <= 0) {
+                    this_thread::sleep_for(chrono::milliseconds(1));
+                }
+                if (ticker.elapsedTime() > 10 * 1000) {
+                    throw runtime_error("timeout: the source is not resumed when the peer receives again, " + name);
+                }
+            }
+            source->setPaused(true);
+            source->stopSend(args.ssrc);
+            source->poller()->sync([]() {});
+            if (!source->paused()) {
+                throw runtime_error("the source is resumed but it is paused by others, " + name);
+            }
+            return;
+        }
+    }
+    waitFor([&]() { return !source->paused(); }, "the source is not resumed after the sending stops, " + name);
+    if (!source->inOwnerThread()) {
+        throw runtime_error("the source is not resumed in its owning thread, " + name);
     }
 }
 
@@ -400,7 +520,10 @@ int main() {
                 testRestart(data_type, mode);
             }
         }
-        testPause();
+        for (auto mode : { PauseMode::kStop, PauseMode::kReplace, PauseMode::kPeerClosed, PauseMode::kOwnerChanged, PauseMode::kSourceDestroyed,
+                           PauseMode::kPausedByOthers }) {
+            testPause(mode);
+        }
     } catch (const std::exception &ex) {
         cerr << "test_rtp_sender_last_frame failed: " << ex.what() << endl;
         return 1;

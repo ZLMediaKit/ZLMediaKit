@@ -144,6 +144,9 @@ void WebRtcTalk::onDestory() {
             NOTICE_EMIT(BroadcastFlowReportArgs, Broadcast::kBroadcastFlowReport, _media_info, bytes_usage, duration, true, *session);
         }
     }
+    if (_sender) {
+        _sender->stop(true);
+    }
     WebRtcTransportImp::onDestory();
 }
 
