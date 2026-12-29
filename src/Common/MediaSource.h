@@ -426,6 +426,10 @@ public:
     // Media unregistration
     bool unregist();
 
+    // 禁止之后再注册，不影响已经注册的媒体源
+    // Forbid it from being registered from now on, it has no effect on a registered source
+    void forbidRegist() { _forbid_regist = true; }
+
     // 获取所有Track  [AUTO-TRANSLATED:59f1c570]
     // Get all Tracks
     std::vector<Track::Ptr> getTracks(bool ready = true) const override;
@@ -558,6 +562,7 @@ protected:
 
 private:
     std::atomic_flag _owned { false };
+    std::atomic<bool> _forbid_regist { false };
     time_t _create_stamp;
     toolkit::Ticker _ticker;
     std::string _schema;

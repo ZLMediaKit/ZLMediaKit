@@ -584,7 +584,7 @@ void MediaSource::regist() {
         // 减小互斥锁临界区  [AUTO-TRANSLATED:1309d309]
         // Reduce mutex lock critical area
         lock_guard<recursive_mutex> lock(s_media_source_mtx);
-        if (isClosed(*this)) {
+        if (_forbid_regist || isClosed(*this)) {
             // 归属线程收到关流通知前，可能还在写入数据
             // The owner thread may still be writing data before it is told to close the stream
             return;

@@ -30,6 +30,7 @@
 #include "Rtmp/RtmpSession.h"
 #include "Rtsp/RtspSession.h"
 #include "Thread/semaphore.h"
+#include "Util/File.h"
 #include "Util/NoticeCenter.h"
 #include "Util/logger.h"
 #include "Util/onceToken.h"
@@ -58,6 +59,10 @@ void expect(bool ok, const string &msg) {
     if (!ok) {
         throw runtime_error(msg);
     }
+}
+
+string hlsPath() {
+    return exeDir() + "test_publish_retain_close_hls";
 }
 
 DevChannel::Ptr createDevice(const string &stream, bool all_schemas = false) {
@@ -804,6 +809,53 @@ void testCloseUnregistered() {
     expect(events.equal(stream, 1, 0) && sourceCount(stream) == schemas().size(), "the other stream with the same name is closed");
 }
 
+// 协议在关流时可能尚未注册，例如只收到一帧，或者hls的首个切片还没有完成，那么关流返回后也不能再注册
+// A protocol may not be registered yet when the stream is closed, e.g. only one frame is received, or the first segment of hls is not finished.
+// Then it must not be registered after close has returned
+void testCloseBeforeRegist(int frames) {
+    static const string sps("\x67\x42\xC0\x1F\xDA\x01\x40\x16\xE8\x40\x00\x00\x03\x00\x40\x00\x00\x0F\x23\xC6\x0C\xA8", 22);
+    static const string pps("\x68\xCE\x3C\x80", 4);
+    static const string idr("\x65\x88\x84\x00\x10", 5);
+    auto stream = "close_before_regist_" + to_string(frames);
+    mutex mtx;
+    string registered;
+    int tag;
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (bRegist && sender.getMediaTuple().stream == stream) {
+            lock_guard<mutex> lck(mtx);
+            registered += sender.getSchema() + " ";
+        }
+    });
+    onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(&tag, Broadcast::kBroadcastMediaChanged); });
+    DevChannel::Ptr device;
+    s_poller->sync([&]() {
+        ProtocolOption option;
+        option.enable_mp4 = false;
+        option.enable_hls_fmp4 = true;
+        option.hls_save_path = hlsPath();
+        device = make_shared<DevChannel>(MediaTuple(DEFAULT_VHOST, "live", stream), 0.0f, option);
+        VideoInfo info;
+        info.codecId = CodecH264;
+        device->initVideo(info);
+        device->addTrackCompleted();
+        for (int i = 0; i < frames; ++i) {
+            for (auto &nalu : { sps, pps, idr }) {
+                auto data = string("\x00\x00\x00\x01", 4) + nalu;
+                device->inputFrame(Factory::getFrameFromPtr(CodecH264, data.data(), data.size(), i * 40, i * 40));
+            }
+        }
+    });
+    s_poller->sync([]() {});
+    {
+        lock_guard<mutex> lck(mtx);
+        registered.clear();
+    }
+    expect(device->close(MediaSource::NullMediaSource()), "close failed");
+    device = nullptr;
+    s_poller->sync([]() {});
+    lock_guard<mutex> lck(mtx);
+    expect(registered.empty(), registered + "registered after closing");
+}
 // 原始源(例如拉流代理直接代理的源)析构时，在其注销事件里关流
 // Close the stream in the unregistration event of the original source, e.g. the one of a pull proxy, while it is being destroyed
 void testCloseInUnregistEvent(bool owner_thread) {
@@ -984,6 +1036,7 @@ int main() {
     Logger::Instance().add(make_shared<ConsoleChannel>());
     Logger::Instance().setWriter(make_shared<AsyncLogWriter>());
     mINI::Instance()[General::kFlowThreshold] = 0;
+    mINI::Instance()[Hls::kDeleteDelaySec] = 0;
     mINI::Instance()[General::kStreamNoneReaderDelayMS] = 10;
     EventPollerPool::setPoolSize(2);
     s_poller = EventPollerPool::Instance().getPoller();
@@ -1032,6 +1085,8 @@ int main() {
     run("close with exception", []() { testCloseWithException(true); });
     run("close with exception from other thread", []() { testCloseWithException(false); });
     run("close unregistered", testCloseUnregistered);
+    run("close after one frame", []() { testCloseBeforeRegist(1); });
+    run("close before the first segment", []() { testCloseBeforeRegist(10); });
     run("close in unregistration event", []() { testCloseInUnregistEvent(true); });
     run("close in unregistration event from other thread", []() { testCloseInUnregistEvent(false); });
 
@@ -1042,5 +1097,6 @@ int main() {
     s_servers[0].clear();
     s_servers[1].clear();
     NoticeCenter::Instance().delListener(&s_retain_ms);
+    File::delete_file(hlsPath(), true);
     return failed;
 }

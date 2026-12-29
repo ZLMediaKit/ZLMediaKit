@@ -698,6 +698,13 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
     }
 }
 
+template <typename T>
+static void forbidRegist(const std::shared_ptr<T> &muxer) {
+    if (muxer) {
+        muxer->getMediaSource()->forbidRegist();
+    }
+}
+
 bool MultiMediaSourceMuxer::close(MediaSource &sender) {
     auto src = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
     // 如果推流端刚取得所有权、还没有设置监听者，它设置后会发现已关流，不会继续推流
@@ -755,6 +762,15 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
             // It is marked as closed and this is not executed again, so the objects are still cleared if the listener throws an exception
             WarnL << "Exception occurred: " << ex.what();
         }
+        // 以下协议在析构时会写入缓存的数据，如果尚未注册则会在那时注册，可能与返回后创建的同名流冲突；fmp4在写入数据前就已注册
+        // The following protocols write their cached data when they are destroyed. If they are not registered yet, they would be registered at
+        // that time, which may conflict with a stream with the same name that is created after returning. fmp4 is registered before writing any
+        // data
+        forbidRegist(strong_self->_rtmp);
+        forbidRegist(strong_self->_rtsp);
+        forbidRegist(strong_self->_ts);
+        forbidRegist(strong_self->_hls);
+        forbidRegist(strong_self->_hls_fmp4);
         strong_self->_rtmp = nullptr;
         strong_self->_rtsp = nullptr;
         strong_self->_fmp4 = nullptr;
