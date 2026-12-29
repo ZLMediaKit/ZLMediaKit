@@ -11,10 +11,18 @@
 #ifdef ENABLE_MP4
 
 #include <algorithm>
+#include <cstdlib>
 #include "MP4Demuxer.h"
 #include "Util/File.h"
 #include "Util/logger.h"
 #include "Extension/Factory.h"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 using namespace std;
 using namespace toolkit;
@@ -28,8 +36,11 @@ MP4Demuxer::~MP4Demuxer() {
 void MP4Demuxer::openMP4(const string &file) {
     closeMP4();
 
+    if (File::is_dir(file)) {
+        throw std::runtime_error(string("打开文件失败(目标为目录):") + file);
+    }
     _mp4_file = std::make_shared<MP4FileDisk>();
-    _mp4_file->openFile(file.data(), "rb+");
+    _mp4_file->openFile(file.data(), "rb");
     _mov_reader = _mp4_file->createReader();
     getAllTracks();
     _duration_ms = mov_reader_getduration(_mov_reader.get());
@@ -212,31 +223,139 @@ uint64_t MP4Demuxer::getDurationMS() const {
 
 /////////////////////////////////////////////////////////////////////////////////
 
-// 把文件路径限制在root_dir目录内
-static string limitToRootDir(const string &file, string root_dir) {
-    if (root_dir.back() != '/') {
-        root_dir.push_back('/');
+static string normalizePathSeparators(string path) {
+    std::replace(path.begin(), path.end(), '\\', '/');
+    return path;
+}
+
+static string ensureTrailingSlash(string path) {
+    if (!path.empty() && path.back() != '/') {
+        path.push_back('/');
     }
+    return path;
+}
+
+// 解析已存在路径的规范绝对路径（展开符号链接与相对段），仅用于目录边界比对；不存在或失败返回空串
+// Resolve the canonical path of an existing file or directory (expanding symlinks and relative segments)
+// for containment checks; returns an empty string if the path does not exist or resolution fails.
+static string canonicalizeExistingPath(const string &path) {
+    if (path.empty() || path.find('\0') != string::npos) {
+        return "";
+    }
+#if defined(_WIN32)
+    HANDLE handle = CreateFileA(
+        path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return "";
+    }
+    DWORD required = GetFinalPathNameByHandleA(handle, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (required == 0) {
+        CloseHandle(handle);
+        return "";
+    }
+    string resolved(required, '\0');
+    DWORD written = GetFinalPathNameByHandleA(handle, &resolved[0], required, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(handle);
+    if (written == 0 || written >= required) {
+        return "";
+    }
+    resolved.resize(written);
+    resolved = normalizePathSeparators(std::move(resolved));
+    for (auto &ch : resolved) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return resolved;
+#else
+    std::unique_ptr<char, decltype(&std::free)> resolved(realpath(path.c_str(), nullptr), &std::free);
+    if (!resolved) {
+        return "";
+    }
+    return string(resolved.get());
+#endif
+}
+
+static bool isCanonicalPathWithinRoot(const string &canonical_target, const string &canonical_root_with_slash) {
+    if (canonical_target.empty() || canonical_root_with_slash.empty()) {
+        return false;
+    }
+    return start_with(canonical_target, canonical_root_with_slash) && canonical_target.size() > canonical_root_with_slash.size();
+}
+
+static void validateWithinRootDir(const string &path, const string &canonical_root_with_slash) {
+    auto canonical = canonicalizeExistingPath(path);
+    if (canonical.empty()) {
+        throw std::runtime_error(string("打开文件失败:") + path);
+    }
+    if (!isCanonicalPathWithinRoot(canonical, canonical_root_with_slash)) {
+        throw std::invalid_argument(string("mp4 path escapes root directory: ") + path);
+    }
+}
+
+// 把文件路径限制在root_dir目录内（词法层，统一处理 '/' 与 '\' 分隔符，拒绝任何 '..' 段）
+// Restrict a file path within root_dir at the lexical level (normalizing '/' and '\', rejecting any '..' segment)
+static string limitToRootDir(const string &file, string root_dir) {
+    if (file.find('\0') != string::npos) {
+        throw std::invalid_argument("invalid mp4 path containing NUL");
+    }
+    root_dir = ensureTrailingSlash(normalizePathSeparators(std::move(root_dir)));
+    string normalized = normalizePathSeparators(file);
     // 已经是root_dir内的完整路径时先去掉该前缀，其他路径一律视为相对root_dir的路径
-    return File::absolutePath(start_with(file, root_dir) ? file.substr(root_dir.size()) : file, root_dir);
+    string relative = start_with(normalized, root_dir) ? normalized.substr(root_dir.size()) : normalized;
+    for (const auto &seg : split(relative, "/")) {
+        if (seg == "..") {
+            throw std::invalid_argument(string("mp4 path escapes root directory: ") + file);
+        }
+    }
+    return File::absolutePath(relative, root_dir);
 }
 
 void MultiMP4Demuxer::openMP4(const string &files_string, const string &root_dir) {
+    string canonical_root;
+    if (!root_dir.empty()) {
+        canonical_root = canonicalizeExistingPath(root_dir);
+        if (canonical_root.empty()) {
+            throw std::runtime_error(string("打开文件失败:") + files_string);
+        }
+        canonical_root = ensureTrailingSlash(std::move(canonical_root));
+    }
+
     std::vector<std::string> files;
-    if (File::is_dir(files_string)) {
-        File::scanDir(files_string, [&](const string &path, bool is_dir) {
+    const string dir_candidate = root_dir.empty() ? files_string : limitToRootDir(files_string, root_dir);
+    if (File::is_dir(dir_candidate)) {
+        if (!canonical_root.empty()) {
+            validateWithinRootDir(dir_candidate, canonical_root);
+        }
+        string escaped_path;
+        File::scanDir(dir_candidate, [&](const string &path, bool is_dir) {
+            if (!escaped_path.empty()) {
+                return false;
+            }
+            if (!canonical_root.empty() && (is_dir || end_with(path, ".mp4"))) {
+                auto canonical = canonicalizeExistingPath(path);
+                if (!isCanonicalPathWithinRoot(canonical, canonical_root)) {
+                    escaped_path = path;
+                    return false;
+                }
+            }
             if (!is_dir && end_with(path, ".mp4")) {
                 files.emplace_back(path);
             }
             return true;
         }, true);
+        if (!escaped_path.empty()) {
+            throw std::invalid_argument(string("mp4 path escapes root directory: ") + escaped_path);
+        }
         std::sort(files.begin(), files.end());
     } else {
         files = split(files_string, ";");
         if (!root_dir.empty()) {
-            // 拆分后才得到真正要打开的文件，所以必须在此处逐个限制目录
+            // 拆分后才得到真正要打开的文件，所以必须在此处逐个限制目录并校验规范路径
             for (auto &file : files) {
                 file = limitToRootDir(file, root_dir);
+                validateWithinRootDir(file, canonical_root);
             }
         }
     }
