@@ -11,7 +11,6 @@
 #ifndef ZLMEDIAKIT_RTPSENDER_H
 #define ZLMEDIAKIT_RTPSENDER_H
 #if defined(ENABLE_RTPPROXY)
-#include <atomic>
 #include "PSEncoder.h"
 #include "Extension/CommonRtp.h"
 #include "Rtcp/RtcpContext.h"
@@ -129,12 +128,18 @@ private:
     void onRecvRtcp(RtcpHeader *rtcp);
     void onSendRtpUdp(const toolkit::Buffer::Ptr &buf, bool check);
     void onClose(const toolkit::SockException &ex);
+    // 对端接收过慢时暂停源流，或恢复被本对象暂停的源流
+    // Pause the source if the peer receives too slowly, or resume it if it has been paused by this sender
+    void pauseSource(bool pause);
 
 private:
+    // 除socket外，成员只能在所属线程访问；语音对讲时socket借自收流，只能在其自己的线程访问
+    // The members can only be accessed in the thread of this sender, except the socket: for the voice talk it is borrowed from the receiving, and it can
+    // only be accessed in its own thread
     bool _is_connect = false;
-    // 源流是否被本对象暂停；对讲时发送与socket写事件可能在不同线程
-    // Whether the source is paused by this sender; for the voice talk the sending and the write event of the socket may be in different threads
-    std::atomic<bool> _source_paused { false };
+    // 源流是否被本对象暂停
+    // Whether the source is paused by this sender
+    bool _source_paused = false;
     MediaSourceEvent::SendRtpArgs _args;
     toolkit::Socket::Ptr _socket_rtp;
     toolkit::Socket::Ptr _socket_rtcp;

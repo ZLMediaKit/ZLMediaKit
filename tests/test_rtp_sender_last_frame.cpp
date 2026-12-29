@@ -14,6 +14,7 @@
 // 2. 以相同ssrc重新发送时，旧的最后一帧不能插入到新的流中间：不停止直接重新发送；源流的归属线程变更后，停止发送、关闭或销毁源流，再重新发送；
 //    源流的关闭被延后，此时已用相同ssrc发送另一个源流；拉流代理被删除(在归属线程延后关闭)时，也不应发送最后一帧。
 // 3. 限制源流接收时，停止发送后不能再暂停源流，且必须恢复已被暂停的源流；但不能恢复被其他对象暂停的源流。
+// 4. 语音对讲时，发送者与借用的收流socket在不同线程：socket只能在其所属线程访问，回调与源流的暂停仍在发送者的线程；停止发送、收流断开与重连均正常。
 // Regression test for the last frame when the rtp sending stops:
 // 1. For es/ps/ts by udp/tcp, the last video frame in the cache should be sent after the sending is stopped or the source ends by itself, and the
 //    event of the interrupted sending must not be triggered.
@@ -23,9 +24,12 @@
 //    player proxy is deleted, which is closed later in its owning thread.
 // 3. If the receiving of the source is limited, the source must not be paused any more when the sending stops, and it must be resumed if it
 //    has been paused; but it must not be resumed if it is paused by others.
+// 4. For the voice talk, the sender and the borrowed receiving socket are in different threads: the socket can only be accessed in its own thread, and
+//    the callback and the pause of the source are still in the thread of the sender. Stopping, disconnecting and reconnecting the receiving all work.
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -42,9 +46,12 @@
 #include "Network/TcpServer.h"
 #include "Player/PlayerProxy.h"
 #include "Rtmp/RtmpSession.h"
+#include "Rtp/RtpProcess.h"
 #include "Rtp/RtpSender.h"
+#include "Rtp/RtpServer.h"
 #include "Util/NoticeCenter.h"
 #include "Util/TimeTicker.h"
+#include "Util/logger.h"
 #include "ext-codec/H264.h"
 
 using namespace std;
@@ -211,7 +218,12 @@ public:
 
     void startSend(const SendRtpArgs &args) {
         auto result = std::make_shared<promise<SockException>>();
-        _poller->async([&]() { _muxer->startSendRtp(args, [result](uint16_t, const SockException &ex) { result->set_value(ex); }); });
+        auto poller = _poller;
+        _poller->async([&]() {
+            _muxer->startSendRtp(args, [result, poller](uint16_t, const SockException &ex) {
+                result->set_value(poller->isCurrentThread() ? ex : SockException(Err_other, "the callback is not in the thread of the sender"));
+            });
+        });
         auto future = result->get_future();
         if (future.wait_for(chrono::seconds(10)) != future_status::ready) {
             throw runtime_error("timeout: start sending");
@@ -238,7 +250,9 @@ public:
     // Change the owning thread, for example the pusher reconnects in another thread
     void setPoller(const EventPoller::Ptr &poller) { _poller = poller; }
 
-    int lastIndex() const { return 0x80 + _index - 1; }
+    // 最后一帧(或其之前若干帧)的内容
+    // The content of the last frame (or some frames before it)
+    int lastIndex(int before = 0) const { return 0x80 + (_index - 1 - before) % 100; }
     int pauseCount() const { return _pause_count; }
     bool paused() const { return _paused; }
     // 最近一次暂停或恢复是否在归属线程执行
@@ -407,7 +421,7 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
             source->input(kFrameCount * 2);
             // 最后一帧仍在缓存中
             // The last frame is still in the cache
-            waitFor([&]() { return receiver.received(source->lastIndex() - 1); }, "the new stream is not received, " + name);
+            waitFor([&]() { return receiver.received(source->lastIndex(1)); }, "the new stream is not received, " + name);
         } catch (...) {
             unblock.set_value();
             throw;
@@ -553,6 +567,329 @@ void testPause(PauseMode mode) {
     }
 }
 
+// 未限制源流接收时没有暂停过源流，对端恢复接收后也不能恢复它
+// The source is not paused if its receiving is not limited, so it must not be resumed when the peer receives again
+void testFlush() {
+    auto fd = SockUtil::listen(0, "127.0.0.1");
+    if (fd == -1) {
+        throw runtime_error("listen tcp port failed");
+    }
+    std::shared_ptr<void> fd_closer(nullptr, [&](void *) { close(fd); });
+    auto source = std::make_shared<LiveSource>();
+    source->start();
+    SendRtpArgs args;
+    args.con_type = SendRtpArgs::kTcpActive;
+    args.ssrc = "1";
+    args.dst_url = "127.0.0.1";
+    args.dst_port = SockUtil::get_local_port(fd);
+    source->startSend(args);
+    source->setPaused(true);
+    // 超过系统的收发缓存，使部分数据留在socket的发送队列
+    // More than the buffers of the system, so that some data stays in the sending queue of the socket
+    source->input(100, 200 * 1024);
+    auto peer = accept(fd, nullptr, nullptr);
+    SockUtil::setNoBlocked(peer);
+    std::shared_ptr<void> peer_closer(nullptr, [&](void *) { close(peer); });
+    vector<char> buf(64 * 1024);
+    for (int idle = 0; idle < 100;) {
+        if (recv(peer, buf.data(), buf.size(), 0) > 0) {
+            idle = 0;
+            continue;
+        }
+        ++idle;
+        this_thread::sleep_for(chrono::milliseconds(2));
+    }
+    source->poller()->sync([]() {});
+    if (!source->paused()) {
+        throw runtime_error("the source paused by others is resumed when the peer receives again");
+    }
+}
+
+// 模拟推流设备，并通过同一连接接收对讲
+// A device that publishes a stream and receives the voice talk by the same connection
+class Device {
+public:
+    Device(const EventPoller::Ptr &poller, RtpServer::TcpMode mode) {
+        _poller = poller;
+        _mode = mode;
+        // 录制一段ps rtp，之后重复发送
+        // Record some ps rtp packets, which are sent repeatedly
+        auto source = std::make_shared<LiveSource>("record");
+        source->start();
+        auto sock = Socket::createSocket(poller);
+        if (!sock->bindUdpSock(0, "127.0.0.1", false)) {
+            throw runtime_error("bind udp port failed");
+        }
+        atomic<size_t> count { 0 };
+        sock->setOnRead([&](Buffer::Ptr &buf, struct sockaddr *, int) {
+            string packet(buf->data(), buf->size());
+            if (_mode != RtpServer::NONE) {
+                packet.insert(0, { (char)(packet.size() >> 8), (char)packet.size() });
+            }
+            _packets.emplace_back(std::move(packet));
+            ++count;
+        });
+        SendRtpArgs args;
+        args.ssrc = "2";
+        args.dst_url = "127.0.0.1";
+        args.dst_port = sock->get_local_port();
+        source->startSend(args);
+        source->input(kFrameCount);
+        waitFor([&]() { return count >= (kFrameCount - 1) * 3u; }, "record the packets");
+        poller->sync([&]() { sock = nullptr; });
+    }
+
+    ~Device() { disconnect(); }
+
+    void connect(RtpServer &server) {
+        auto connected = std::make_shared<promise<SockException>>();
+        auto future = connected->get_future();
+        if (_mode == RtpServer::ACTIVE) {
+            auto listener = Socket::createSocket(_poller);
+            if (!listener->listen(0, "127.0.0.1")) {
+                throw runtime_error("listen tcp port failed");
+            }
+            listener->setOnAccept([this](Socket::Ptr &sock, shared_ptr<void> &) { setSock(sock); });
+            server.connectToServer("127.0.0.1", listener->get_local_port(), [connected](const SockException &ex) { connected->set_value(ex); });
+            wait(future);
+            waitFor([&]() { return online(); }, "accept the connection");
+            _poller->sync([&]() { listener = nullptr; });
+            return;
+        }
+        auto sock = Socket::createSocket(_poller);
+        if (_mode == RtpServer::PASSIVE) {
+            sock->connect("127.0.0.1", server.getPort(), [connected](const SockException &ex) { connected->set_value(ex); });
+            wait(future);
+        } else {
+            auto addr = SockUtil::make_sockaddr("127.0.0.1", server.getPort());
+            if (!sock->bindUdpSock(0, "127.0.0.1", false) || !sock->bindPeerAddr((struct sockaddr *)&addr, 0, true)) {
+                throw runtime_error("bind udp port failed");
+            }
+        }
+        _poller->sync([&]() { setSock(sock); });
+    }
+
+    void disconnect() {
+        _poller->sync([this]() {
+            _sock = nullptr;
+            _cache.clear();
+        });
+    }
+
+    bool online() {
+        bool ret = false;
+        _poller->sync([&]() { ret = _sock != nullptr; });
+        return ret;
+    }
+
+    void send() {
+        _poller->async([this]() {
+            for (size_t i = 0; _sock && i < _packets.size(); ++i) {
+                _sock->send(_packets[i]);
+            }
+        });
+    }
+
+    void enableRecv(bool enabled) {
+        _poller->sync([&]() { _sock->enableRecv(enabled); });
+    }
+
+    // 最后收到的对讲包是否属于该帧
+    // Whether the last packet of the voice talk belongs to this frame
+    bool received(int index) const { return _last_byte == index; }
+
+private:
+    void wait(future<SockException> &future) {
+        if (future.wait_for(chrono::seconds(10)) != future_status::ready) {
+            throw runtime_error("timeout: connect the device");
+        }
+        auto ex = future.get();
+        if (ex) {
+            throw runtime_error(string("connect the device failed: ") + ex.what());
+        }
+    }
+
+    void setSock(const Socket::Ptr &sock) {
+        _sock = sock;
+        _sock->setOnErr([](const SockException &) {});
+        _sock->setOnRead([this](Buffer::Ptr &buf, struct sockaddr *, int) {
+            if (_mode == RtpServer::NONE) {
+                _last_byte = (uint8_t)buf->data()[buf->size() - 1];
+                return;
+            }
+            _cache.append(buf->data(), buf->size());
+            size_t pos = 0;
+            while (_cache.size() >= pos + 2) {
+                size_t len = (uint8_t)_cache[pos] << 8 | (uint8_t)_cache[pos + 1];
+                if (_cache.size() < pos + 2 + len) {
+                    break;
+                }
+                pos += 2 + len;
+                _last_byte = (uint8_t)_cache[pos - 1];
+            }
+            _cache.erase(0, pos);
+        });
+    }
+
+private:
+    RtpServer::TcpMode _mode;
+    EventPoller::Ptr _poller;
+    Socket::Ptr _sock;
+    vector<string> _packets;
+    string _cache;
+    atomic<int> _last_byte { -1 };
+};
+
+void testTalk(RtpServer::TcpMode mode) {
+    auto name = "talk, tcp mode=" + to_string((int)mode);
+    // 收流、对讲源流、设备各使用一个线程
+    // The receiving, the source of the voice talk and the device use one thread each
+    vector<EventPoller::Ptr> pollers;
+    EventPollerPool::Instance().for_each([&](const TaskExecutor::Ptr &executor) { pollers.emplace_back(static_pointer_cast<EventPoller>(executor)); });
+    auto recv_poller = pollers[0];
+    auto source = std::make_shared<LiveSource>();
+    source->setPoller(pollers[1]);
+    source->start();
+
+    auto server = std::make_shared<RtpServer>();
+    recv_poller->sync([&]() { server->start(0, "127.0.0.1", MediaTuple { DEFAULT_VHOST, "live", "device", "" }, mode); });
+    Device device(pollers[2], mode);
+
+    atomic<int> stopped { 0 };
+    NoticeCenter::Instance().addListener(&stopped, Broadcast::kBroadcastSendRtpStopped, [&](BroadcastSendRtpStoppedArgs) { ++stopped; });
+    std::shared_ptr<void> listener(nullptr, [&](void *) { NoticeCenter::Instance().delListener(&stopped); });
+
+    // 返回设备当前连接的收流socket
+    // Return the receiving socket of the current connection of the device
+    Socket::Ptr sock;
+    auto connect = [&]() {
+        auto old = std::move(sock);
+        device.connect(*server);
+        waitFor([&]() {
+            device.send();
+            auto src = MediaSource::find(DEFAULT_VHOST, "live", "device");
+            bool online = false;
+            recv_poller->sync([&]() {
+                auto process = src ? src->getRtpProcess() : nullptr;
+                sock = process ? process->getSock() : nullptr;
+                online = sock && sock->alive() && (mode != RtpServer::PASSIVE || sock != old);
+            });
+            return online;
+        }, "the device is not online, " + name);
+    };
+    connect();
+
+    SendRtpArgs args;
+    args.con_type = SendRtpArgs::kVoiceTalk;
+    args.data_type = SendRtpArgs::kRtpPS;
+    args.ssrc = "3";
+    args.recv_stream_vhost = DEFAULT_VHOST;
+    args.recv_stream_app = "live";
+    args.recv_stream_id = "device";
+    args.enable_origin_recv_limit = true;
+
+    // 收流线程繁忙时，对讲等到该线程空闲后才开始
+    // If the receiving thread is busy, the voice talk only starts after it is idle
+    atomic<bool> busy { true };
+    recv_poller->async([&]() {
+        this_thread::sleep_for(chrono::milliseconds(100));
+        busy = false;
+    }, false);
+    source->startSend(args);
+    if (busy) {
+        throw runtime_error("the receiving socket is accessed in another thread when the sending starts, " + name);
+    }
+
+    atomic<bool> in_sock_thread { true };
+    recv_poller->sync([&]() {
+        sock->setOnSendResult([&](const Buffer::Ptr &, bool) {
+            if (!recv_poller->isCurrentThread()) {
+                in_sock_thread = false;
+            }
+        });
+    });
+    for (int i = 0; i < kFrameCount; ++i) {
+        device.send();
+        source->input(1);
+    }
+    // 停止发送时收流线程繁忙，最后一帧仍应发送
+    // The last frame should still be sent if the receiving thread is busy when the sending stops
+    recv_poller->async([]() { this_thread::sleep_for(chrono::milliseconds(100)); }, false);
+    source->stopSend(args.ssrc);
+    waitFor([&]() { return device.received(source->lastIndex()); }, "the last frame is not received, " + name);
+    recv_poller->sync([&]() { sock->setOnSendResult(nullptr); });
+    if (!in_sock_thread) {
+        throw runtime_error("the voice talk is not sent in the thread of the receiving socket, " + name);
+    }
+    if (stopped) {
+        throw runtime_error("the sending is reported as interrupted when it is stopped, " + name);
+    }
+    if (mode == RtpServer::NONE) {
+        return;
+    }
+
+    // 设备不接收时，在源流的线程暂停源流，恢复接收后恢复源流
+    // The source is paused in its thread if the device does not receive, and resumed after the device receives again
+    source->startSend(args);
+    device.enableRecv(false);
+    for (int i = 0; i < 1000 && !source->paused(); ++i) {
+        source->input(1, 200 * 1024);
+    }
+    if (!source->paused() || !source->inOwnerThread()) {
+        throw runtime_error("the source is not paused in its thread, " + name);
+    }
+    device.enableRecv(true);
+    waitFor([&]() { return !source->paused(); }, "the source is not resumed, " + name);
+    if (!source->inOwnerThread()) {
+        throw runtime_error("the source is not resumed in its thread, " + name);
+    }
+    source->stopSend(args.ssrc);
+
+    // 同时收流、对讲，并轮流由设备断开、停止对讲、两者同时进行，然后设备重连
+    // Receive the stream and send the voice talk at the same time, and in turn the device disconnects, the voice talk is stopped, or both at the same time. Then
+    // the device reconnects
+    for (int i = 0; i < 12; ++i) {
+        stopped = 0;
+        source->startSend(args);
+        for (int j = 0; j < 20; ++j) {
+            device.send();
+            source->input(1);
+        }
+        switch (i % 3) {
+            case 0: {
+                waitFor([&]() { return device.received(source->lastIndex(1)); }, "the voice talk is not received, " + name);
+                device.disconnect();
+                waitFor([&]() {
+                    bool alive = true;
+                    recv_poller->sync([&]() { alive = sock->alive(); });
+                    return !alive;
+                }, "the receiving is not disconnected, " + name);
+                source->input(kFrameCount);
+                waitFor([&]() { return stopped > 0; }, "the sending is not interrupted after the receiving is disconnected, " + name);
+                recv_poller->sync([]() {});
+                source->poller()->sync([]() {});
+                source->poller()->sync([]() {});
+                if (stopped != 1) {
+                    throw runtime_error("the interrupted sending is reported " + to_string(stopped) + " times, " + name);
+                }
+                break;
+            }
+            case 1: {
+                source->stopSend(args.ssrc);
+                waitFor([&]() { return device.received(source->lastIndex()); }, "the last frame is not received, " + name);
+                device.disconnect();
+                break;
+            }
+            default: {
+                device.disconnect();
+                source->stopSend(args.ssrc);
+                break;
+            }
+        }
+        connect();
+    }
+}
+
 // 发送拉流代理的流时，代理被删除则不发送最后一帧(与主动关闭源流相同)，拉流自行结束则应发送
 // When the stream of a player proxy is sent, the last frame is not sent if the proxy is deleted (the same as closing a source actively), but it
 // should be sent if the pulling ends by itself
@@ -586,7 +923,7 @@ void testProxy(bool deleted) {
     // 源流的rtmp缓存了最后一帧，因此代理收到的最后一帧是倒数第二帧，它仍在发送者的缓存中
     // The last frame is cached by the rtmp of the source, so the last one that the proxy receives is the second to last one, which is still in the
     // cache of the sender
-    auto last_index = source->lastIndex() - 1;
+    auto last_index = source->lastIndex(1);
     waitFor([&]() { return receiver.received(last_index - 1); }, "the stream is not received, " + name);
 
     if (!deleted) {
@@ -614,7 +951,7 @@ void testProxy(bool deleted) {
     // Send another stream after the one of the proxy is closed, and check the previous sending after receiving it
     source->startSend(args);
     source->input(kFrameCount);
-    waitFor([&]() { return receiver.received(source->lastIndex() - 1); }, "the new stream is not received, " + name);
+    waitFor([&]() { return receiver.received(source->lastIndex(1)); }, "the new stream is not received, " + name);
     auto packets = receiver.packets();
     for (auto &packet : packets) {
         if (packet.first == packets.front().first && packet.second >= last_index) {
@@ -628,12 +965,20 @@ void testProxy(bool deleted) {
 
 int main() {
 #if defined(ENABLE_RTPPROXY)
+    // 日志统一由写线程输出，避免多线程同步写日志
+    // The logs are written by a single thread, so that they are not written by several threads at the same time
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     // 避开系统为对外连接分配的随机端口
     // Avoid the random ports that the system allocates for outgoing connections
     mINI::Instance()[RtpProxy::kPortRange] = "20000-30000";
-    // 变更归属线程需要两个线程，默认的个数在单核机器上只有一个
-    // Two threads are needed to change the owning thread, by default there is only one on a machine with a single core
-    EventPollerPool::setPoolSize(2);
+    // 变更归属线程需要两个线程，对讲需要三个，默认的个数在单核机器上只有一个
+    // Two threads are needed to change the owning thread, and three for the voice talk; by default there is only one on a machine with a single core
+    EventPollerPool::setPoolSize(3);
+    // 设备推流时不输出文件，且无需等待其他track
+    // No file is written when the device publishes, and it is not necessary to wait for other tracks
+    mINI::Instance()[Protocol::kEnableHls] = 0;
+    mINI::Instance()[Protocol::kEnableMP4] = 0;
+    mINI::Instance()[General::kWaitAddTrackMS] = 100;
     try {
         for (auto data_type : { SendRtpArgs::kRtpES, SendRtpArgs::kRtpPS, SendRtpArgs::kRtpTS }) {
             for (auto con_type : { SendRtpArgs::kUdpActive, SendRtpArgs::kTcpActive }) {
@@ -649,6 +994,10 @@ int main() {
         for (auto mode : { PauseMode::kStop, PauseMode::kReplace, PauseMode::kPeerClosed, PauseMode::kOwnerChanged, PauseMode::kSourceDestroyed,
                            PauseMode::kPausedByOthers }) {
             testPause(mode);
+        }
+        testFlush();
+        for (auto mode : { RtpServer::NONE, RtpServer::PASSIVE, RtpServer::ACTIVE }) {
+            testTalk(mode);
         }
     } catch (const std::exception &ex) {
         cerr << "test_rtp_sender_last_frame failed: " << ex.what() << endl;

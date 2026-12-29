@@ -222,8 +222,17 @@ void RtpSender::startSend(const MediaSourceEvent &sender, const MediaSourceEvent
             return;
         }
         _socket_rtp = std::move(sock);
-        onConnect();
-        cb(_socket_rtp->get_local_port(), SockException());
+        // 借用收流的socket，只能在其所属线程访问
+        // The socket is borrowed from the receiving, it can only be accessed in its own thread
+        _socket_rtp->getPoller()->async([weak_self, cb]() {
+            auto strong_self = weak_self.lock();
+            if (!strong_self) {
+                return;
+            }
+            strong_self->onConnect();
+            auto local_port = strong_self->_socket_rtp->get_local_port();
+            strong_self->_poller->async([cb, local_port]() { cb(local_port, SockException()); });
+        });
     } else {
         CHECK(0, "invalid con type");
     }
@@ -279,7 +288,6 @@ void RtpSender::onRecvRtcp(RtcpHeader *rtcp) {
 // 连接建立成功事件  [AUTO-TRANSLATED:ac279c86]
 // Connection established successfully event
 void RtpSender::onConnect() {
-    _is_connect = true;
     // 加大发送缓存,防止udp丢包之类的问题  [AUTO-TRANSLATED:6e1cb40a]
     // Increase the send buffer to prevent problems such as UDP packet loss
     SockUtil::setSendBuf(_socket_rtp->rawFD(), 4 * 1024 * 1024);
@@ -334,17 +342,27 @@ void RtpSender::onConnect() {
         std::weak_ptr<RtpSender> weak_self = shared_from_this();
         _socket_rtp->setOnFlush([weak_self]() {
             if (auto strong_self = weak_self.lock()) {
-                auto muxer = strong_self->_muxer.lock();
-                if (muxer) {
-                    strong_self->_source_paused.store(false, std::memory_order_relaxed);
-                    muxer->pause(MediaSource::NullMediaSource(), false);
-                }
+                strong_self->_poller->async([strong_self]() { strong_self->pauseSource(false); });
                 return true;
             }
             return false;
         });
     }
+    // 语音对讲时，本函数在收流socket的线程执行
+    // For the voice talk this function is executed in the thread of the receiving socket
+    auto strong_self = shared_from_this();
+    _poller->async([strong_self]() { strong_self->_is_connect = true; });
     InfoL << "startSend rtp success: " << _socket_rtp->get_peer_ip() << ":" << _socket_rtp->get_peer_port() << ", data_type: " << _args.data_type << ", con_type: " << _args.con_type;
+}
+
+void RtpSender::pauseSource(bool pause) {
+    auto muxer = _muxer.lock();
+    // 不能恢复被其他对象暂停的源流
+    // The source must not be resumed if it is paused by others
+    if (muxer && (pause || _source_paused)) {
+        _source_paused = pause;
+        muxer->pause(MediaSource::NullMediaSource(), pause);
+    }
 }
 
 bool RtpSender::addTrack(const Track::Ptr &track) {
@@ -470,36 +488,37 @@ void RtpSender::onFlushRtpList(shared_ptr<List<Buffer::Ptr>> rtp_list) {
                     } else if (type == SockNum::Sock_TCP) {
                         _socket_rtp->send(std::make_shared<BufferRtp>(std::move(packet), 2), nullptr, 0, ++i == size);
                     } else {
-                        onErr(SockException(Err_other, "dst socket disconnected"));
+                        auto strong_self = shared_from_this();
+                        _poller->async([strong_self]() { strong_self->onErr(SockException(Err_other, "dst socket disconnected")); });
                     }
                     break;
                 }
                 default: CHECK(0);
             }
-            if (_args.enable_origin_recv_limit && _socket_rtp->sockType() == toolkit::SockNum::Sock_TCP && _socket_rtp->isSocketBusy()) {
-                auto muxer = _muxer.lock();
-                if (muxer) {
-                    _source_paused.store(true, std::memory_order_relaxed);
-                    muxer->pause(MediaSource::NullMediaSource(), true);
-                }
-            }
         });
+        if (_args.enable_origin_recv_limit && _socket_rtp->sockType() == toolkit::SockNum::Sock_TCP && _socket_rtp->isSocketBusy()) {
+            auto strong_self = shared_from_this();
+            _poller->async([strong_self]() { strong_self->pauseSource(true); });
+        }
     };
     // 已在socket所属线程时直接发送，不必每次都创建异步任务
     // Send directly if it is already in the thread of the socket, so that no asynchronous task is created each time
-    if (_args.con_type != MediaSourceEvent::SendRtpArgs::kVoiceTalk && !_socket_rtp->getPoller()->isCurrentThread()) {
-        weak_ptr<RtpSender> weak_self = shared_from_this();
-        _socket_rtp->getPoller()->async([weak_self, rtp_list, send_func]() {
-            if (auto strong_self = weak_self.lock()) {
-                send_func(rtp_list);
-            }
-        });
-    } else {
+    if (_socket_rtp->getPoller()->isCurrentThread()) {
         send_func(rtp_list);
+    } else {
+        // 语音对讲在收流socket的线程发送；持有强引用，停止发送后最后一帧仍能发送
+        // The voice talk is sent in the thread of the receiving socket; the strong reference makes sure that the last frame is still sent after the stop
+        auto strong_self = shared_from_this();
+        _socket_rtp->getPoller()->async([strong_self, rtp_list, send_func]() { send_func(rtp_list); });
     }
 }
 
 void RtpSender::onErr(const SockException &ex) {
+    if (!_is_connect) {
+        // 已处理过，断开后仍可能有多个包未发送
+        // It has been handled, there may still be several packets to be sent after the disconnection
+        return;
+    }
     _is_connect = false;
     WarnL << "send rtp connection lost: " << ex;
     onClose(ex);
