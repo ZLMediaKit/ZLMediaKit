@@ -391,6 +391,12 @@ void startServer() {
 } // namespace
 
 int main() {
+#if !defined(ENABLE_MP4) || (!defined(ENABLE_HLS) && !defined(ENABLE_RTPPROXY))
+    // 用例需要ts和fmp4协议
+    // The cases need the ts and fmp4 protocols
+    cout << "ts or fmp4 is off, skipped" << endl;
+    return 0;
+#endif
     Logger::Instance().add(make_shared<ConsoleChannel>());
     Logger::Instance().setWriter(make_shared<AsyncLogWriter>());
     mINI::Instance()[General::kFlowThreshold] = 0;
