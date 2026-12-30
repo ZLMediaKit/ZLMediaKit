@@ -532,10 +532,15 @@ public:
             return nullptr;
         }
 
-        // 随机取一个端口，与归还的先后顺序无关；否则绑定失败的端口马上归还，正常的端口要用完才归还，被占用的端口会逐渐聚集在一起
-        // Take a random port regardless of the order in which they are returned. Otherwise the ports in use by other sockets gather in the
-        // pool, because a port is returned at once if binding it fails, but only after the allocation ends if it succeeds
-        std::swap(_port_pool.front(), _port_pool[_rng() % _port_pool.size()]);
+        // 端口归还时放在队列末尾，取的时候从最早归还的四分之一中随机取一个。
+        // 不能从全部端口中随机取：UdpServer关闭会话后的3秒内会丢弃来自同一地址的数据，刚归还的端口马上再使用时，经它转发的数据会被丢弃。
+        // 也不能总是取最早归还的：绑定失败的端口马上归还，正常的端口要用完才归还，被占用的端口会逐渐聚集在一起
+        // A port is returned to the end of the queue, and a random one of the quarter which was returned first is taken.
+        // It must not be a random one of all the ports: UdpServer drops the data from the address of a session for 3 seconds after it is
+        // closed, so the data relayed by a port which was just returned would be dropped if the port were used again at once.
+        // It must not always be the first one either: a port is returned at once if binding it fails, but only after the allocation ends if
+        // it succeeds, so the ports in use by other sockets would gather in the queue
+        std::swap(_port_pool.front(), _port_pool[_rng() % ((_port_pool.size() + 3) / 4)]);
         auto pos = _port_pool.front();
         _port_pool.pop_front();
         _used_ports.emplace(pos);
@@ -616,6 +621,7 @@ private:
                 _port_pool.emplace_back(pos);
             }
         }
+        std::shuffle(_port_pool.begin(), _port_pool.end(), _rng);
 
         InfoL << "now idle port num: " << _port_pool.size();
 
@@ -1060,10 +1066,9 @@ SocketHelper::Ptr IceServer::allocateRelayed(const Pair::Ptr& pair) {
         }
     }
 
-    // 端口池中的端口可能已被其他socket占用(例如系统分配的随机端口)，需更换端口重试；绑定失败的端口在函数返回时才归还，避免又取到同一个
-    // A port of the pool may be in use by another socket, such as a random port allocated by the system, so try another one. The ports
-    // which can not be bound are not returned until this function returns, so that none of them is taken again
-    std::vector<std::shared_ptr<uint16_t>> failed_ports;
+    // 端口池中的端口可能已被其他socket占用(例如系统分配的随机端口)，需更换端口重试；端口归还后放在队列末尾，重试时不会又取到同一个
+    // A port of the pool may be in use by another socket, such as a random port allocated by the system, so try another one. A port is
+    // returned to the end of the queue, so it is not taken again by the next tries
     std::shared_ptr<uint16_t> port;
     SocketHelper::Ptr socket;
     for (int try_count = 0; try_count < 3 && !socket; ++try_count) {
@@ -1074,7 +1079,6 @@ SocketHelper::Ptr IceServer::allocateRelayed(const Pair::Ptr& pair) {
         socket = createRelayedUdpSocket(pair->get_peer_ip(), pair->get_peer_port(), local_ip, *port);
         if (!socket->getSock()->alive()) {
             socket = nullptr;
-            failed_ports.emplace_back(std::move(port));
         }
     }
     if (!socket) {

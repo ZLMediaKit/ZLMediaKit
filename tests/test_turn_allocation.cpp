@@ -8,8 +8,10 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -368,9 +370,9 @@ void testAllocateOccupiedPort() {
         }
     }
     auto pair = makePair(poller, "127.0.0.1", 45000);
-    // 端口是随机取的，多次分配才能保证先遇到被占用的端口。重试时不会又取到试过的端口，所以每次都应成功
-    // A port is taken at random, so allocate many times to meet the occupied ones first. The ports tried are not taken again, so it must
-    // always succeed
+    // 端口的顺序是随机的，多次分配才能保证先遇到被占用的端口。重试时不会又取到试过的端口，所以每次都应成功
+    // The order of the ports is random, so allocate many times to meet the occupied ones first. The ports tried are not taken again, so it
+    // must always succeed
     for (int i = 0; i < 50; ++i) {
         waitSocketClosed();
         auto server = make_shared<TestIceServer>(poller);
@@ -461,9 +463,44 @@ void testChangePortRange() {
     setPortRange(first, end);
 }
 
-// 部分端口被占用时，多轮分配与释放之后，失败的比例不能上升。绑定失败的端口马上归还，如果按归还的顺序分配，它们会聚集在一起
+// 刚归还的端口不能马上再使用，至少要先使用其他四分之三的端口。UdpServer关闭会话后的3秒内会丢弃来自同一地址的数据，包括经该端口转发的数据
+// A port which was just returned must not be used again until three quarters of the other ones are used. UdpServer drops the data from the
+// address of a session for 3 seconds after it is closed, including the data relayed by that port
+void testReusePort() {
+    auto poller = EventPollerPool::Instance().getPoller();
+    auto pair = makePair(poller, "127.0.0.1", 45300);
+    deque<uint16_t> last_ports;
+    for (int i = 0; i < 100; ++i) {
+        waitSocketClosed();
+        auto server = make_shared<TestIceServer>(poller);
+        server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0011"), pair);
+        expect(server->hasAllocation(), "a free relay port should be allocated");
+        auto port = server->relaySocket(pair)->get_local_port();
+        expect(find(last_ports.begin(), last_ports.end(), port) == last_ports.end(), "a relay port should not be used again soon");
+        last_ports.emplace_back(port);
+        if (last_ports.size() > kPortCount * 3 / 4) {
+            last_ports.pop_front();
+        }
+    }
+
+    // 端口池初始化后，第一个端口也是随机的
+    // The first port is random as well after the pool is initialized
+    bool random = false;
+    for (int i = 0; i < 20; ++i) {
+        setPortRange(s_first_port, static_cast<uint16_t>(s_first_port + kPortCount - 1));
+        setPortRange(s_first_port, static_cast<uint16_t>(s_first_port + kPortCount));
+        waitSocketClosed();
+        auto server = make_shared<TestIceServer>(poller);
+        server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0012"), pair);
+        expect(server->hasAllocation(), "a free relay port should be allocated");
+        random = random || server->relaySocket(pair)->get_local_port() > s_first_port + kPortCount / 4;
+    }
+    expect(random, "the order of the relay ports should be random");
+}
+
+// 部分端口被占用时，多轮分配与释放之后，失败的比例不能上升。绑定失败的端口马上归还，如果严格按归还的顺序分配，它们会聚集在一起
 // If some of the ports are occupied, the rate of failure must not rise after rounds of allocating and releasing. A port is returned at once
-// if binding it fails, so the occupied ones would gather if the ports were allocated in the order in which they are returned
+// if binding it fails, so the occupied ones would gather if the ports were allocated strictly in the order in which they are returned
 void testFailureRateWithOccupiedPorts() {
     waitSocketClosed();
     auto poller = EventPollerPool::Instance().getPoller();
@@ -488,8 +525,9 @@ void testFailureRateWithOccupiedPorts() {
         allocations.clear();
         waitSocketClosed();
     }
-    // 随机分配时平均为6.5%(模拟100万次，最高12.0%)，按归还的顺序分配时为20%
-    // It is 6.5% on average if the ports are allocated at random (12.0% at most in 1000000 simulations), and 20% in the order of returning
+    // 平均为7%(模拟100万次，最高10.6%)，与完全随机分配时相同；严格按归还的顺序分配时为20%
+    // It is 7% on average (10.6% at most in 1000000 simulations), the same as if the ports are allocated at random, and 20% strictly in the
+    // order of returning
     expect(failed < 500 * 15 / 100, "too many failures with some ports occupied: " + to_string(failed) + "/500");
 }
 } // namespace
@@ -512,6 +550,7 @@ int main() {
         testAllocateCapacityFailure();
         testAllocateInvalidLocalIp();
         testAllocateOccupiedPort();
+        testReusePort();
         testFailureRateWithOccupiedPorts();
         cout << "test_turn_allocation passed" << endl;
         return 0;
