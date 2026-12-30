@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cerrno>
 #include <csignal>
+#include <cstring>
 #include <stdexcept>
 #include "Process.h"
 #include "Util/File.h"
@@ -142,12 +143,16 @@ void Process::run(const string &cmd, string log_file) {
     // Redirect shell logs to file.
     auto fp = File::create_file(log_file, "ab");
     if (!fp) {
-        fprintf(stderr, "open log file %s failed:%d(%s)\r\n", log_file.data(), get_uv_error(), get_uv_errmsg());
+        // 打开文件失败的原因在errno中，get_uv_errmsg在windows下取的是GetLastError，可能是之前残留的错误
+        // The reason why a file can not be opened is in errno. get_uv_errmsg uses GetLastError on Windows, which may be an older error
+        int open_err = errno;
+        fprintf(stderr, "open log file %s failed:%d(%s)\r\n", log_file.data(), open_err, strerror(open_err));
         // 不记录日志，但仍然启动子进程
         // Do not write a log, but still start the child process
         fp = File::create_file("NUL", "ab");
         if (!fp) {
-            throw std::runtime_error(StrPrinter << "open log file failed, cmd: " << cmd << ",err:" << get_uv_errmsg());
+            open_err = errno;
+            throw std::runtime_error(StrPrinter << "open log file failed, cmd: " << cmd << ",err:" << strerror(open_err));
         }
     } else {
         auto log_fd = (HANDLE)(_get_osfhandle(_fileno(fp)));
