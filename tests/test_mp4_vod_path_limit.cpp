@@ -182,6 +182,8 @@ void test(const string &work_dir) {
     expect(!openDemuxerDuration("../outside", record_root), "direct demuxer parent directory must not clamp to root");
     expect(!openDemuxerDuration(".", record_root), "direct demuxer dot directory must not scan entire root");
     expect(!openDemuxerDuration("live/a.mp4;sub/../live", record_root), "direct demuxer parent segment collapsing semicolon must be rejected");
+    expect(!openDemuxerDuration("sub/../live/a.mp4", record_root), "direct demuxer parent segment inside root must be rejected");
+    expect(!openDemuxerDuration(string("live/a.mp4\0x", 12), record_root), "direct demuxer NUL must be rejected");
     expect(!openDemuxerDuration(file_a + ";..\\..\\outside\\c.mp4", record_root), "direct demuxer backslash traversal must be rejected");
     expect(!openDemuxerDuration(file_a + ";" + record_root + "/../other/c.mp4", record_root), "direct demuxer normalized escape must be rejected");
 
