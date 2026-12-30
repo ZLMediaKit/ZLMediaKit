@@ -13,6 +13,7 @@
 // 1. 重置track或停止发送时不发送缓存的最后一帧，否则会插入到以相同ssrc发送的其他源流中间。
 // 2. 限制源流接收时，停止发送后必须恢复被发送者暂停的源流；但不能恢复被其他对象暂停的源流。
 // 3. 语音对讲借用收流的socket：只能在其所属线程访问，不能占用其回调，也不支持限制源流接收；停止发送、收流断开与重连均正常。
+// 4. 在其他线程读完文件并销毁源流时，发送者仍须发送最后一帧。
 // Regression test for stopping the rtp sending and for the voice talk:
 // 1. The last frame in the cache is not sent when the tracks are reset or the sending is stopped, otherwise it is inserted into another source sent
 //    with the same ssrc.
@@ -20,6 +21,7 @@
 //    resumed if it is paused by others.
 // 3. The voice talk borrows the receiving socket: it can only be accessed in its own thread, its callbacks must not be occupied, and limiting the
 //    receiving of the source is not supported. Stopping, disconnecting and reconnecting the receiving all work.
+// 4. The sender must still send the last frame if the file is read to the end and the source is destroyed in another thread.
 
 #include <atomic>
 #include <chrono>
@@ -477,6 +479,42 @@ void testPause(PauseMode mode) {
     }
 }
 
+// 归属线程变更后读完文件并立即销毁源流，此时发送者的线程繁忙，尚未收到最后一帧
+// After the owning thread has changed, the file is read to the end and the source is destroyed at once, while the thread of the sender is busy and has not received
+// the last frame yet
+void testFinishInOtherThread() {
+    auto source = std::make_shared<LiveSource>();
+    source->start();
+    auto sender_poller = source->poller();
+    auto poller = getOtherPoller(sender_poller);
+
+    atomic<int> last_byte { -1 };
+    auto receiver = Socket::createSocket(poller);
+    if (!receiver->bindUdpSock(0, "127.0.0.1", false)) {
+        throw runtime_error("bind udp port failed");
+    }
+    receiver->setOnRead([&](Buffer::Ptr &buf, struct sockaddr *, int) { last_byte = (uint8_t)buf->data()[buf->size() - 1]; });
+    std::shared_ptr<void> closer(nullptr, [&](void *) { poller->sync([&]() { receiver = nullptr; }); });
+
+    SendRtpArgs args;
+    args.con_type = SendRtpArgs::kUdpActive;
+    args.ssrc = "1";
+    args.dst_url = "127.0.0.1";
+    args.dst_port = receiver->get_local_port();
+    source->startSend(args);
+    source->input(kFrameCount);
+
+    promise<void> unblock;
+    auto unblocked = unblock.get_future().share();
+    sender_poller->async([unblocked]() { unblocked.wait(); });
+    source->setPoller(poller);
+    source->finish();
+    auto last = source->lastIndex();
+    source = nullptr;
+    unblock.set_value();
+    waitFor([&]() { return last_byte == last; }, "the last frame is not received after the source is destroyed in another thread");
+}
+
 // 模拟推流设备，并通过同一连接接收对讲
 // A device that publishes a stream and receives the voice talk by the same connection
 class Device {
@@ -859,6 +897,7 @@ int main() {
         for (auto mode : { PauseMode::kStop, PauseMode::kOwnerChanged, PauseMode::kSourceDestroyed, PauseMode::kPausedByOthers }) {
             testPause(mode);
         }
+        testFinishInOtherThread();
         testTalk(false);
         testTalk(true);
     } catch (const std::exception &ex) {
