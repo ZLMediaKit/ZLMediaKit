@@ -131,7 +131,10 @@ public:
         if (_muxer) {
             // _muxer对象不能处理的事件再给listener处理  [AUTO-TRANSLATED:47858305]
             // _muxer object cannot handle the event, then give it to the listener
-            _muxer->setMediaListener(listener);
+            // 只替换_muxer的监听者。各协议的监听者始终是_muxer，创建时已设置；此时旧的归属线程可能正在关流并清空它们，因此不能访问
+            // Only replace the listener of _muxer. The listener of each protocol is always _muxer, which is set when it is created. They can not be
+            // accessed here, because the previous owner thread may be closing the stream and clearing them
+            _muxer->setDelegate(listener);
         } else {
             // 未创建_muxer对象，事件全部给listener处理  [AUTO-TRANSLATED:eec04bc3]
             // The _muxer object is not created, all events are given to the listener

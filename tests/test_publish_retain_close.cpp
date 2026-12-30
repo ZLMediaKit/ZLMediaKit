@@ -317,6 +317,39 @@ void testCloseAndPublish(const string &schema) {
     waitFor([&]() { return sourceCount(stream) == schemas().size(); }, "not all protocols are registered after publishing again");
 }
 
+// 新的推流端接管时只替换复用器的监听者，不能访问各协议的输出，因为之前的归属线程可能正在关流并清空它们
+// Only the listener of the muxer is replaced when a new publisher takes over. The outputs of the protocols must not be accessed, because the
+// previous owner thread may be closing the stream and clearing them
+void testTakeOverListener(const string &schema) {
+    auto stream = "take_over_listener_" + schema;
+    Publisher first(schema, stream);
+    first.drop(stream);
+    vector<pair<MediaSource::Ptr, shared_ptr<MediaSourceEventInterceptor>>> outputs;
+    for (auto &output_schema : schemas()) {
+        if (output_schema != schema) {
+            auto src = findSource(output_schema, stream);
+            auto listener = make_shared<MediaSourceEventInterceptor>();
+            listener->setDelegate(src->getListener());
+            src->setListener(listener);
+            outputs.emplace_back(src, listener);
+        }
+    }
+    Publisher second;
+    second.publish(schema, stream, 1);
+    waitFor([&]() { return second.replied(); }, "no reply of publishing again");
+    auto src = findSource(schema, stream);
+    expect(!second.refused() && src->getOwnerPoller() == s_other_poller, "the stream is not taken over");
+    for (auto &pr : outputs) {
+        expect(pr.first->getListener().lock() == pr.second, "the listener of an output is replaced: " + pr.first->getSchema());
+    }
+    // 不持有它们，关流后才能注销
+    // Do not hold them, so that they are unregistered after closing
+    outputs.clear();
+    src = nullptr;
+    expect(closeStream(schema, stream), "close failed");
+    waitUnregistered(stream);
+}
+
 // 新的推流端已取得所有权，但尚未设置事件监听器时关流，不能只清空协议输出
 // The outputs should not be cleared alone if the stream is closed when a new publisher has got the ownership but not set the listener yet
 void testCloseWhenTakingOver(const string &schema) {
@@ -494,6 +527,7 @@ int main() {
         run(schema + " close retained", [&]() { testCloseRetained(schema); });
         run(schema + " continue and close", [&]() { testContinue(schema); });
         run(schema + " close and publish", [&]() { testCloseAndPublish(schema); });
+        run(schema + " listener when taking over", [&]() { testTakeOverListener(schema); });
         run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });
         run(schema + " close before listening", [&]() { testCloseBeforeListening(schema); });
         run(schema + " close when disconnecting", [&]() { testCloseWhenDisconnecting(schema); });
