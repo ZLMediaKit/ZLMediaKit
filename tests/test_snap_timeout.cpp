@@ -262,6 +262,7 @@ static void runTests() {
 // The headers are in the same order as in Process.cpp
 #include "../server/ShellParser.h"
 #include <io.h>
+#include <vector>
 #include <windows.h>
 #include "Util/File.h"
 #include "Util/util.h"
@@ -336,6 +337,28 @@ static void runTests() {
     }
     EXPECT(err.find("none.exe") != string::npos);
     EXPECT(!process.wait(true) && process.exit_code() == -1);
+
+    // 无法再打开任何文件时也抛出异常，而不是使用空的文件指针
+    // An exception is also thrown if no more files can be opened, instead of using a null file pointer
+    vector<FILE *> files;
+    while (files.size() < 10000) {
+        auto fp = File::create_file("NUL", "rb");
+        if (!fp) {
+            break;
+        }
+        files.emplace_back(fp);
+    }
+    err.clear();
+    try {
+        process.run(cmd, dir + "ffmpeg.log");
+    } catch (std::exception &ex) {
+        err = ex.what();
+    }
+    for (auto fp : files) {
+        fclose(fp);
+    }
+    EXPECT(files.size() < 10000);
+    EXPECT(err.find("open log file failed") != string::npos);
 
     // 子进程无法恢复运行时不能一直挂起
     // The child process must not stay suspended if it can not be resumed
