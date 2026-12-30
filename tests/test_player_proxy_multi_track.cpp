@@ -12,9 +12,11 @@
 // Regression tests for multiple tracks in the player proxy (only the local network is used, no external network connection)
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <map>
 #include <stdexcept>
@@ -730,16 +732,14 @@ void testSendRtp(const EventPoller::Ptr &poller) {
         args.ssrc = to_string(socks.size());
         args.dst_url = "127.0.0.1";
         args.dst_port = sock->get_local_port();
-        semaphore sem;
-        string err;
+        auto result = std::make_shared<promise<SockException>>();
         poller->sync([&]() {
-            MediaSource::find(DEFAULT_VHOST, "live", "es")->startSendRtp(args, [&](uint16_t, const SockException &ex) {
-                err = ex ? ex.what() : "";
-                sem.post();
-            });
+            MediaSource::find(DEFAULT_VHOST, "live", "es")->startSendRtp(args, [result](uint16_t, const SockException &ex) { result->set_value(ex); });
         });
-        sem.wait();
-        expect(err.empty(), "start sending rtp failed: " + err);
+        auto started = result->get_future();
+        expect(started.wait_for(chrono::seconds(10)) == future_status::ready, "timeout: start sending rtp");
+        auto ex = started.get();
+        expect(!ex, string("start sending rtp failed: ") + ex.what());
         return received;
     };
     auto es = start(MediaSourceEvent::SendRtpArgs::kRtpES);
