@@ -293,6 +293,12 @@ void testVideo(const string &path) {
     auto poller = findSource(tuple)->getOwnerPoller();
     poller->sync([]() {});
     waitFor([&]() { return es->last_frame == read_frame - 2; }, "wrong frames are read or sent in the middle of the file");
+    // 提前发送的帧可能稍后才收到，因此再检查一次
+    // A frame sent in advance may only be received a little later, so check it again
+    this_thread::sleep_for(chrono::milliseconds(100));
+    if (es->last_frame != read_frame - 2) {
+        throw runtime_error("the cached frame is sent in advance in the middle of the file");
+    }
     poller->sync([&]() { event.pause(MediaSource::NullMediaSource(), false); });
 
     for (auto &receiver : { es, ps, ts }) {
