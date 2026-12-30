@@ -686,12 +686,20 @@ void testPacedSenderResetWhileOutputting(const Writer::Ptr &writer, bool by_time
     auto device = createDevice(string("reset_while_outputting") + (by_timer ? "_timer" : ""), 10);
     device->setMediaListener(make_shared<OwnerListener>(s_pollers[0]));
     vector<Track::Ptr> tracks;
+    // 由定时器引起时，本次触发结束后收到的帧数
+    // The number of frames that are received once the timer that caused it returns
+    atomic<int> count { 5 };
     s_pollers[0]->sync([&]() {
         inputAudios(device, 100000, 5);
         // 重置时轨道可能正在输入，因此先持有它
         // A track may be inputting when it is reset, so hold it first
         tracks = device->MultiMediaSourceMuxer::getTracks(false);
-        writer->_on_input = [&]() { resetTracks(device, writer, 1000000, 5); };
+        writer->_on_input = [&]() {
+            resetTracks(device, writer, 1000000, 5);
+            if (by_timer) {
+                s_pollers[0]->async([&]() { count = writer->_count.load(); }, false);
+            }
+        };
         if (!by_timer) {
             inputAudios(device, 20, 1);
         }
@@ -701,6 +709,7 @@ void testPacedSenderResetWhileOutputting(const Writer::Ptr &writer, bool by_time
     bool finished = waitFor([&]() { return writer->_count >= 10; });
     this_thread::sleep_for(chrono::milliseconds(50));
     expect(!writer->_previous, "a previous frame is output after the tracks are reset");
+    expect(count == 5, "a new frame is output by the timer that was triggered for the previous tracks");
     expect(finished && writer->_count == 10, "the frames are not output");
 }
 

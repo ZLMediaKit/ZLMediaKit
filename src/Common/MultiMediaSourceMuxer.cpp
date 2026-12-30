@@ -172,7 +172,11 @@ private:
 
         // Consume frames whose dts ≤ virtual position
         while (!_cache.empty() && _cache.begin()->first <= _virtual_pos) {
-            outputFront();
+            if (!outputFront()) {
+                // 输出时轨道已重置，之后的帧属于新的轨道，由下一次触发输出
+                // The tracks are reset during the output. The frames after that belong to the new ones, and are output when it is triggered next time
+                return;
+            }
         }
 
         // Safety flush when buffer grows too deep
@@ -182,22 +186,24 @@ private:
         }
     }
 
-    void outputFront() {
+    // 如果输出时已重置，返回false
+    // Returns false if it is reset during the output
+    bool outputFront() {
         // 先移除再输出：输出时可能重置，之前的迭代器会失效；输出抛异常时也只丢弃这一帧，而不是一直重试
         // Remove it before the output. It may be reset during the output, and the previous iterator is invalid then. If the output throws an exception,
         // only this frame is dropped, instead of being tried again and again
         auto frame = std::move(_cache.begin()->second);
         _cache.erase(_cache.begin());
+        auto reset_count = _reset_count;
         _cb(frame);
+        return reset_count == _reset_count;
     }
 
     // 如果输出时已重置，返回false，此时dts属于之前的轨道
     // Returns false if it is reset during the output, the dts belongs to the previous tracks then
     bool flushCache(uint64_t dts) {
-        auto reset_count = _reset_count;
         while (!_cache.empty()) {
-            outputFront();
-            if (reset_count != _reset_count) {
+            if (!outputFront()) {
                 return false;
             }
         }
