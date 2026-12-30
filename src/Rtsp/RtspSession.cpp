@@ -8,6 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <iomanip>
 #include "Common/config.h"
@@ -915,6 +916,11 @@ void RtspSession::handleReq_Play(const Parser &parser) {
     // Other requests may be received before PLAY is replied, so set CSeq now; _cseq can not be changed when replying, because other requests
     // may not be replied yet
     res_header.emplace("CSeq", StrPrinter << _cseq);
+    // 同理，回复的是收到PLAY时的track和时长
+    // For the same reason, the tracks and the duration in the response are those at the time PLAY is received
+    auto sdp_track = _sdp_track;
+    auto play_tracks = inited_tracks;
+    auto duration = _duration;
     std::vector<RtspMediaSource::RingDataType> send_rtp_cache;
     _on_send_rtp = [=](const RtspMediaSource::RingDataType &pack, bool is_key) mutable {
         if (!use_gop) {
@@ -929,7 +935,8 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         send_rtp_cache.emplace_back(pack);
         pack->for_each([&](const RtpPacket::Ptr &rtp) mutable {
             if (inited_tracks.count(rtp->type)) {
-                auto &rtp_info = _rtp_info[getTrackIndexByTrackType(rtp->type)];
+                auto it = std::find_if(sdp_track.begin(), sdp_track.end(), [&](const SdpTrack::Ptr &track) { return track->_type == rtp->type; });
+                auto &rtp_info = _rtp_info[it - sdp_track.begin()];
                 rtp_info.ssrc = rtp->getSSRC();
                 rtp_info.seq = rtp->getSeq();
                 rtp_info.time_stamp = rtp->getStamp();
@@ -947,9 +954,9 @@ void RtspSession::handleReq_Play(const Parser &parser) {
 
         _StrPrinter rtp_info;
         int index = 0;
-        for (auto &track : _sdp_track) {
+        for (auto &track : sdp_track) {
             auto &rtp_track = _rtp_info[index++];
-            if (track->_inited) {
+            if (play_tracks.count(track->_type)) {
                 rtp_info << "url=" << track->getControlUrl(_content_base) << ";"
                          << "seq=" << rtp_track.seq << ";"
                          << "rtptime=" << rtp_track.time_stamp << ",";
@@ -959,7 +966,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         rtp_info.pop_back();
         res_header.emplace("RTP-Info", rtp_info);
 
-        if (_duration > 0.1) {
+        if (duration > 0.1) {
             // vlc在播放rtsp点播时，range设置异常(还是直播样式)，我们返回正确的时长
             auto time_stamp_ms = UINT64_MAX;
             for (auto &info : _rtp_info) {
@@ -968,7 +975,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
                 }
             }
             // 点播
-            res_header.emplace("Range", StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << time_stamp_ms / 1000.0f << '-' << _duration);
+            res_header.emplace("Range", StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << time_stamp_ms / 1000.0f << '-' << duration);
         } else {
             // 直播
             res_header.emplace("Range", "npt=0.00-");

@@ -100,9 +100,7 @@ public:
         , _audio(2, 1400, 8000, 8, 2, 1) {
         _poller->sync([&]() {
             _src = make_shared<RtspMediaSource>(MediaTuple(DEFAULT_VHOST, "live", stream));
-            _src->setSdp("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n" + range
-                         + "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:video\r\n"
-                           "m=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000/1\r\na=control:audio\r\n");
+            setSdp(range, true);
         });
     }
     ~Source() override {
@@ -110,6 +108,14 @@ public:
     }
 
     void setListener(const shared_ptr<MediaSourceEvent> &listener) { _src->setListener(listener); }
+
+    void setSdp(const string &range, bool have_video) {
+        _poller->sync([&]() {
+            _src->setSdp("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n" + range
+                         + (have_video ? "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:video\r\n" : "")
+                         + "m=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000/1\r\na=control:audio\r\n");
+        });
+    }
 
     // 每个track写入一个rtp
     // Writes a rtp packet of each track
@@ -306,6 +312,44 @@ int main() {
         cseq = play(*client, url, session, *src);
         src->write(5040, false);
         check(client->wait(cseq), "url=" + url + "/video;seq=2;rtptime=453600,url=" + url + "/audio;seq=2;rtptime=40320", "npt=5.04-10.00");
+    });
+
+    // 等待下一个rtp期间收到DESCRIBE，PLAY的回复仍是该请求的track和时长，即使源的sdp已改变
+    // DESCRIBE is received while waiting for the next rtp packet, PLAY is still replied with the tracks and the duration of its own request,
+    // even if the sdp of the source is changed
+    for (bool changed : { false, true }) {
+        run(changed ? "describe_changed" : "describe", [&](const string &url) {
+            auto src = make_shared<Source>(poller, url.substr(base.size()), "a=range:npt=0-10\r\n");
+            poller->sync([&]() { src->setListener(src); });
+            src->write(1000, true);
+            string session;
+            auto client = setup(poller, server->getPort(), url, { "video", "audio" }, session);
+            auto cseq = play(*client, url, session + "Range: npt=5.00-\r\n", *src);
+            if (changed) {
+                src->setSdp("", false);
+            }
+            expect(field(client->request("DESCRIBE", url), "Content-Type") == "application/sdp", "unexpected response of DESCRIBE");
+            expect(client->response(cseq).empty(), "replied before the next rtp packet");
+            src->write(5000, true);
+            check(client->wait(cseq), "url=" + url + "/video;seq=1;rtptime=450000,url=" + url + "/audio;seq=1;rtptime=40000", "npt=5.00-10.00");
+        });
+    }
+
+    // 等待跳转后的关键帧期间SETUP其他track，PLAY的回复不包含该track
+    // Another track is set up while waiting for the key frame after seeking, it is not in the response of PLAY
+    run("setup", [&](const string &url) {
+        auto src = make_shared<Source>(poller, "setup", "a=range:npt=0-10\r\n");
+        poller->sync([&]() { src->setListener(src); });
+        src->write(1000, true);
+        const string transport = "RTP/AVP/TCP;unicast;interleaved=0-1";
+        string session;
+        auto client = setup(poller, server->getPort(), url, { "video" }, session, transport);
+        auto cseq = play(*client, url, session + "Range: npt=5.00-\r\n", *src, 1);
+        auto response = client->request("SETUP", url + "/audio", session + "Transport: " + transport + "\r\n");
+        expect(start_with(response, "RTSP/1.0 200"), "SETUP failed");
+        src->write(5000, true);
+        auto rtp_info = field(client->wait(cseq), "RTP-Info");
+        expect(rtp_info == "url=" + url + "/video;seq=1;rtptime=450000", "unexpected RTP-Info: " + rtp_info);
     });
 
     // 流注销时，会话只关闭一次，不管是否已经回复PLAY
