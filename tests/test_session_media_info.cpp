@@ -726,19 +726,35 @@ void testRtmpPlayOthers(const EventPoller::Ptr &poller) {
         server.reports.check("play live/play_a");
     });
 
-    // play2重新播放正在播放的流，而不是最近请求的流
-    // play2 plays the stream being played again, instead of the latest requested one
-    runCase("rtmp play2, another stream is waiting for the authentication", [&]() {
+    // play2重新播放最近请求播放的流，包括其参数
+    // play2 plays the latest stream requested to be played again, including its params
+    runCase("rtmp play2", [&]() {
+        Server server(poller);
+        auto client = RawRtmpClient::create(poller, server.port());
+        client->sendStream("play", 10, "play_a?token=1");
+        for (int id = 10; id <= 11; ++id) {
+            expect(server.events.wait("play_a").params == "token=1", "no params");
+            server.events.finish("play_a");
+            client->checkStatus(id, "NetStream.Play.Start", "play_a");
+            if (id == 10) {
+                client->sendStream("play2", 11, "");
+            }
+        }
+        client = nullptr;
+        server.reports.check("play live/play_a");
+    });
+
+    runCase("rtmp play2, another stream is not found", [&]() {
         Server server(poller);
         auto client = RawRtmpClient::create(poller, server.port());
         play(server, client, 10, "play_a");
         server.events.finish("play_a");
         client->checkStatus(10, "NetStream.Play.Start", "play_a");
-        play(server, client, 11, "play_b");
+        play(server, client, 11, "absent");
+        server.events.finish("absent");
+        server.events.wait("not found:absent");
         client->sendStream("play2", 12, "");
-        server.events.wait("play_a");
-        server.events.finish("play_a");
-        client->checkStatus(12, "NetStream.Play.Start", "play_a");
+        server.events.wait("absent");
         client = nullptr;
         server.reports.check("play live/play_a");
     });
@@ -816,6 +832,53 @@ void testRtmpPublishOthers(const EventPoller::Ptr &poller) {
             }
             client = nullptr;
             server.reports.check("publish live/push_a");
+        });
+    }
+
+    // 同时在推流时，play2也是重新播放最近请求播放的流，而不是推流的流
+    // play2 also plays the latest stream requested to be played again if it is also publishing, instead of the published stream
+    for (string first : { "play", "publish" }) {
+        for (string error : { "", "refused" }) {
+            runCase("rtmp play2, publishing at the same time, start with " + first + ", " + error, [&]() {
+                Server server(poller);
+                auto client = RawRtmpClient::create(poller, server.port());
+                for (int id = 10; id <= 11; ++id) {
+                    if ((first == "play") == (id == 10)) {
+                        client->sendStream("play", id, "play_b?token=1");
+                        server.events.wait("play_b");
+                        server.events.finish("play_b");
+                        client->checkStatus(id, "NetStream.Play.Start", "play_b");
+                    } else {
+                        publish(server, client, id, "push_a");
+                        server.events.finish("push_a");
+                        client->checkStatus(id, "NetStream.Publish.Start");
+                    }
+                }
+                client->sendStream("play2", 12, "");
+                expect(server.events.wait("play_b").params == "token=1", "no params");
+                server.events.finish("play_b", error);
+                client->checkStatus(12, error.empty() ? "NetStream.Play.Start" : "NetStream.Play.BadAuth", "play_b");
+                client = nullptr;
+                server.reports.check("publish live/push_a");
+            });
+        }
+    }
+
+    // 没有请求过播放时，play2使用最近请求的流
+    // play2 uses the latest requested stream if no stream was requested to be played
+    for (string stream : { "", "push_a" }) {
+        runCase("rtmp play2, nothing was played, publish " + stream, [&]() {
+            Server server(poller);
+            auto client = RawRtmpClient::create(poller, server.port());
+            if (!stream.empty()) {
+                publish(server, client, 10, stream);
+                server.events.finish(stream);
+                client->checkStatus(10, "NetStream.Publish.Start");
+            }
+            client->sendStream("play2", 11, "");
+            expect(server.events.wait(stream).app == "live", "unexpected app");
+            client = nullptr;
+            server.reports.check((stream.empty() ? "play live/" : "publish live/") + stream);
         });
     }
 

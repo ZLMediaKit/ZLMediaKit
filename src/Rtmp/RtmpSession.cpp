@@ -425,7 +425,10 @@ void RtmpSession::doPlay(const MediaInfo &media_info){
 }
 
 void RtmpSession::onCmd_play2(AMFDecoder &dec) {
-    doPlay(_media_info);
+    // 重新播放最近请求播放的流，同时在推流时_media_info是推流的流；还没有请求过播放时，与之前一样使用_media_info
+    // Play the latest stream requested to be played again, _media_info is the published stream if it is also publishing; _media_info is
+    // still used if no stream was requested to be played
+    doPlay(_play_info.full_url.empty() ? _media_info : _play_info);
 }
 
 string RtmpSession::getStreamId(const string &str) const {
@@ -466,9 +469,9 @@ string RtmpSession::getStreamId(const string &str) const {
 
 void RtmpSession::onCmd_play(AMFDecoder &dec) {
     dec.load<AMFValue>(); /* NULL */
-    auto media_info = makeMediaInfo(dec.load<std::string>());
-    updateMediaInfo(media_info);
-    doPlay(media_info);
+    _play_info = makeMediaInfo(dec.load<std::string>());
+    updateMediaInfo(_play_info);
+    doPlay(_play_info);
 }
 
 void RtmpSession::onCmd_pause(AMFDecoder &dec) {
