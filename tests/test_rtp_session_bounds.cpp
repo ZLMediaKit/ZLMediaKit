@@ -282,7 +282,7 @@ void testSearchInterleaved() {
         expect(ret.found && ret.interleaved && ret.offset == 0, "it should recover at '$' at the beginning of the buffer");
         // 数据不够时，保留'$'和通道号
         // Keep '$' and the channel if there is not enough data
-        for (size_t end : { first + 4 + 12, second + 4 + 12, third_header_end - 1 }) {
+        for (size_t end : { first + 4 + 12, second - private_header + 14, second + 4 + 12, third_header_end - 1 }) {
             ret = search(buf, 0, end);
             expect(!ret.found && ret.offset == (ssize_t)first, "it should keep '$' of the first packet");
         }
@@ -510,7 +510,9 @@ void testRecoverLikeInterleaved(size_t rtp_size, char payload) {
     for (int i = 0; i < 3; ++i) {
         auto rtp = makeRtp(seq++, false).substr(0, 12);
         rtp.resize(rtp_size, payload);
-        session->feed(makeFrame(kTwoBytes, rtp, false));
+        // 包之间的私有数据也一样
+        // The same applies to the private data between the packets
+        session->feed(makeFrame(kTwoBytes, rtp, false) + makeFrame(kTwoBytes, string(300, payload), false));
         expected.emplace_back(rtp);
     }
     expect(session->received == expected, "packets with the 2-byte header should be received after recovery, size=" + to_string(rtp_size));
@@ -578,13 +580,34 @@ void testRecoverFirstPacket(Framing framing, bool has_process, bool known_ssrc, 
     expect(session->received == expected, name + ": all packets with an intact header should be received, received: " + to_string(session->received.size()));
 }
 
+// rtp之间夹杂的帧，内容有rtp头时，ssrc与流不同
+// A frame between the rtp packets; if it has an rtp header, its ssrc is not the one of the stream
+string makeOther(char type) {
+    auto rtp = makeRtp(0, false).substr(0, 28);
+    rtp[11] = 0;
+    switch (type) {
+        case 'o': rtp[1] = 97; return rtp;                    // 其他ssrc的rtp / rtp with another ssrc
+        case 's': rtp[1] = (char)200; return rtp;             // rtcp
+        case 'r': rtp[1] = (char)201; return rtp.substr(0, 8); // 最短的rtcp，即没有报告块的rr / the shortest rtcp, an rr without any report block
+        case 'p': return string(98, 'p') + "$p";              // 私有数据，它的末尾像4字节rtp头的'$'和通道号 / private data, its end looks like '$' and the channel of the 4-byte header
+        case 'h': return string(256, 'p');                    // 它的长度字段像ehome私有头 / its length field looks like the ehome private header
+        case 'd': return string(('$' << 8) + 100, 'p');       // 它的长度字段像'$' / its length field looks like '$'
+        case 'v': return makeOther('d').replace(2, 1, "\x80"); // 同上，且之后像rtp / same as above, and it looks like rtp after that
+        case '1': return string(1, 'p');
+        default: return string();                             // 空帧 / an empty frame
+    }
+}
+
 // 首包的包头完好但末尾被截断：其长度之后可能恰好落在后面某个包上，不得因此误判包头格式。之后的包必须全部收到
 // The header of the first packet is intact, but its end is cut off: its length may happen to end before one of the later packets, and the header format must not be
 // misjudged from this. All packets after it must be received
 // at_once: 之后的包一次到达，且负载的每个字节都像rtp头的首字节，误判的包头格式会一直找到更多的"包"
 // at_once: the packets after it arrive all at once, and each byte of the payload looks like the first byte of an rtp header, so a misjudged header format would find
 // more and more "packets"
-void testRecoverTruncated(Framing framing, bool known_ssrc, bool at_once) {
+// other: 每个包之后夹杂的帧，0则没有
+// other: the frame after each packet, there is none if it is 0
+void testRecoverTruncated(Framing framing, bool known_ssrc, bool at_once, char other = 0) {
+    auto other_frame = other ? makeFrame(framing, makeOther(other), false) : string();
     for (size_t cut = 1;; ++cut) {
         auto session = make_shared<RecoverySession>(true, known_ssrc ? kRecoverySSRC : 0);
         session->feed(makeDamagedFrame(framing, 0, true));
@@ -592,7 +615,12 @@ void testRecoverTruncated(Framing framing, bool known_ssrc, bool at_once) {
         if (cut >= frame.size()) {
             return;
         }
-        auto data = frame.substr(0, frame.size() - cut);
+        if (cut == other_frame.size()) {
+            // 缺少的部分恰好由其后的帧补上，因此不会错位
+            // The missing part is exactly filled by the frame after it, so the context is not lost
+            continue;
+        }
+        auto data = frame.substr(0, frame.size() - cut) + other_frame;
         vector<string> expected;
         for (uint16_t seq = 2; seq < (at_once ? 40 : 12); ++seq) {
             if (!at_once) {
@@ -604,28 +632,11 @@ void testRecoverTruncated(Framing framing, bool known_ssrc, bool at_once) {
                 fill(rtp.begin() + 12, rtp.end(), (char)0x80);
             }
             expected.emplace_back(rtp);
-            data += makeFrame(framing, rtp, false);
+            data += makeFrame(framing, rtp, false) + other_frame;
         }
         session->feed(data);
-        expect(session->received == expected, "framing=" + to_string(framing) + " known_ssrc=" + to_string(known_ssrc) + " at_once=" + to_string(at_once) + " cut=" + to_string(cut)
-                   + ": all packets after the one cut off should be received, received: " + to_string(session->received.size()));
-    }
-}
-
-// rtp之间夹杂的帧，内容有rtp头时，ssrc与流不同
-// A frame between the rtp packets; if it has an rtp header, its ssrc is not the one of the stream
-string makeOther(char type) {
-    auto rtp = makeRtp(0, false).substr(0, 28);
-    rtp[11] = 0;
-    switch (type) {
-        case 'o': rtp[1] = 97; return rtp;                    // 其他ssrc的rtp / rtp with another ssrc
-        case 's': rtp[1] = (char)200; return rtp;             // rtcp
-        case 'r': rtp[1] = (char)201; return rtp.substr(0, 8); // 最短的rtcp，即没有报告块的rr / the shortest rtcp, an rr without any report block
-        case 'p': return string(100, 'p');                    // 私有数据 / private data
-        case 'h': return string(256, 'p');                    // 它的长度字段像ehome私有头 / its length field looks like the ehome private header
-        case 'd': return string(('$' << 8) + 100, 'p');       // 它的长度字段像'$' / its length field looks like '$'
-        case '1': return string(1, 'p');
-        default: return string();                             // 空帧 / an empty frame
+        expect(session->received == expected, "framing=" + to_string(framing) + " known_ssrc=" + to_string(known_ssrc) + " at_once=" + to_string(at_once) + " other=" + string(other ? 1 : 0, other)
+                   + " cut=" + to_string(cut) + ": all packets after the one cut off should be received, received: " + to_string(session->received.size()));
     }
 }
 
@@ -637,8 +648,14 @@ void testRecoverMixed(Framing framing, const string &others, int rtp_count) {
     vector<string> expected;
     for (uint16_t seq = 0; seq < 20; ++seq) {
         expected.emplace_back(makeRtp(seq, false));
+        // 负载恰好以'\r'开头，只有ehome在它之前多一个'\r'
+        // The payload happens to begin with '\r', only ehome has another '\r' before it
+        expected.back()[12] = '\r';
         session->feed(makeFrame(framing, expected.back(), seq == 0));
-        for (auto type : seq % rtp_count == 0 ? others : string()) {
+        // 开头的三帧用于识别ehome，此时'h'会被误认为ehome私有头
+        // The first three frames are used to recognize ehome, 'h' would be taken for the ehome private header then
+        bool insert = seq % rtp_count == 0 && (others != "h" || seq > 2);
+        for (auto type : insert ? others : string()) {
             session->feed(makeFrame(framing, makeOther(type), false));
         }
         if (seq == 5) {
@@ -957,11 +974,14 @@ int main() {
                     testRecoverTruncated(framing, known_ssrc, at_once);
                 }
             }
+            for (char other : { 'p', 'e' }) {
+                testRecoverTruncated(framing, true, true, other);
+            }
             for (size_t residual : { 0, 5 }) {
                 testRecoverDelivery(framing, residual);
             }
             for (int rtp_count : { 1, 2 }) {
-                for (auto others : { "o", "s", "r", "p", "d", "1", "e", "pp", "ee", "pe", "sp", "re", "sr", "oo" }) {
+                for (auto others : { "o", "s", "r", "p", "h", "d", "v", "1", "e", "pp", "ee", "pe", "sp", "re", "sr", "oo" }) {
                     testRecoverMixed(framing, others, rtp_count);
                 }
                 for (bool known_ssrc : { false, true }) {
@@ -993,7 +1013,6 @@ int main() {
                 testRecoverAfterGarbage(framing, known_ssrc);
             }
         }
-        testRecoverMixed(kFourBytes, "h", 1);
         for (size_t rtp_size : { 300, ('$' << 8) + 100 }) {
             for (char payload : { 'A', '$' }) {
                 testRecoverLikeInterleaved(rtp_size, payload);

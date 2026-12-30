@@ -197,9 +197,10 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
         }
         // 长度字段之前的数据：没有，或'$'和通道号，后者之前可能还有ehome私有头
         // The data before the length field: nothing, or '$' and the channel, which may follow the ehome private header
+        const bool has_dollar = pos >= kInterleavedSize && data[pos - kInterleavedSize] == '$';
         for (size_t prefix_size : { (size_t)0, kInterleavedSize, kEhomeHeaderSize + kInterleavedSize }) {
             interleaved = prefix_size != 0;
-            if (interleaved && (pos < kInterleavedSize || data[pos - kInterleavedSize] != '$')) {
+            if (interleaved && !has_dollar) {
                 break;
             }
             // 4字节的rtp头可能是ehome，它的rtp头之后多一个'\r'，不计入rtp的长度
@@ -235,11 +236,14 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
                 // 也可能是rtcp，两者的版本号位置相同
                 // It may be rtcp as well, the version is at the same position in both of them
                 if ((uint8_t)next_rtp[0] >> 6 != RtpPacket::kRtpVersion) {
-                    // 以4字节的rtp头或ehome私有头开头时，说明实际上不是2字节的rtp头。长度的高字节也可能恰好是'$'，因此还要检查4字节的头之后是否为rtp或rtcp
-                    // If it begins with the 4-byte rtp header or the ehome private header, it is not the 2-byte rtp header in fact. The high byte of a length may happen to
-                    // be '$' as well, so it is also checked whether rtp or rtcp follows the 4-byte header
-                    bool is_interleaved = data[cur] == '$' && (uint8_t)next_rtp[kInterleavedSize] >> 6 == RtpPacket::kRtpVersion;
-                    if (!ssrc || (!interleaved && (is_interleaved || isEhome(data + cur, len - cur)))) {
+                    // 以4字节的rtp头或ehome私有头开头时，说明实际上不是2字节的rtp头。私有数据的长度字段也可能恰好像它们，因此还要检查真正的包头一定有的'$'：
+                    // 首个rtp的长度字段之前，或ehome私有头之后
+                    // If it begins with the 4-byte rtp header or the ehome private header, it is not the 2-byte rtp header in fact. The length field of private data may
+                    // happen to look like them as well, so the '$' which the real headers always have is also checked: before the length field of the first rtp, or
+                    // after the ehome private header
+                    bool is_interleaved = has_dollar && data[cur] == '$';
+                    bool is_ehome = isEhome(data + cur, len - cur) && cur + kEhomeHeaderSize < len && data[cur + kEhomeHeaderSize] == '$';
+                    if (!ssrc || (!interleaved && (is_interleaved || is_ehome))) {
                         break;
                     }
                     continue;

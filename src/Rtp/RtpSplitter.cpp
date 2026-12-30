@@ -113,9 +113,10 @@ const char *RtpSplitter::onSearchPacketTail_l(const char *data, size_t len) {
 
 void RtpSplitter::resetHeaderFormat(bool interleaved) {
     _is_rtsp_interleaved = interleaved;
-    // 之后的包可能仍带ehome私有头
-    // The following packets may still have the ehome private header
-    _check_ehome_count = kCheckEhomeCount;
+    // 之后的包可能仍带ehome私有头，它之后是4字节的rtp头；2字节时不再检查，否则256字节的私有数据会被误认为私有头
+    // The following packets may still have the ehome private header, which is followed by the 4-byte rtp header. It is not checked for the 2-byte header, otherwise
+    // private data of 256 bytes would be taken for the private header
+    _check_ehome_count = interleaved ? kCheckEhomeCount : 0;
 }
 
 }//namespace mediakit
