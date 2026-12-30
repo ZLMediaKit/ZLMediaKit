@@ -317,7 +317,11 @@ struct Writer : public MediaSinkInterface {
             _on_completed();
         }
     }
-    bool inputFrame(const Frame::Ptr &) override {
+    bool inputFrame(const Frame::Ptr &frame) override {
+        if (frame->dts() == _bad_stamp) {
+            throw runtime_error("test exception");
+        }
+        _previous += frame->dts() < _first_stamp ? 1 : 0;
         function<void()> on_input;
         on_input.swap(_on_input);
         if (on_input) {
@@ -345,7 +349,34 @@ struct Writer : public MediaSinkInterface {
     function<void()> _on_input;
     atomic<EventPoller *> _poller { nullptr };
     atomic<int> _count { 0 };
+    // 重置轨道后首帧的时间戳，以及重置后仍收到的之前的帧数
+    // The timestamp of the first frame after the tracks are reset, and the number of the previous frames that are still received after that
+    atomic<uint64_t> _first_stamp { 0 };
+    atomic<int> _previous { 0 };
+    // 收到此时间戳的帧时抛异常
+    // An exception is thrown when the frame with this timestamp is received
+    atomic<uint64_t> _bad_stamp { UINT64_MAX };
 };
+
+void inputAudios(const Device::Ptr &device, uint64_t stamp, int count) {
+    for (int i = 0; i < count; ++i) {
+        device->MultiMediaSourceMuxer::inputFrame(createAudio(stamp + i * 20));
+    }
+}
+
+// 重置轨道，然后输入新的帧。need_video为true时还需要视频，因此不会全部就绪
+// Reset the tracks and input new frames. If need_video is true, a video track is also needed, so not all of them become ready
+void resetTracks(const Device::Ptr &device, const Writer::Ptr &writer, uint64_t stamp, int count, bool need_video = false) {
+    device->resetTracks();
+    writer->_first_stamp = stamp;
+    device->setMaxTrackCount(2);
+    device->MultiMediaSourceMuxer::addTrack(Factory::getTrackByCodecId(CodecG711A, 8000, 1, 16));
+    if (need_video) {
+        device->MultiMediaSourceMuxer::addTrack(Factory::getTrackByCodecId(CodecH264));
+    }
+    device->MultiMediaSourceMuxer::addTrackCompleted();
+    inputAudios(device, stamp, count);
+}
 
 // 两个线程先后变更归属线程，先变更的后重置定时器时，平滑发送也必须在最后的归属线程输出
 // The owner thread is changed by two threads one after the other. If the first one resets the timer last, the paced sender must also output in
@@ -506,12 +537,12 @@ void testPacedSenderDestroyed(const Writer::Ptr &writer) {
     device = nullptr;
 }
 
-// 轨道重新就绪时会重建平滑发送，同时另一个线程替换监听者并重置它的定时器
-// The paced sender is created again when the tracks become ready again, while another thread replaces the listener and resets its timer
-void testPacedSenderCreatedAgain() {
-    // 间隔足够长，用例期间不会输出；不开启协议，以便更频繁地重建
-    // The interval is long enough, so nothing is output during the case; no protocol is enabled, so that it is created more frequently
-    auto device = createDevice("created_again", 100000, false);
+// 反复重置轨道和平滑发送，同时另一个线程替换监听者并重置它的定时器
+// The tracks and the paced sender are reset again and again, while another thread replaces the listener and resets its timer
+void testPacedSenderResetAgain() {
+    // 间隔足够长，用例期间定时器不会输出；不开启协议，以便更频繁地重置
+    // The interval is long enough, so nothing is output by the timer during the case; no protocol is enabled, so that it is reset more frequently
+    auto device = createDevice("reset_again", 100000, false);
     vector<shared_ptr<OwnerListener>> listeners { make_shared<OwnerListener>(s_pollers[0]), make_shared<OwnerListener>(s_pollers[1]) };
     atomic<bool> stop { false };
     int overwritten = 0;
@@ -557,49 +588,159 @@ void testPacedSenderCreatedAgain() {
     expect(!overwritten, "the new listener is overwritten by the previous one");
 }
 
-// 询问归属线程期间重建平滑发送，旧的还缓存着帧。释放帧时可能执行用户回调，例如C API的帧，此时其他线程也必须可以查询归属线程
-// The paced sender is created again while the owner thread is being asked, and the old one still caches a frame. A user callback may be executed when the
-// frame is released, e.g. for a frame of the C API, and other threads must be able to query the owner thread now
-void testPacedSenderReleasedWhileAsking() {
-    // 间隔足够长，用例期间不会输出
-    // The interval is long enough, so nothing is output during the case
-    auto device = createDevice("released_while_asking", 100000, false);
-    auto create = [&](const Frame::Ptr &frame) {
-        device->resetTracks();
-        device->MultiMediaSourceMuxer::addTrack(Factory::getTrackByCodecId(CodecG711A, 8000, 1, 16));
-        device->MultiMediaSourceMuxer::addTrackCompleted();
-        device->MultiMediaSourceMuxer::inputFrame(frame);
-    };
+// 重置轨道时释放平滑发送缓存的帧。此时可能执行用户回调，例如C API的帧，其他线程也必须可以查询并变更归属线程
+// The frames cached by the paced sender are released when the tracks are reset. A user callback may be executed now, e.g. for a frame of the C API, and
+// other threads must be able to query and change the owner thread
+void testPacedSenderReleasedWhenResetting(const Writer::Ptr &writer) {
+    // 间隔足够长，用例期间定时器不会输出
+    // The interval is long enough, so nothing is output by the timer during the case
+    auto device = createDevice("released_when_resetting", 100000, false);
     auto listener = make_shared<OwnerListener>(s_pollers[0]);
     device->setMediaListener(listener);
 
     thread query;
     atomic<bool> queried { false };
-    bool asked = false, created = false, released_after_created = false, blocked = true;
+    bool released = false, blocked = true;
+    // 如果没有在重置时释放，可能在用例结束后才释放
+    // If the frame is not released when resetting, it may be released after the case is finished
+    auto resetting = make_shared<atomic<bool>>(false);
     auto frame = Frame::getCacheAbleFrame(createAudio(0));
-    create(Frame::Ptr(frame.get(), [&, frame](Frame *) {
-        released_after_created = created;
+    device->MultiMediaSourceMuxer::inputFrame(Frame::Ptr(frame.get(), [&, frame, resetting](Frame *) {
+        if (!*resetting) {
+            return;
+        }
+        released = true;
+        listener->setPoller(s_pollers[1]);
         query = thread([&]() {
             device->getOwnerPoller(MediaSource::NullMediaSource());
             queried = true;
         });
         blocked = !waitFor([&]() { return queried.load(); });
     }));
-    listener->setPoller(s_pollers[1]);
-    listener->_on_answered = [&]() {
-        if (asked) {
-            return;
-        }
-        asked = true;
-        create(createAudio(20));
-        created = true;
-    };
-    device->getOwnerPoller(MediaSource::NullMediaSource());
+    inputAudios(device, 20, 1);
+    *resetting = true;
+    device->resetTracks();
+    *resetting = false;
     if (query.joinable()) {
         query.join();
     }
-    expect(released_after_created && device->lastOwnerPoller() == s_pollers[1], "the paced sender is not created again while asking");
-    expect(!blocked, "the owner thread can not be queried when the old paced sender is released");
+    expect(released && writer->_count == 2, "the cached frames are not output and released when the tracks are reset");
+    expect(!blocked && device->lastOwnerPoller() == s_pollers[1], "the owner thread can not be changed when a cached frame is released");
+}
+
+// 其他线程正在询问归属线程、持有平滑发送时重置轨道。之前的帧只能在重置前输出；新的时间戳大很多时，也必须立即输出
+// The tracks are reset while another thread is asking for the owner thread and holds the paced sender. The previous frames can only be output before
+// that. The new frame must be output at once, also if its timestamp is much larger
+void testPacedSenderResetWhileAsking(const Writer::Ptr &writer) {
+    auto device = createDevice("reset_while_asking", 10);
+    auto listener = make_shared<OwnerListener>(s_pollers[0]);
+    device->setMediaListener(listener);
+    s_pollers[0]->sync([&]() { inputAudios(device, 0, 5); });
+
+    atomic<bool> asking { false }, reset { false };
+    thread::id id;
+    listener->_on_answered = [&]() {
+        if (this_thread::get_id() == id) {
+            asking = true;
+            waitFor([&]() { return reset.load(); });
+        }
+    };
+    thread query([&]() {
+        id = this_thread::get_id();
+        device->getOwnerPoller(MediaSource::NullMediaSource());
+    });
+    waitFor([&]() { return asking.load(); });
+    s_pollers[0]->sync([&]() { resetTracks(device, writer, 1000000, 1); });
+    bool finished = waitFor([&]() { return writer->_count == 6; });
+    reset = true;
+    query.join();
+    expect(!writer->_previous, "a previous frame is output after the tracks are reset");
+    expect(finished, "the frames are not output");
+}
+
+// 重置后，部分轨道就绪、还在等待其他轨道时，封装器已经是新的，之前的帧必须已经输出，包括转发的读取者也不能漏收
+// After resetting, some tracks are ready while the others are still being waited for. The muxers are the new ones now, so the previous frames must have
+// been output, and the readers for forwarding must not miss them either
+void testPacedSenderResetNotReady(const Writer::Ptr &writer) {
+    auto device = createDevice("reset_not_ready", 10);
+    device->setMediaListener(make_shared<OwnerListener>(s_pollers[0]));
+    MultiMediaSourceMuxer::RingType::RingReader::Ptr reader;
+    int count = 0, forwarded = 0;
+    s_pollers[0]->sync([&]() {
+        reader = device->getFrameReader();
+        reader->setReadCB([&](const Frame::Ptr &) { ++forwarded; });
+        inputAudios(device, 0, 5);
+        resetTracks(device, writer, 1000000, 1, true);
+        count = writer->_count;
+    });
+    this_thread::sleep_for(chrono::milliseconds(300));
+    s_pollers[0]->sync([&]() { reader = nullptr; });
+    expect(count == 5 && forwarded == 5, "the previous frames are not output before the tracks are reset");
+    expect(!writer->_previous, "a previous frame is output after the tracks are reset");
+}
+
+// 在平滑发送输出的回调里重置轨道，分别由定时器、时间戳回退引起。之后只能输出新的帧，且不受之前的时间戳影响
+// The tracks are reset in the callback of an output of the paced sender, which is caused by the timer, or by a timestamp that goes back. Only the new
+// frames can be output after that, and they are not affected by the previous timestamps
+void testPacedSenderResetWhileOutputting(const Writer::Ptr &writer, bool by_timer) {
+    auto device = createDevice(string("reset_while_outputting") + (by_timer ? "_timer" : ""), 10);
+    device->setMediaListener(make_shared<OwnerListener>(s_pollers[0]));
+    vector<Track::Ptr> tracks;
+    s_pollers[0]->sync([&]() {
+        inputAudios(device, 100000, 5);
+        // 重置时轨道可能正在输入，因此先持有它
+        // A track may be inputting when it is reset, so hold it first
+        tracks = device->MultiMediaSourceMuxer::getTracks(false);
+        writer->_on_input = [&]() { resetTracks(device, writer, 1000000, 5); };
+        if (!by_timer) {
+            inputAudios(device, 20, 1);
+        }
+    });
+    // 时间戳回退的那一帧属于之前的轨道，不能再输出
+    // The frame whose timestamp goes back belongs to the previous tracks, and can not be output any more
+    bool finished = waitFor([&]() { return writer->_count >= 10; });
+    this_thread::sleep_for(chrono::milliseconds(50));
+    expect(!writer->_previous, "a previous frame is output after the tracks are reset");
+    expect(finished && writer->_count == 10, "the frames are not output");
+}
+
+// 输出某一帧时抛异常，只丢弃这一帧；重置轨道时也不能因此中断
+// An exception is thrown when a frame is output. Only this frame is dropped, and resetting the tracks is not interrupted by it either
+void testPacedSenderException(const Writer::Ptr &writer, bool reset) {
+    auto device = createDevice(string("paced_sender_exception") + (reset ? "_reset" : ""), 10);
+    device->setMediaListener(make_shared<OwnerListener>(s_pollers[0]));
+    writer->_bad_stamp = 20;
+    s_pollers[0]->sync([&]() {
+        inputAudios(device, 0, 3);
+        if (reset) {
+            resetTracks(device, writer, 1000000, 1);
+        }
+    });
+    int count = reset ? 3 : 2;
+    expect(waitFor([&]() { return writer->_count == count; }), "the frames after the failed one are not output");
+}
+
+// 询问归属线程期间首次创建平滑发送，它的定时器也必须切换到变更后的归属线程
+// The paced sender is created for the first time while the owner thread is being asked. Its timer must also be switched to the changed owner thread
+void testPacedSenderCreatedWhileAsking(const Writer::Ptr &writer) {
+    auto device = createDevice("created_while_asking", 10);
+    auto listener = make_shared<OwnerListener>(s_pollers[0]);
+    device->setMediaListener(listener);
+    listener->setPoller(s_pollers[1]);
+    bool created = false;
+    listener->_on_answered = [&]() {
+        if (!created) {
+            created = true;
+            // 创建时归属线程还没有变更
+            // The owner thread is not changed yet when it is created
+            listener->setPoller(s_pollers[0]);
+            inputAudios(device, 0, 1);
+            listener->setPoller(s_pollers[1]);
+        }
+    };
+    device->getOwnerPoller(MediaSource::NullMediaSource());
+    expect(waitFor([&]() { return writer->_count == 1; }), "the frame is not output");
+    expect(writer->_poller == s_pollers[1].get(), "the frame is not output in the changed owner thread");
 }
 
 // 设置监听者后，立即在它的归属线程输入数据；之后监听者变更归属线程，有人查询后也要跟随；监听者没有归属线程时，沿用之前的
@@ -666,8 +807,15 @@ int main() {
     runWithWriter("paced sender waiting timer", testPacedSenderWaitingTimer);
     runWithWriter("paced sender work thread", testPacedSenderWorkThread);
     runWithWriter("paced sender destroyed", testPacedSenderDestroyed);
-    run("paced sender created again", testPacedSenderCreatedAgain);
-    run("paced sender released while asking", testPacedSenderReleasedWhileAsking);
+    run("paced sender reset again", testPacedSenderResetAgain);
+    runWithWriter("paced sender released when resetting", testPacedSenderReleasedWhenResetting);
+    runWithWriter("paced sender reset while asking", testPacedSenderResetWhileAsking);
+    runWithWriter("paced sender reset, not all tracks are ready", testPacedSenderResetNotReady);
+    runWithWriter("paced sender reset in the output of the timer", [](const Writer::Ptr &writer) { testPacedSenderResetWhileOutputting(writer, true); });
+    runWithWriter("paced sender reset in the output of an input", [](const Writer::Ptr &writer) { testPacedSenderResetWhileOutputting(writer, false); });
+    runWithWriter("paced sender exception", [](const Writer::Ptr &writer) { testPacedSenderException(writer, false); });
+    runWithWriter("paced sender exception when resetting", [](const Writer::Ptr &writer) { testPacedSenderException(writer, true); });
+    runWithWriter("paced sender created while asking", testPacedSenderCreatedWhileAsking);
     runWithWriter("device owner poller", testDeviceOwnerPoller);
     // 析构时会打印日志，因此不能晚于日志单例
     // They are logged when they are destroyed, so this must not be later than the logger
