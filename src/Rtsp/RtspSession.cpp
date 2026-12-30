@@ -1027,11 +1027,6 @@ void RtspSession::handleReq_Pause(const Parser &parser) {
 }
 
 void RtspSession::handleReq_Teardown(const Parser &parser) {
-    if (_push_src) {
-        // 推流正常结束，发送rtp转发缓存的最后一帧
-        // The publishing ends normally, send the last frame cached by the rtp senders
-        _push_src->getMuxer()->flush();
-    }
     _push_src = nullptr;
     //此时回复可能触发broken pipe事件，从而直接触发onError回调；所以需要先把_push_src置空，防止触发断流续推功能
     sendRtspResponse("200 OK");

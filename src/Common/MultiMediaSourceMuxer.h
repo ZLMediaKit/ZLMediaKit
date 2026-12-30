@@ -164,13 +164,6 @@ public:
     bool stopSendRtp(const std::string &ssrc);
 
     /**
-     * 发送rtp发送者缓存的最后一帧，须在归属线程执行；只在源流正常结束时调用，否则默认丢弃，因为那时可能已用相同ssrc发送其他流
-     * Send the last frame cached by the rtp senders, it must be called in the owning thread. It is only called when the source ends normally,
-     * otherwise the frame is discarded, because another stream may already be sent with the same ssrc by then
-     */
-    void flush() override;
-
-    /**
      * 获取所属线程
      * Get the thread it belongs to
      
@@ -203,6 +196,13 @@ public:
 #endif // ENABLE_RTPPROXY
 
     void addProbe(uint32_t probe_ms, const std::function<void(const std::list<FrameInfo> &info_list)> &cb);
+
+    /**
+     * 发送rtp发送者缓存的最后一帧，须在归属线程执行；只在文件读完时调用，其他情况默认丢弃，因为那时可能已用相同ssrc发送其他流
+     * Send the last frame cached by the rtp senders, it must be called in the owning thread. It is only called when a file is read to the end,
+     * otherwise the frame is discarded, because another stream may already be sent with the same ssrc by then
+     */
+    void flush() override;
 
 protected:
     /////////////////////////////////MediaSink override/////////////////////////////////

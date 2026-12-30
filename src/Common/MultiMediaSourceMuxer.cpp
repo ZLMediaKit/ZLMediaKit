@@ -662,24 +662,6 @@ bool MultiMediaSourceMuxer::stopSendRtp(const string &ssrc) {
 #endif//ENABLE_RTPPROXY
 }
 
-void MultiMediaSourceMuxer::flush() {
-#if defined(ENABLE_RTPPROXY)
-    for (auto &pr : _rtp_sender) {
-        auto reader = std::get<0>(pr.second);
-        auto sender = std::get<1>(pr.second).lock();
-        // 源流的归属线程变更后，发送者仍属于原线程；切换到原线程才能发送，而那时可能已用相同ssrc发送其他流，因此丢弃
-        // After the owning thread of the source has changed, the sender still belongs to the old one. It could only send after switching to that thread,
-        // and another stream may already be sent with the same ssrc by then, so the frame is discarded
-        if (sender && sender->getPoller()->isCurrentThread()) {
-            // 帧是异步分发给发送者的，因此排在其后执行；持有reader，源流随后销毁时仍能收到这些帧
-            // The frames are dispatched to the senders asynchronously, so it is executed after that; the reader is held, so that these frames are
-            // still received if the source is destroyed right after that
-            sender->getPoller()->async([reader, sender]() { sender->flush(); }, false);
-        }
-    }
-#endif//ENABLE_RTPPROXY
-}
-
 MultiMediaSourceMuxer::RingType::RingReader::Ptr MultiMediaSourceMuxer::getFrameReader() {
     auto poller = getOwnerPoller(MediaSource::NullMediaSource());
     CHECK(poller->isCurrentThread());
@@ -914,6 +896,21 @@ bool MultiMediaSourceMuxer::onTrackFrame(const Frame::Ptr &frame_in) {
         frame = std::make_shared<FrameStamp>(frame, _stamps[frame->getIndex()], _option.modify_stamp);
     }
     return _paced_sender ? _paced_sender->inputFrame(frame) : onTrackFrame_l(frame);
+}
+
+void MultiMediaSourceMuxer::flush() {
+#if defined(ENABLE_RTPPROXY)
+    for (auto &pr : _rtp_sender) {
+        auto reader = std::get<0>(pr.second);
+        auto sender = std::get<1>(pr.second).lock();
+        if (sender) {
+            // 帧是异步分发给发送者的，因此排在其后执行；持有reader，源流随后销毁时仍能收到这些帧
+            // The frames are dispatched to the senders asynchronously, so it is executed after that; the reader is held, so that these frames are
+            // still received if the source is destroyed right after that
+            sender->getPoller()->async([reader, sender]() { sender->flush(); }, false);
+        }
+    }
+#endif//ENABLE_RTPPROXY
 }
 
 bool MultiMediaSourceMuxer::onTrackFrame_l(const Frame::Ptr &frame_in) {

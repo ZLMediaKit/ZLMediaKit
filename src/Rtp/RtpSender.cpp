@@ -353,9 +353,7 @@ void RtpSender::onConnect() {
 
 void RtpSender::pauseSource(bool pause) {
     auto muxer = _muxer.lock();
-    // 不能恢复被其他对象暂停的源流
-    // The source must not be resumed if it is paused by others
-    if (muxer && (pause || _source_paused)) {
+    if (muxer) {
         _source_paused = pause;
         muxer->pause(MediaSource::NullMediaSource(), pause);
     }
@@ -399,18 +397,12 @@ bool RtpSender::inputFrame(const Frame::Ptr &frame) {
     if (!_is_connect) {
         return false;
     }
-    bool ret = false;
     try {
-        ret = _interface->inputFrame(frame);
+        return _interface->inputFrame(frame);
     } catch (const std::length_error &ex) {
         WarnL << "Skipping oversized RTP frame: " << ex.what();
+        return false;
     }
-    // 不在onFlushRtpList里检查，因为源流结束时发送最后一帧不应暂停源流
-    // It is not checked in onFlushRtpList, because sending the last frame when the source ends should not pause the source
-    if (_args.enable_origin_recv_limit && _socket_rtp->sockType() == toolkit::SockNum::Sock_TCP && _socket_rtp->isSocketBusy()) {
-        pauseSource(true);
-    }
-    return ret;
 }
 
 void RtpSender::onSendRtpUdp(const toolkit::Buffer::Ptr &buf, bool check) {
@@ -497,6 +489,9 @@ void RtpSender::onFlushRtpList(shared_ptr<List<Buffer::Ptr>> rtp_list) {
                 }
                 default: CHECK(0);
             }
+            if (_args.enable_origin_recv_limit && _socket_rtp->sockType() == toolkit::SockNum::Sock_TCP && _socket_rtp->isSocketBusy()) {
+                pauseSource(true);
+            }
         });
     };
     // 已在socket所属线程时直接发送，不必每次都创建异步任务
@@ -504,8 +499,9 @@ void RtpSender::onFlushRtpList(shared_ptr<List<Buffer::Ptr>> rtp_list) {
     if (_socket_rtp->getPoller()->isCurrentThread()) {
         send_func(rtp_list);
     } else {
-        // 语音对讲在收流socket的线程发送；持有强引用，源流结束后最后一帧仍能发送
-        // The voice talk is sent in the thread of the receiving socket; the strong reference makes sure that the last frame is still sent after the source ends
+        // 语音对讲在收流socket的线程发送；持有强引用，文件读完并销毁源流后最后一帧仍能发送
+        // The voice talk is sent in the thread of the receiving socket; the strong reference makes sure that the last frame is still sent after the
+        // file is read to the end and the source is destroyed
         auto strong_self = shared_from_this();
         _socket_rtp->getPoller()->async([strong_self, rtp_list, send_func]() { send_func(rtp_list); });
     }

@@ -105,8 +105,8 @@ private:
     toolkit::Ticker _seek_ticker;
     toolkit::Timer::Ptr _timer;
     MultiMP4Demuxer::Ptr _demuxer;
-    // 探测track时已读取但还未输出的帧
-    // Frames read when probing the tracks but not output yet
+    // 探测track时或预读时已读取但还未输出的帧
+    // Frames read when probing the tracks or reading ahead but not output yet
     std::list<Frame::Ptr> _probe_frames;
     MultiMediaSourceMuxer::Ptr _muxer;
     toolkit::EventPoller::Ptr _poller;

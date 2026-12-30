@@ -9,9 +9,9 @@
  */
 
 // mp4点播通过rtp发送回归用例
-// 覆盖: 文件读完后，最后一批数据应发送完再销毁，不能丢失文件末尾。
+// 覆盖: 文件读完后，最后一批数据应发送完再销毁，不能丢失文件末尾；视频的最后一帧应在读取后立即发送，而不是等到销毁时。
 // Regression test for sending an mp4 file by rtp: after the file is read to the end, the last batch of data should be sent before the destruction, and
-// the end of the file must not be lost.
+// the end of the file must not be lost; the last frame of the video should be sent as soon as it is read, rather than when the file is destroyed.
 
 #include <atomic>
 #include <chrono>
@@ -26,6 +26,7 @@
 #include "Record/MP4Muxer.h"
 #include "Record/MP4Reader.h"
 #include "Util/File.h"
+#include "Util/NoticeCenter.h"
 #include "ext-codec/H264.h"
 
 using namespace std;
@@ -36,6 +37,8 @@ using namespace mediakit;
 namespace {
 
 static constexpr int kFrameCount = 145;
+static constexpr int kVideoFrameCount = 10;
+static constexpr int kInvalidFrameCount = 30;
 
 // 生成G711 mp4文件，每帧20毫秒，内容为帧序号
 // Generates a G711 mp4 file, each frame is 20ms long and filled with its index
@@ -55,8 +58,9 @@ void makeMP4(const string &path) {
     muxer.closeMP4();
 }
 
-// 生成H264 mp4文件，每帧20毫秒，最后一个字节为帧序号
-// Generates a H264 mp4 file, each frame is 20ms long, and its last byte is its index
+// 生成H264 mp4文件，每帧20毫秒，最后一帧晚200毫秒，其后还有一些无法解析的数据；最后一个字节为帧序号
+// Generates a H264 mp4 file, each frame is 20ms long, and the last one is 200ms later, followed by some data that cannot be parsed; the last byte is the
+// index of the frame
 void makeVideoMP4(const string &path) {
     static const string sps("\x67\x42\xC0\x1F\xDA\x01\x40\x16\xE8\x40\x00\x00\x03\x00\x40\x00\x00\x0F\x23\xC6\x0C\xA8", 22);
     static const string pps("\x68\xCE\x3C\x80", 4);
@@ -66,7 +70,7 @@ void makeVideoMP4(const string &path) {
     if (!muxer.addTrack(track)) {
         throw runtime_error("add track failed");
     }
-    for (int i = 0; i < kFrameCount; ++i) {
+    for (int i = 0; i < kVideoFrameCount + kInvalidFrameCount; ++i) {
         auto frame = FrameImp::create<H264Frame>();
         frame->_prefix_size = 4;
         // slice的第一个宏块，因此各为一帧
@@ -74,12 +78,24 @@ void makeVideoMP4(const string &path) {
         frame->_buffer.assign(i ? "\x00\x00\x00\x01\x41\x88" : "\x00\x00\x00\x01\x65\x88", 6);
         frame->_buffer.append(string(100, 'x'));
         frame->_buffer.push_back((char)i);
-        frame->_dts = frame->_pts = i * 20;
+        frame->_dts = frame->_pts = i * 20 + (i + 1 >= kVideoFrameCount ? 200 : 0);
         frame->setIndex(track->getIndex());
         muxer.inputFrame(frame);
     }
     muxer.flush();
     muxer.closeMP4();
+
+    // 把其后各帧的长度改为超出范围
+    // Make the length of each frame after that exceed the range
+    auto data = File::loadFile(path);
+    for (int i = kVideoFrameCount; i < kVideoFrameCount + kInvalidFrameCount; ++i) {
+        auto pos = data.find(string(100, 'x') + (char)i);
+        if (pos == string::npos) {
+            throw runtime_error("frame not found in the file");
+        }
+        data.replace(pos - 6, 4, 4, '\xff');
+    }
+    File::saveFile(data, path);
 }
 
 MediaSource::Ptr findSource(const MediaTuple &tuple) {
@@ -97,62 +113,148 @@ void waitFor(const Func &func, const string &message) {
     throw runtime_error("timeout: " + message);
 }
 
-void test(const string &path, bool video) {
-    // 记录收到的最后一帧的序号
-    // Records the index of the last frame received
-    atomic<int> last_frame { -1 };
-    auto receiver = Socket::createSocket();
-    if (!receiver->bindUdpSock(0, "127.0.0.1")) {
-        throw runtime_error("bind udp port failed");
-    }
-    receiver->setOnRead([&](Buffer::Ptr &buf, struct sockaddr *, int) {
-        if (buf->size() > RtpPacket::kRtpHeaderSize) {
-            last_frame = (uint8_t)buf->data()[buf->size() - 1];
-        }
-    });
+using SendRtpArgs = MediaSourceEvent::SendRtpArgs;
 
+// 记录收到的最后一帧的序号
+// Records the index of the last frame received
+class Receiver {
+public:
+    Receiver() {
+        _sock = Socket::createSocket();
+        if (!_sock->bindUdpSock(0, "127.0.0.1")) {
+            throw runtime_error("bind udp port failed");
+        }
+        _sock->setOnRead([this](Buffer::Ptr &buf, struct sockaddr *, int) {
+            if (buf->size() > RtpPacket::kRtpHeaderSize) {
+                last_frame = (uint8_t)buf->data()[buf->size() - 1];
+            }
+        });
+    }
+
+    ~Receiver() {
+        _sock->getPoller()->sync([this]() { _sock = nullptr; });
+    }
+
+    void startSend(MediaSource &src, SendRtpArgs::DataType data_type, bool only_audio, uint8_t pt) {
+        SendRtpArgs args;
+        args.data_type = data_type;
+        args.only_audio = only_audio;
+        args.pt = pt;
+        args.ssrc = to_string(_sock->get_local_port());
+        args.dst_url = "127.0.0.1";
+        args.dst_port = _sock->get_local_port();
+        src.startSendRtp(args, [](uint16_t, const SockException &) {});
+    }
+
+    atomic<int> last_frame { -1 };
+
+private:
+    Socket::Ptr _sock;
+};
+
+ProtocolOption makeOption() {
     ProtocolOption option;
     option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = option.enable_rtmp = option.enable_ts = option.enable_fmp4 = false;
     option.enable_rtsp = true;
+    // 视频文件不添加静音音频
+    // Do not add a mute audio to the video file
+    option.add_mute_audio = false;
+    return option;
+}
+
+void testAudio(const string &path) {
+    // 在上线事件中或之后开始发送；前者的发送者与读取文件不在同一线程
+    // The sending is started in the event of being online or after it; in the former case the sender and the reading of the file are in different threads
+    Receiver in_event, after_event;
+    NoticeCenter::Instance().addListener(&in_event, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (bRegist && sender.getSchema() == RTSP_SCHEMA) {
+            in_event.startSend(sender, SendRtpArgs::kRtpES, true, 8);
+        }
+    });
     MediaTuple tuple { DEFAULT_VHOST, "live", "test", "" };
-    auto reader = std::make_shared<MP4Reader>(tuple, path, option);
+    auto reader = std::make_shared<MP4Reader>(tuple, path, makeOption());
     reader->startReadMP4(500);
     reader = nullptr;
+    NoticeCenter::Instance().delListener(&in_event);
 
-    // 视频在下一帧输入后才会注册
-    // The video is only registered after the next frame is input
-    MediaSource::Ptr src;
-    waitFor([&]() { return (src = findSource(tuple)) != nullptr; }, "media source not found");
-    MediaSourceEvent::SendRtpArgs args;
-    args.data_type = video ? MediaSourceEvent::SendRtpArgs::kRtpPS : MediaSourceEvent::SendRtpArgs::kRtpES;
-    args.only_audio = !video;
-    args.pt = video ? 96 : 8;
-    args.ssrc = "1";
-    args.dst_url = "127.0.0.1";
-    args.dst_port = receiver->get_local_port();
-    src->getOwnerPoller()->async([src, args]() { src->startSendRtp(args, [](uint16_t, const SockException &) {}); });
+    auto src = findSource(tuple);
+    if (!src) {
+        throw runtime_error("media source not found");
+    }
+    src->getOwnerPoller()->async([src, &after_event]() { after_event.startSend(*src, SendRtpArgs::kRtpES, true, 8); });
     src = nullptr;
 
-    waitFor([&]() { return last_frame >= 0; }, "no rtp received");
+    waitFor([&]() { return in_event.last_frame >= 0 && after_event.last_frame >= 0; }, "no rtp received");
     waitFor([&]() { return !findSource(tuple); }, "the file is not finished");
     this_thread::sleep_for(chrono::milliseconds(200));
-    receiver = nullptr;
 
-    // G711的ES将多帧合并为一个rtp，不足100毫秒的部分允许缺少，但不能缺少最后一次读取的全部数据(约400毫秒)；视频必须收到最后一帧
-    // Several frames are packed into one rtp packet for the ES of G711, and the rest of less than 100ms may be missing, but the whole data of the last
-    // reading (about 400ms) must not be missing; the last frame of the video must be received
-    auto missing = kFrameCount - 1 - last_frame;
-    if (missing >= (video ? 1 : 10)) {
-        throw runtime_error("the end of the file is lost, last frame: " + to_string(last_frame) + ", total: " + to_string(kFrameCount)
-                            + (video ? ", video" : ", audio"));
+    // 打包时最多缓存100毫秒，允许缺少，但不能缺少最后一次读取的全部数据(约400毫秒)
+    // At most 100ms is cached for packing and may be missing, but the whole data of the last reading (about 400ms) must not be missing
+    for (auto receiver : { &in_event, &after_event }) {
+        if (receiver->last_frame < kFrameCount - 10) {
+            throw runtime_error("the end of the file is lost, last frame: " + to_string(receiver->last_frame) + ", total: " + to_string(kFrameCount)
+                                + (receiver == &in_event ? ", sent in the event" : ""));
+        }
     }
+}
+
+void testVideo(const string &path) {
+    // 以各种格式发送；没有音频时只发送音频，结束时不能崩溃
+    // Send in each format; only audio is sent but there is no audio, and it must not crash at the end
+    Receiver es, ps, ts, no_audio;
+    NoticeCenter::Instance().addListener(&es, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (bRegist && sender.getSchema() == RTSP_SCHEMA) {
+            es.startSend(sender, SendRtpArgs::kRtpES, false, 96);
+            ps.startSend(sender, SendRtpArgs::kRtpPS, false, 96);
+            ts.startSend(sender, SendRtpArgs::kRtpTS, false, 96);
+            no_audio.startSend(sender, SendRtpArgs::kRtpES, true, 8);
+        }
+    });
+    MediaTuple tuple { DEFAULT_VHOST, "live", "test", "" };
+    auto reader = std::make_shared<MP4Reader>(tuple, path, makeOption());
+    // 放慢10倍，因此约1.5秒时读取最后一帧，约3.6秒时才结束
+    // It is 10 times slower, so the last frame is read after about 1.5 seconds, and the file only ends after about 3.6 seconds
+    MediaSourceEvent &event = *reader;
+    event.speed(MediaSource::NullMediaSource(), 0.1f);
+    // 在文件中间暂停，记录已读取的最后一帧的序号
+    // Pause in the middle of the file, and record the index of the last frame read
+    atomic<int> read_frame { -1 };
+    atomic<bool> paused { false };
+    reader->getDemuxer()->getTracks(false)[0]->addDelegate([&](const Frame::Ptr &frame) {
+        read_frame = (uint8_t)frame->data()[frame->size() - 1];
+        if (read_frame >= 5 && !paused) {
+            event.pause(MediaSource::NullMediaSource(), true);
+            paused = true;
+        }
+        return true;
+    });
+    reader->startReadMP4(100);
+
+    // 文件中间只预读一帧，且不提前发送缓存的帧
+    // In the middle of the file only one frame is read ahead, and the cached frame is not sent in advance
+    waitFor([&]() { return paused.load(); }, "the file is not read");
+    auto poller = findSource(tuple)->getOwnerPoller();
+    poller->sync([]() {});
+    waitFor([&]() { return es.last_frame == read_frame - 2; }, "wrong frames are read or sent in the middle of the file");
+    poller->sync([&]() { event.pause(MediaSource::NullMediaSource(), false); });
+    reader = nullptr;
+
+    for (auto receiver : { &es, &ps, &ts }) {
+        waitFor([&]() { return receiver->last_frame == kVideoFrameCount - 1; },
+                string("the last frame is not received, ") + (receiver == &es ? "es" : receiver == &ps ? "ps" : "ts"));
+    }
+    NoticeCenter::Instance().delListener(&es);
+    if (!findSource(tuple)) {
+        throw runtime_error("the last frame is only sent at the end of the file");
+    }
+    waitFor([&]() { return !findSource(tuple); }, "the file is not finished");
 }
 
 // 流名为空时只解复用，读完后也应正常销毁
 // It only demuxes if the stream name is empty, and it should also be destroyed normally after reading to the end
 void testWithoutStream(const string &path) {
     auto reader = std::make_shared<MP4Reader>(MediaTuple { DEFAULT_VHOST, "live", "", "" }, path);
-    reader->startReadMP4(500);
+    reader->startReadMP4(10);
     std::weak_ptr<MP4Reader> weak_reader = reader;
     reader = nullptr;
     waitFor([&]() { return weak_reader.expired(); }, "the reader without a stream is not destroyed");
@@ -167,10 +269,10 @@ int main() {
     int ret = 0;
     try {
         makeMP4(path);
-        test(path, false);
-        testWithoutStream(path);
+        testAudio(path);
         makeVideoMP4(path);
-        test(path, true);
+        testVideo(path);
+        testWithoutStream(path);
     } catch (const std::exception &ex) {
         cerr << "test_mp4_send_rtp_tail failed: " << ex.what() << endl;
         ret = 1;

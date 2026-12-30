@@ -95,9 +95,8 @@ public:
     void setOnClose(std::function<void(const toolkit::SockException &ex)> on_close);
 
     /**
-     * 获取所属线程，即创建时指定的线程，不随源流的归属线程变更；对讲时socket借自收流，其线程可能不同
-     * Get the thread it belongs to, which is specified when it is created and does not change with the owning thread of the source;
-     * for the voice talk the socket is borrowed from the receiving, and its thread may be different
+     * 获取所属线程，不随源流的归属线程变更
+     * Get the thread it belongs to, which does not change with the owning thread of the source
      */
     const toolkit::EventPoller::Ptr &getPoller() const { return _poller; }
 
@@ -120,8 +119,8 @@ private:
     void onRecvRtcp(RtcpHeader *rtcp);
     void onSendRtpUdp(const toolkit::Buffer::Ptr &buf, bool check);
     void onClose(const toolkit::SockException &ex);
-    // 对端接收过慢时暂停源流，或恢复被本对象暂停的源流
-    // Pause the source if the peer receives too slowly, or resume it if it has been paused by this sender
+    // 对端接收过慢时暂停源流，socket恢复可写后恢复源流
+    // Pause the source if the peer receives too slowly, and resume it when the socket is writable again
     void pauseSource(bool pause);
 
 private:

@@ -186,7 +186,17 @@ bool MP4Reader::readSample() {
         return true;
     }
 
-    if (eof && _muxer) {
+    // 预读一帧，以便在输出最后一帧时就知道文件已读完；否则下次才知道，那时可能已用相同ssrc发送其他流。不支持的数据没有返回帧，需继续读取
+    // Read one frame ahead, so that the end of the file is known when the last frame is output; otherwise it is only known the next time, and another
+    // stream may already be sent with the same ssrc by then. No frame is returned for unsupported data, so go on reading
+    bool last = false;
+    while (!last && _probe_frames.empty()) {
+        auto frame = readFrame(last);
+        if (frame) {
+            _probe_frames.emplace_back(Frame::getCacheAbleFrame(frame));
+        }
+    }
+    if (last && _muxer) {
         // 发送rtp转发尚未收到与缓存的数据，之后可能立即销毁
         // Send the data that the rtp senders have not received yet or cached, it may be destroyed right after that
         _muxer->flush();
