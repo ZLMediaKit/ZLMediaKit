@@ -625,7 +625,7 @@ void testCloseInOldThread(const string &schema) {
     });
     onceToken token(nullptr, [&]() {
         writer->resume();
-        NoticeCenter::Instance().delListener(writer.get(), Broadcast::kBroadcastCreateMuxer);
+        delListener(writer.get());
     });
     RegistEvents events;
     Publisher first(schema, stream);
@@ -803,7 +803,7 @@ void testCloseWithException(bool owner_thread) {
     DevChannel::Ptr device;
     int tag;
     onceToken token(nullptr, [&]() {
-        NoticeCenter::Instance().delListener(&tag, Broadcast::kBroadcastMediaChanged);
+        delListener(&tag);
         s_poller->sync([&]() { device = nullptr; });
     });
     NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [stream](BroadcastMediaChangedArgs) {
@@ -887,7 +887,7 @@ void testCloseBeforeRegist(int frames) {
             registered += sender.getSchema() + " ";
         }
     });
-    onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(&tag, Broadcast::kBroadcastMediaChanged); });
+    onceToken token(nullptr, [&]() { delListener(&tag); });
     DevChannel::Ptr device;
     s_poller->sync([&]() {
         ProtocolOption option;
@@ -928,7 +928,7 @@ void testCloseInUnregistEvent(bool owner_thread) {
     atomic<bool> closed { false };
     int tag = 0;
     onceToken token(nullptr, [&]() {
-        NoticeCenter::Instance().delListener(&tag);
+        delListener(&tag);
         s_poller->sync([&]() { device = nullptr; });
     });
     NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
