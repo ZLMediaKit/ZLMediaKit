@@ -12,6 +12,7 @@
 #include <random>
 #include <algorithm>
 #include <mutex>
+#include <unordered_set>
 #include "json/json.h"
 #include "Util/onceToken.h"
 #include "Network/UdpClient.h"
@@ -531,8 +532,13 @@ public:
             return nullptr;
         }
 
+        // 随机取一个端口，与归还的先后顺序无关；否则绑定失败的端口马上归还，正常的端口要用完才归还，被占用的端口会逐渐聚集在一起
+        // Take a random port regardless of the order in which they are returned. Otherwise the ports in use by other sockets gather in the
+        // pool, because a port is returned at once if binding it fails, but only after the allocation ends if it succeeds
+        std::swap(_port_pool.front(), _port_pool[_rng() % _port_pool.size()]);
         auto pos = _port_pool.front();
         _port_pool.pop_front();
+        _used_ports.emplace(pos);
         InfoL << "got port from pool:" << pos;
 
         weak_ptr<PortManager> weak_self = this->shared_from_this();
@@ -544,6 +550,7 @@ public:
             }
 
             lock_guard<recursive_mutex> lck(strong_self->_pool_mtx);
+            strong_self->_used_ports.erase(pos);
             if (pos >= strong_self->_min_port && pos < strong_self->_max_port) {
                 InfoL << "return port:" << pos << " to pool";
                 // 回收端口号
@@ -587,9 +594,6 @@ private:
 
         InfoL << "setPortRange from [" << _min_port << "-" << _max_port << "] to [" << min_port << "-" << max_port << "]";
 
-        // 修改：直接使用端口值，不再除以2
-        uint16_t start_pos = min_port;
-        uint16_t end_pos = max_port;
         // RFC 8656建议中继端口随机分配，所以种子使用系统的随机数；linux取随机数需要打开文件，文件描述符耗尽时会抛异常，
         // 此时改用当前时间，否则分配中继端口时不会回复客户端
         // RFC 8656 recommends assigning the relay ports at random, so the seed is a random number of the system. A file has to be
@@ -602,66 +606,15 @@ private:
             WarnL << ex.what();
             seed = static_cast<uint32_t>(getCurrentMicrosecond(true));
         }
-        std::mt19937 rng(seed);
+        _rng.seed(seed);
 
-        //新指定的端口范围和原端口范围不交集,直接清除并重新增加
-        if (max_port <= _min_port || min_port >= _max_port) {
-            _port_pool.clear();
-        } else {
- 
-            //存在交集，先把交集范围内还未被分配的端口保留
-            deque<uint16_t> port_pool;
-            for (; !_port_pool.empty(); _port_pool.pop_front()) {
-                auto pos = _port_pool.front();
-
-                if (pos >= start_pos && pos < end_pos) {
-                    port_pool.emplace_back(pos);
-                }
+        // 仍被占用的端口不能放入，归还时才放入
+        // The ports still in use must not be put into the pool until they are returned
+        _port_pool.clear();
+        for (auto pos = min_port; pos < max_port; ++pos) {
+            if (!_used_ports.count(pos)) {
+                _port_pool.emplace_back(pos);
             }
-            _port_pool.swap(port_pool);
-
-            if (_min_port <= min_port && _max_port < max_port) {
-                // <_min_port|--------|********************|_max_port>
-                //           <min_port|********************|++++++++|max_port|
-
-                start_pos = _max_port + 1;
-                end_pos = max_port;
-
-            } else if (_max_port >= max_port && _min_port > min_port) {
-                // <min_port|++++++++|********************|max_port>
-                //         <_min_port|********************|--------|_max_port|
-
-                start_pos = min_port;
-                end_pos = _min_port;
-            } else if (min_port < _min_port && max_port > _max_port) {
-                // <min_port|++++++++|********************|++++++++|max_port|
-                //         <_min_port|********************|_max_port|
-
-                start_pos = min_port;
-                end_pos = _min_port;
-
-                auto it = _port_pool.begin();
-                while (start_pos < end_pos) {
-                    // 随机端口排序，防止重启后导致分配的端口重复
-                    _port_pool.insert(it, start_pos++);
-                    it = _port_pool.begin() + (rng() % (1 + _port_pool.size()));
-                }
-
-                start_pos = _max_port + 1;
-                end_pos = max_port;
-
-            } else {
-                //           <min_port|********************|max_port|
-                // <_min_port|--------|********************|--------|_max_port|
-                end_pos = start_pos;
-            }
-        }
-
-        auto it = _port_pool.begin();
-        while (start_pos < end_pos) {
-            // 随机端口排序，防止重启后导致分配的端口重复
-            _port_pool.insert(it, start_pos++);
-            it = _port_pool.begin() + (rng() % (1 + _port_pool.size()));
         }
 
         InfoL << "now idle port num: " << _port_pool.size();
@@ -676,6 +629,8 @@ private:
     uint16_t _max_port = 0;
     recursive_mutex _pool_mtx;
     deque<uint16_t> _port_pool;
+    std::unordered_set<uint16_t> _used_ports;
+    std::mt19937 _rng;
 };
 
 static std::mutex s_relayed_session_mutex;
@@ -1105,11 +1060,9 @@ SocketHelper::Ptr IceServer::allocateRelayed(const Pair::Ptr& pair) {
         }
     }
 
-    // 端口池中的端口可能已被其他socket占用(例如系统分配的随机端口)，需更换端口重试；端口归还时放在队列末尾，
-    // 先取新端口再归还旧端口，避免接着又取到同一个
-    // A port of the pool may be in use by another socket, such as a random port allocated by the system, so try another one. A
-    // returned port is put at the end of the pool, and the new port is taken before the old one is returned, so that the same port is
-    // not taken twice in a row
+    // 端口池中的端口可能已被其他socket占用(例如系统分配的随机端口)，需更换端口重试；先取新端口再归还旧端口，避免接着又取到同一个
+    // A port of the pool may be in use by another socket, such as a random port allocated by the system, so try another one. The new
+    // port is taken before the old one is returned, so that the same port is not taken twice in a row
     std::shared_ptr<uint16_t> port;
     SocketHelper::Ptr socket;
     for (int try_count = 0; try_count < 3 && !socket; ++try_count) {

@@ -45,10 +45,17 @@ void expect(bool cond, const string &message) {
 // 通过“先等待 elapsedTime() 超过阈值，再看它是否被 reset”来判定保活行为。
 constexpr uint64_t kRefreshThresholdMs = 20;
 
-// 端口池至少需要36个端口
-// The port pool requires at least 36 ports
-constexpr uint16_t kPortCount = 36;
+// 端口池至少需要35个端口，多出的3个用于测试修改端口范围
+// The port pool requires at least 35 ports, and the other 3 are used to test the change of the range
+constexpr uint16_t kPortCount = 38;
 uint16_t s_first_port = 0;
+
+// 左闭右开
+// The end is exclusive
+void setPortRange(uint16_t first, uint16_t end) {
+    mINI::Instance()["rtc.port_range"] = to_string(first) + "-" + to_string(end);
+    NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
+}
 
 // socket在其所属的poller线程关闭，等待之前释放的socket全部关闭
 // A socket is closed in its poller thread, so wait for all the sockets released before to be closed
@@ -332,10 +339,10 @@ void testAllocateOccupiedPort() {
     for (uint16_t index = 0; index < kPortCount; ++index) {
         free_ports.emplace(static_cast<uint16_t>(s_first_port + index));
     }
-    // 只留下3个空闲端口
-    // Leave only 3 free ports
+    // 只留下2个空闲端口
+    // Leave only 2 free ports
     vector<TestIceServer::Ptr> allocations;
-    while (free_ports.size() > 3) {
+    while (free_ports.size() > 2) {
         auto server = make_shared<TestIceServer>(poller);
         auto pair = makePair(poller, "127.0.0.1", static_cast<uint16_t>(44000 + free_ports.size()));
         server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "fillport0002"), pair);
@@ -344,8 +351,8 @@ void testAllocateOccupiedPort() {
         allocations.emplace_back(std::move(server));
     }
 
-    // 占用其中2个，应更换端口重试，直到使用剩下的1个
-    // Occupy 2 of them, and it should try other ports until the last one is used
+    // 占用其中1个，应更换端口重试，使用另1个
+    // Occupy one of them, and it should try the other one
     vector<Socket::Ptr> occupied;
     auto occupy = [&](uint16_t port) {
         auto socket = Socket::createSocket(poller);
@@ -354,25 +361,22 @@ void testAllocateOccupiedPort() {
         occupied.emplace_back(std::move(socket));
     };
     auto last_port = *free_ports.rbegin();
-    for (auto port : free_ports) {
-        if (port != last_port) {
-            occupy(port);
-        }
-    }
+    occupy(*free_ports.begin());
     auto pair = makePair(poller, "127.0.0.1", 45000);
-    // 端口释放后回到队列末尾，所以第二次分配一定会先遇到2个被占用的端口
-    // A port is put at the end of the pool on release, so the second Allocate always meets the 2 occupied ports first
-    for (int i = 0; i < 2; ++i) {
+    // 端口是随机取的，多次分配才能保证先遇到被占用的端口。重试时不会又取到同一个端口，所以每次都应成功
+    // A port is taken at random, so allocate many times to meet the occupied one first. The same port is not taken again by the next try,
+    // so it must always succeed
+    for (int i = 0; i < 50; ++i) {
         waitSocketClosed();
         auto server = make_shared<TestIceServer>(poller);
         server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0006"), pair);
         expectResponse(server->response(), StunPacket::Class::SUCCESS_RESPONSE, StunPacket::Method::ALLOCATE);
         expect(server->relaySocket(pair) && server->relaySocket(pair)->get_local_port() == last_port,
-               "Allocate should skip the occupied relay ports");
+               "Allocate should skip the occupied relay port");
     }
 
     // 全部被占用
-    // All of them are occupied
+    // Both of them are occupied
     occupy(last_port);
     expectBindFailure(poller, 45001);
 
@@ -380,7 +384,7 @@ void testAllocateOccupiedPort() {
     // The ports tried must be returned, and they can be allocated once they are no longer occupied
     occupied.clear();
     waitSocketClosed();
-    for (uint16_t index = 0; index < 3; ++index) {
+    for (uint16_t index = 0; index < 2; ++index) {
         auto server = make_shared<TestIceServer>(poller);
         auto new_pair = makePair(poller, "127.0.0.1", static_cast<uint16_t>(45002 + index));
         server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0007"), new_pair);
@@ -388,24 +392,110 @@ void testAllocateOccupiedPort() {
         allocations.emplace_back(std::move(server));
     }
 }
+
+// 修改端口范围后，应能分配新范围内的所有端口，且不会重复分配，也不会分配范围外的端口
+// After the range is changed, all the ports of the new range must be available. None of them may be allocated twice, nor any port outside
+// of it
+void testChangePortRange() {
+    auto poller = EventPollerPool::Instance().getPoller();
+    vector<TestIceServer::Ptr> allocations;
+    uint16_t peer_port = 45100;
+    // 分配count个端口后，不再有空闲端口，此时同样回复508
+    // No port is free any more after count ports are allocated, and 508 is replied then as well
+    auto allocateAll = [&](uint16_t count) {
+        waitSocketClosed();
+        set<uint16_t> ports;
+        for (uint16_t index = 0; index < count; ++index) {
+            auto server = make_shared<TestIceServer>(poller);
+            auto pair = makePair(poller, "127.0.0.1", ++peer_port);
+            server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0008"), pair);
+            expect(server->hasAllocation(), "every port of the range should be allocated");
+            ports.emplace(server->relaySocket(pair)->get_local_port());
+            allocations.emplace_back(std::move(server));
+        }
+        expect(ports.size() == count, "a port should not be allocated twice");
+        expectBindFailure(poller, ++peer_port);
+    };
+    auto first = s_first_port;
+    auto end = static_cast<uint16_t>(s_first_port + kPortCount);
+
+    // 端口都空闲时，先向后扩大，再向两边扩大；第一次分配时才会初始化端口池
+    // Extend the range at its end, and then on both sides, while all the ports are free. The pool is not initialized until the first
+    // allocation
+    make_shared<TestIceServer>(poller)->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0009"),
+                                                              makePair(poller, "127.0.0.1", ++peer_port));
+    setPortRange(static_cast<uint16_t>(first + 1), static_cast<uint16_t>(end - 1));
+    setPortRange(first, end);
+    allocateAll(kPortCount);
+
+    // 端口都被占用时，缩小范围，释放后只能分配新范围内的端口
+    // Reduce the range while all the ports are in use. Only those of the new range can be allocated after they are released
+    setPortRange(first, static_cast<uint16_t>(end - 2));
+    allocations.clear();
+    allocateAll(kPortCount - 2);
+
+    // 再次扩大时，只增加未被占用的端口，包括之前移出范围的端口
+    // Only the ports which are not in use are added if it is extended again, including those which were removed from it before
+    setPortRange(first, end);
+    allocateAll(2);
+
+    // 端口都被占用时，缩小再扩大范围，释放后每个端口只能归还一次
+    // Reduce and extend the range while all the ports are in use. Each of them must be returned only once after they are released
+    setPortRange(first, static_cast<uint16_t>(end - 2));
+    setPortRange(first, end);
+    expectBindFailure(poller, ++peer_port);
+    allocations.clear();
+    allocateAll(kPortCount);
+}
+
+// 部分端口被占用时，多轮分配与释放之后，失败的比例不能上升。绑定失败的端口马上归还，如果按归还的顺序分配，它们会聚集在一起
+// If some of the ports are occupied, the rate of failure must not rise after rounds of allocating and releasing. A port is returned at once
+// if binding it fails, so the occupied ones would gather if the ports were allocated in the order in which they are returned
+void testFailureRateWithOccupiedPorts() {
+    waitSocketClosed();
+    auto poller = EventPollerPool::Instance().getPoller();
+    vector<Socket::Ptr> occupied;
+    for (uint16_t index = 0; index < 14; ++index) {
+        occupied.emplace_back(Socket::createSocket(poller));
+        expect(occupied.back()->bindUdpSock(static_cast<uint16_t>(s_first_port + index), SockUtil::get_local_ip(), false),
+               "test socket should bind the free relay port");
+    }
+    int failed = 0;
+    for (int round = 0; round < 200; ++round) {
+        vector<TestIceServer::Ptr> allocations;
+        for (uint16_t index = 0; index < 10; ++index) {
+            auto server = make_shared<TestIceServer>(poller);
+            auto pair = makePair(poller, "127.0.0.1", static_cast<uint16_t>(45200 + index));
+            server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0010"), pair);
+            // 前50轮不统计，此时被占用的端口可能还没有聚集
+            // The first 50 rounds do not count, because the occupied ports may not have gathered yet
+            failed += round >= 50 && !server->hasAllocation();
+            allocations.emplace_back(std::move(server));
+        }
+        allocations.clear();
+        waitSocketClosed();
+    }
+    // 随机分配时约为7%(模拟20000次，最高9.4%)，按归还的顺序分配时为20%
+    // It is about 7% if the ports are allocated at random (9.4% at most in 20000 simulations), and 20% in the order of returning
+    expect(failed < 1500 * 13 / 100, "too many failures with some ports occupied: " + to_string(failed) + "/1500");
+}
 } // namespace
 
 int main() {
     try {
         auto guard = reservePorts();
-        // 左闭右开
-        // The end is exclusive
-        mINI::Instance()["rtc.port_range"] = to_string(s_first_port) + "-" + to_string(s_first_port + kPortCount);
-        NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
+        setPortRange(static_cast<uint16_t>(s_first_port + 1), static_cast<uint16_t>(s_first_port + kPortCount - 2));
 
 #if !defined(_WIN32)
         testAllocateWithoutFreeFd();
 #endif
+        testChangePortRange();
         testAllocateHandlers();
         testRefreshHandlers();
         testAllocateCapacityFailure();
         testAllocateInvalidLocalIp();
         testAllocateOccupiedPort();
+        testFailureRateWithOccupiedPorts();
         cout << "test_turn_allocation passed" << endl;
         return 0;
     } catch (const exception &ex) {
