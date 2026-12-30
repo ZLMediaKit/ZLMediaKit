@@ -93,8 +93,9 @@ void SrtCaller::onConnect() {
         // are used up. So it is not done in the constructor, where the failure can not be reported, and it is done before binding
         // the port, which opens the socket, so that it still succeeds with a single file descriptor left
         _socket_id = generateSocketId();
-        if (!getPassphrase().empty()) {
-            _crypto = std::make_shared<SRT::Crypto>(getPassphrase());
+        auto passphrase = getPassphrase();
+        if (!passphrase.empty()) {
+            _crypto = std::make_shared<SRT::Crypto>(passphrase);
         }
 
         // 随机端口不能开启端口复用，否则系统可能分配其他socket正在使用的端口，导致互相收走对方的数据

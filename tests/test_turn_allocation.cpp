@@ -243,6 +243,9 @@ void testRefreshHandlers() {
 }
 
 void testAllocateCapacityFailure() {
+    // 之前释放的端口已归还，但socket关闭后才能再次绑定
+    // The ports released before have been returned, but they can not be bound again until the sockets are closed
+    waitSocketClosed();
     auto poller = EventPollerPool::Instance().getPoller();
     vector<TestIceServer::Ptr> allocations;
     for (uint16_t index = 0; index < kPortCount; ++index) {
@@ -275,9 +278,9 @@ void expectBindFailure(const EventPoller::Ptr &poller, uint16_t peer_port) {
 }
 
 #if !defined(_WIN32)
-// 文件描述符耗尽时应回复508。必须是第一次分配，此时才初始化端口池，arm64曾因为取随机数需要打开文件而抛异常，不回复客户端
+// 文件描述符耗尽时应回复508。必须是第一次分配，此时才初始化端口池，linux取随机数需要打开文件，失败时不能抛异常，否则不会回复客户端
 // The response must be 508 if the file descriptors are used up. It must be the first allocation, because the pool of ports is initialized
-// then. On arm64, a file had to be opened there to get a random number, which threw, and the client got no response
+// then. A file has to be opened there to get a random number on linux. It must not throw on failure, otherwise the client gets no response
 void testAllocateWithoutFreeFd() {
     auto poller = EventPollerPool::Instance().getPoller();
     auto server = make_shared<TestIceServer>(poller);
@@ -323,6 +326,7 @@ void testAllocateInvalidLocalIp() {
 // is specified by the table of the bind calls made under the same user account in
 // https://learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse
 void testAllocateOccupiedPort() {
+    waitSocketClosed();
     auto poller = EventPollerPool::Instance().getPoller();
     set<uint16_t> free_ports;
     for (uint16_t index = 0; index < kPortCount; ++index) {
@@ -359,6 +363,7 @@ void testAllocateOccupiedPort() {
     // 端口释放后回到队列末尾，所以第二次分配一定会先遇到2个被占用的端口
     // A port is put at the end of the pool on release, so the second Allocate always meets the 2 occupied ports first
     for (int i = 0; i < 2; ++i) {
+        waitSocketClosed();
         auto server = make_shared<TestIceServer>(poller);
         server->handleAllocateRequest(makeRequest(StunPacket::Method::ALLOCATE, "allocate0006"), pair);
         expectResponse(server->response(), StunPacket::Class::SUCCESS_RESPONSE, StunPacket::Method::ALLOCATE);

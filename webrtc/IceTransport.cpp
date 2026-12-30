@@ -590,12 +590,19 @@ private:
         // 修改：直接使用端口值，不再除以2
         uint16_t start_pos = min_port;
         uint16_t end_pos = max_port;
-        // 只用于打乱端口顺序，以当前时间为种子即可；std::random_device在arm64等平台需要打开文件，文件描述符耗尽时会抛异常，
-        // 导致分配中继端口时不回复客户端
-        // It only shuffles the ports, so the current time is sufficient as the seed. std::random_device has to open a file on some
-        // platforms such as arm64, and throws if the file descriptors are used up, then the client allocating a relay port would get
-        // no response
-        std::mt19937 rng(static_cast<uint32_t>(getCurrentMicrosecond(true)));
+        // RFC 8656建议中继端口随机分配，所以种子使用系统的随机数；linux取随机数需要打开文件，文件描述符耗尽时会抛异常，
+        // 此时改用当前时间，否则分配中继端口时不会回复客户端
+        // RFC 8656 recommends assigning the relay ports at random, so the seed is a random number of the system. A file has to be
+        // opened to get it on linux, which throws if the file descriptors are used up. The current time is used in this case,
+        // otherwise the client allocating a relay port would get no response
+        uint32_t seed;
+        try {
+            seed = static_cast<uint32_t>(makeRandNum());
+        } catch (std::exception &ex) {
+            WarnL << ex.what();
+            seed = static_cast<uint32_t>(getCurrentMicrosecond(true));
+        }
+        std::mt19937 rng(seed);
 
         //新指定的端口范围和原端口范围不交集,直接清除并重新增加
         if (max_port <= _min_port || min_port >= _max_port) {
