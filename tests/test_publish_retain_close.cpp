@@ -1007,9 +1007,6 @@ void testDestroySameName(bool regist) {
     // It is the only stream of this app, so all levels of the table are deleted after it is unregistered
     MediaTuple tuple(DEFAULT_VHOST, "destroy_same_name", "stream");
     auto thread_id = this_thread::get_id();
-    // 频繁注册和注销，不打印日志
-    // It is registered and unregistered frequently, so do not log it
-    Logger::Instance().setLevel(LError);
     shared_ptr<Source> added;
     atomic<MediaSource *> added_ptr { nullptr };
     int hit = 0;
@@ -1025,10 +1022,7 @@ void testDestroySameName(bool regist) {
         finds.emplace_back(async(launch::async, []() { MediaSource::find(RTMP_SCHEMA, DEFAULT_VHOST, "destroy_same_name", "none"); }));
         locked += finds.back().wait_for(chrono::seconds(1)) != future_status::ready;
     });
-    onceToken token(nullptr, [&]() {
-        delListener(&tuple);
-        Logger::Instance().setLevel(LTrace);
-    });
+    onceToken token(nullptr, [&]() { delListener(&tuple); });
 
     atomic<int> round { 0 }, released { 0 };
     thread release([&]() {
@@ -1103,7 +1097,9 @@ int main() {
     cout << "ts or fmp4 is off, skipped" << endl;
     return 0;
 #endif
-    Logger::Instance().add(make_shared<ConsoleChannel>());
+    // 有的用例会频繁注册和注销，不打印它们的日志
+    // Some cases register and unregister frequently, so do not log it
+    Logger::Instance().add(make_shared<ConsoleChannel>("ConsoleChannel", LError));
     Logger::Instance().setWriter(make_shared<AsyncLogWriter>());
     mINI::Instance()[General::kFlowThreshold] = 0;
     mINI::Instance()[Hls::kDeleteDelaySec] = 0;
