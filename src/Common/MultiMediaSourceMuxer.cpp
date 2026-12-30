@@ -9,6 +9,7 @@
 */
 
 #include <math.h>
+#include <set>
 #include <unordered_map>
 #include "Common/config.h"
 #include "MultiMediaSourceMuxer.h"
@@ -253,7 +254,7 @@ void MultiMediaSourceMuxer::forEachRtpSender(const std::function<void(const std:
     }
 }
 #endif // ENABLE_RTPPROXY
-MultiMediaSourceMuxer::MultiMediaSourceMuxer(const MediaTuple& tuple, float dur_sec, const ProtocolOption &option): _tuple(tuple) {
+MultiMediaSourceMuxer::MultiMediaSourceMuxer(const MediaTuple& tuple, float dur_sec, const ProtocolOption &option): _tuple(tuple), _origin_stream(tuple.stream) {
     if (!option.stream_replace.empty()) {
         // 支持在on_publish hook中替换stream_id  [AUTO-TRANSLATED:375eb2ff]
         // Support replacing stream_id in on_publish hook
@@ -783,26 +784,46 @@ EventPoller::Ptr MultiMediaSourceMuxer::lastOwnerPoller() const {
     return _poller;
 }
 
-void MultiMediaSourceMuxer::unregistSources() {
-    auto unregist = [this](const MediaSource::Ptr &src, const MediaSource::Ptr &skip) {
+std::vector<MediaSource::Ptr> MultiMediaSourceMuxer::getSources() const {
+    std::vector<MediaSource::Ptr> ret, last;
+    auto origin = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
+    for (auto schema : { RTMP_SCHEMA, RTSP_SCHEMA, FMP4_SCHEMA, TS_SCHEMA, HLS_SCHEMA, HLS_FMP4_SCHEMA }) {
+        // 推流协议最后注销。它还注册着时，新的推流端因为已关流而被拒绝；否则会创建新的流，但其他协议的名字还被占用
+        // The protocol of the publisher is unregistered last. While it is still registered, a new publisher is refused because the stream is closed.
+        // Otherwise a new stream would be created while the names of the other protocols are still in use
+        auto &list = origin && origin->getSchema() == schema ? last : ret;
+        // 直接代理的源不经过本对象，仍使用替换前的名字
+        // The source that is proxied directly does not pass through this object, so it still uses the name before being replaced
+        for (auto &stream : std::set<std::string> { _tuple.stream, _origin_stream }) {
+            auto src = MediaSource::find(schema, _tuple.vhost, _tuple.app, stream);
+            try {
+                if (src && src->getMuxer().get() == this) {
+                    list.emplace_back(std::move(src));
+                }
+            } catch (std::exception &) {
+                // 同名的另一个源，其监听者已释放
+                // Another source with the same name, whose listener has been released
+            }
+        }
+    }
+    // 推流端的源不一定已注册，但在注销完之前都不能释放，否则同时关流的其他线程不知道推流协议
+    // The source of the publisher may not be registered, but it must not be released before all of them are unregistered, otherwise another thread that
+    // closes the stream at the same time does not know the protocol of the publisher
+    last.emplace_back(std::move(origin));
+    ret.insert(ret.end(), last.begin(), last.end());
+    return ret;
+}
+
+void MultiMediaSourceMuxer::unregistSources(const std::vector<MediaSource::Ptr> &sources) {
+    for (auto &src : sources) {
         try {
-            if (src && src != skip && src->getMuxer().get() == this) {
+            if (src) {
                 src->unregist();
             }
         } catch (std::exception &ex) {
             WarnL << "Exception occurred: " << ex.what();
         }
-    };
-    // 推流端的源最后注销。它还注册着时，新的推流端因为已关流而被拒绝；否则会创建新的流，但其他协议的名字还被占用
-    // The source of the publisher is the last one. While it is still registered, a new publisher is refused because the stream is closed. Otherwise a new
-    // stream would be created while the names of the other protocols are still in use
-    auto origin = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
-    for (auto schema : { RTMP_SCHEMA, RTSP_SCHEMA, FMP4_SCHEMA, TS_SCHEMA, HLS_SCHEMA, HLS_FMP4_SCHEMA }) {
-        // enableVhost关闭时，媒体源的vhost可能与复用器的不同
-        // The vhost of the sources may be different from the one of the muxer if enableVhost is off
-        MediaSource::for_each_media([&](const MediaSource::Ptr &src) { unregist(src, origin); }, schema, "", _tuple.app, _tuple.stream);
     }
-    unregist(origin, nullptr);
 }
 
 template <typename T>
@@ -813,9 +834,6 @@ static void forbidRegist(const std::shared_ptr<T> &muxer) {
 }
 
 bool MultiMediaSourceMuxer::close(MediaSource &sender) {
-    // 推流端被通知断开后可能立即释放它的源，因此在此持有，确保最后才注销
-    // The publisher may release its source as soon as it is told to disconnect, so hold it here to make sure that it is unregistered last
-    auto src = _track_listener.lock();
     EventPoller::Ptr poller;
     std::weak_ptr<MediaSourceEvent> listener;
     std::shared_ptr<FramePacedSender> paced_sender;
@@ -835,7 +853,7 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
             // It has been closed, do not tell the listener again. The other thread may not have unregistered all protocols yet, so unregister them
             // before returning here, too
             lck.unlock();
-            unregistSources();
+            unregistSources(getSources());
             return true;
         }
         if (poller != _poller || _listener.owner_before(current) || current.owner_before(_listener)) {
@@ -868,7 +886,7 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
         // 返回后可能立即创建同名的流，因此先注销所有协议，否则新流会因为协议已存在而注册失败
         // A stream with the same name may be created right after returning, so unregister all protocols first, otherwise the new stream fails
         // to register them because they already exist
-        unregistSources();
+        unregistSources(getSources());
     }
     poller->async([strong_self, strong_sender, listener, paced_sender, retained]() {
         if (paced_sender) {
@@ -876,6 +894,10 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
             // The owner thread may have just been changed to the current one, so wait for the output in the previous thread to finish first
             paced_sender->waitOutput();
         }
+        // 监听者被通知后可能立即释放源，因此先取出并持有，注销后才释放。源在注销前不再被引用时，如果同名的新流刚好注册，它的注销事件会丢失
+        // The listener may release a source as soon as it is told, so get and hold them first, and release them after they are unregistered. If a source is
+        // not referenced any more before that, its unregistration event is lost in case a new stream with the same name is registered at that moment
+        auto sources = strong_self->getSources();
         try {
             if (auto strong_listener = listener.lock()) {
                 strong_listener->close(strong_sender ? *strong_sender : MediaSource::NullMediaSource());
@@ -885,10 +907,7 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
             // It is marked as closed and this is not executed again, so the objects are still cleared if the listener throws an exception
             WarnL << "Exception occurred: " << ex.what();
         }
-        // 必须在析构之前注销：不再被引用后，其他线程查找媒体源时可能先把它移出表，析构时就不会再触发注销事件
-        // Unregister them before they are destroyed: once a source is not referenced any more, another thread that searches for sources may remove it from
-        // the table first, and the unregistration event is not triggered any more when it is destroyed
-        strong_self->unregistSources();
+        unregistSources(sources);
         // 以下协议在析构时会写入缓存的数据，如果尚未注册则会在那时注册，可能与返回后创建的同名流冲突；fmp4在写入数据前就已注册
         // The following protocols write their cached data when they are destroyed. If they are not registered yet, they would be registered at
         // that time, which may conflict with a stream with the same name that is created after returning. fmp4 is registered before writing any

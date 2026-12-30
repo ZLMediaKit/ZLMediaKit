@@ -55,6 +55,9 @@ atomic<uint32_t> s_paced_sender_ms { 0 };
 // 是否在另一个线程返回推流鉴权结果，相当于使用webhook
 // Whether the result of the publishing authentication is returned in another thread, like when webhook is used
 atomic<bool> s_async_reply { false };
+// 推流鉴权时替换的流名字
+// The stream name which is replaced by the publishing authentication
+string s_stream_replace;
 EventPoller::Ptr s_poller;
 EventPoller::Ptr s_other_poller;
 DevChannel::Ptr s_device;
@@ -130,6 +133,28 @@ size_t sourceCount(const string &stream) {
         ret += findSource(schema, stream) ? 1 : 0;
     }
     return ret;
+}
+
+// 修改开关类的配置并重新加载
+// Change the configs which are switches, and load them again
+void setConfig(const vector<string> &keys, bool enable) {
+    // 重新加载时，所有线程都不能读取
+    // No thread can read the config while it is being loaded again
+    s_poller->sync([&]() {
+        s_other_poller->sync([&]() {
+            for (auto &key : keys) {
+                mINI::Instance()[key] = enable;
+            }
+            NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
+        });
+    });
+}
+
+// 推流端的源是否直接作为该协议的输出，默认开启；关闭后它不注册，由复用器输出所有协议
+// Whether the source of the publisher is used as the output of its protocol directly, which is on by default. If it is off, that source is not registered,
+// and all protocols are output by the muxer
+void setDirectProxy(bool enable) {
+    setConfig({ Rtmp::kDirectProxy, Rtsp::kDirectProxy }, enable);
 }
 
 // 解除监听，并等待其他线程正在执行的回调结束，因为回调会访问用例的局部变量
@@ -460,11 +485,14 @@ void testContinue(const string &schema, bool drop) {
 // The stream is closed again in the unregistration event while it is being closed
 enum class CloseAgain { kNo, kSameThread, kOtherThread };
 
-// 关流过程中，在每个注销事件里重新推流。推流端的源最后注销，在此之前新的推流端被拒绝，不会先接受后断开，也不会接管正在关闭的源；之后则是完整的新流
-// Publish again in each unregistration event while the stream is being closed. The source of the publisher is unregistered last. A new publisher is refused
-// before that, instead of being accepted and then disconnected, or taking over the source that is being closed. After that, it is a complete new stream
-void testPublishWhenClosing(const string &schema, bool owner_thread, CloseAgain again) {
-    auto stream = "publish_when_closing_" + schema + to_string(owner_thread) + to_string((int)again);
+// 关流过程中，在每个注销事件里重新推流。推流协议最后注销，在此之前新的推流端被拒绝，不会先接受后断开，也不会接管正在关闭的源；之后则是完整的新流
+// Publish again in each unregistration event while the stream is being closed. The protocol of the publisher is unregistered last. A new publisher is
+// refused before that, instead of being accepted and then disconnected, or taking over the source that is being closed. After that, it is a complete new
+// stream
+void testPublishWhenClosing(const string &schema, bool owner_thread, CloseAgain again, bool direct_proxy = true) {
+    auto stream = "publish_when_closing_" + schema + to_string(owner_thread) + to_string((int)again) + to_string(direct_proxy);
+    setDirectProxy(direct_proxy);
+    onceToken token2(nullptr, []() { setDirectProxy(true); });
     Publisher first(schema, stream, 1);
     auto src = findSource(schema, stream);
     Publisher others[4];
@@ -516,13 +544,48 @@ void testPublishWhenClosing(const string &schema, bool owner_thread, CloseAgain 
     expected.erase(find(expected.begin(), expected.end(), schema));
     expected.emplace_back(schema);
     expect(order == expected && left == 0, "unexpected order of the unregistration events");
-    // 注销时已不再被引用的源，可能被其他线程先移出表而漏发事件
-    // If a source is not referenced any more when it is unregistered, another thread may remove it from the table first, and the event is lost
+    // 注销时源已不再被引用的话，如果同名的新流刚好注册，会漏发事件
+    // If a source is not referenced any more when it is unregistered, the event is lost in case a new stream with the same name is registered at that moment
     expect(alive, "a source is destroyed before it is unregistered");
     expect(refused == 3 && !others[3].refused(), "a new publisher is accepted while the stream is still being closed");
     waitFor([&]() { return first.closed(); }, "the publisher is not disconnected");
     waitFor([&]() { return sourceCount(stream) == schemas().size(); }, "not all protocols are registered after publishing again");
     expect(!others[3].closed() && !unexpected, "the new stream is interrupted");
+}
+
+// 推流鉴权时替换了流名字，推流端的源仍使用原来的名字。在其他线程关流，返回前同样要注销它，且最后注销
+// The stream name is replaced by the publishing authentication, and the source of the publisher still uses the original name. It must also be unregistered
+// before closing in another thread returns, and be the last one
+void testCloseReplaced(const string &schema) {
+    auto stream = "close_replaced_" + schema;
+    auto replaced = stream + "_new";
+    s_stream_replace = replaced;
+    onceToken token(nullptr, []() { s_stream_replace = ""; });
+    Publisher first;
+    first.publish(schema, stream, 1);
+    waitFor([&]() { return sourceCount(stream) == 1 && sourceCount(replaced) == schemas().size() - 1; }, "not all protocols are registered");
+    vector<string> order;
+    int tag;
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (!bRegist && (sender.getMediaTuple().stream == stream || sender.getMediaTuple().stream == replaced)) {
+            order.emplace_back(sender.getSchema());
+        }
+    });
+    onceToken token2(nullptr, [&]() { delListener(&tag); });
+    // 归属线程在关流返回后才能执行
+    // The owner thread can only continue after the closing returns
+    semaphore busy, resume;
+    s_other_poller->async([&]() {
+        busy.post();
+        resume.wait();
+    });
+    busy.wait();
+    auto closed = findSource(TS_SCHEMA, replaced)->close(true);
+    auto left = sourceCount(stream) + sourceCount(replaced);
+    resume.post();
+    expect(closed && !left, "the stream is still registered after closing");
+    expect(order.size() == schemas().size() && order.back() == schema, "the source of the publisher is not unregistered last");
+    waitFor([&]() { return first.closed(); }, "the publisher is not disconnected");
 }
 
 // 新的推流端接管时只替换复用器的监听者，不能访问各协议的输出，因为之前的归属线程可能正在关流并清空它们
@@ -1074,6 +1137,114 @@ private:
     EventPoller::Ptr _owner;
     vector<EventPoller::Ptr> _pollers;
 };
+
+// 被通知关流时立即释放源的监听者，例如拉流代理和WebRTC推流端
+// A listener that releases the source as soon as it is told to close, like a proxied stream and a WebRTC publisher
+struct HoldListener : public CloseListener {
+    bool close(MediaSource &sender) override {
+        _src = nullptr;
+        return CloseListener::close(sender);
+    }
+    MediaSource::Ptr _src;
+};
+
+struct HeldSource : public MediaSource, public MultiMediaSourceMuxer::Listener {
+    using MediaSource::MediaSource;
+    using MediaSource::regist;
+    int readerCount() override { return 0; }
+    void onAllTrackReady() override {}
+};
+
+// 监听者持有直接代理的源，被通知关流时释放它；这个源仍要在析构前注销，否则可能漏发事件。流名字被替换时，它使用原来的名字，在其他线程关流同样要在返回前注销
+// The listener holds the source that is proxied directly, and releases it when it is told to close. This source must still be unregistered before being
+// destroyed, otherwise the event may be lost. It uses the original name if the stream name is replaced, and must also be unregistered before closing in
+// another thread returns
+void testCloseHeldSource(bool owner_thread, bool replace, bool enable_vhost) {
+    auto stream = "close_held_source" + to_string(owner_thread) + to_string(replace) + to_string(enable_vhost);
+    MediaTuple tuple("test_vhost", "live", stream);
+    setConfig({ General::kEnableVhost }, enable_vhost);
+    onceToken token2(nullptr, []() { setConfig({ General::kEnableVhost }, false); });
+    ProtocolOption option;
+    option.enable_rtmp = option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = option.enable_ts = option.enable_fmp4 = false;
+    option.stream_replace = replace ? stream + "_replaced" : "";
+    auto listener = make_shared<HoldListener>();
+    MultiMediaSourceMuxer::Ptr muxer;
+    s_poller->sync([&]() {
+        muxer = make_shared<MultiMediaSourceMuxer>(tuple, 0.0f, option);
+        muxer->setMediaListener(listener);
+        auto src = make_shared<HeldSource>(RTMP_SCHEMA, tuple);
+        src->setListener(muxer);
+        src->regist();
+        listener->setOwnerPoller(s_poller);
+        listener->_src = src;
+    });
+    int unregisted = 0;
+    bool alive = false;
+    NoticeCenter::Instance().addListener(&tuple, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (!bRegist && sender.getMediaTuple().stream == stream) {
+            ++unregisted;
+            try {
+                sender.shared_from_this();
+                alive = true;
+            } catch (bad_weak_ptr &) {
+            }
+        }
+    });
+    onceToken token(nullptr, [&]() { delListener(&tuple); });
+    bool found = false;
+    auto close = [&]() {
+        muxer->close(MediaSource::NullMediaSource());
+        found = MediaSource::find(RTMP_SCHEMA, tuple.vhost, tuple.app, stream) != nullptr;
+    };
+    if (owner_thread) {
+        s_poller->sync(close);
+    } else {
+        // 归属线程在关流返回后才能执行
+        // The owner thread can only continue after the closing returns
+        semaphore busy, resume;
+        s_poller->async([&]() {
+            busy.post();
+            resume.wait();
+        });
+        busy.wait();
+        close();
+        resume.post();
+    }
+    s_poller->sync([&]() { muxer = nullptr; });
+    expect(!found, "the source is still registered after closing");
+    expect(unregisted == 1 && alive, "the source is destroyed before it is unregistered");
+}
+
+// 关闭直接代理时，推流端的源没有注册，且可能在被通知关流时就已释放；此时又关流，推流协议仍要最后注销
+// If the direct proxy is off, the source of the publisher is not registered, and it may be released as soon as the publisher is told to close. If the
+// stream is closed again at this moment, the protocol of the publisher is still unregistered last
+void testCloseReleasedOrigin() {
+    string stream = "close_released_origin";
+    auto listener = make_shared<HoldListener>();
+    shared_ptr<Device> device;
+    vector<string> order;
+    NoticeCenter::Instance().addListener(&order, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (!bRegist && sender.getMediaTuple().stream == stream) {
+            order.emplace_back(sender.getSchema());
+            if (order.size() == 1) {
+                device->close(MediaSource::NullMediaSource());
+            }
+        }
+    });
+    onceToken token(nullptr, [&]() { delListener(&order); });
+    s_poller->sync([&]() {
+        device = createDevice(stream, true);
+        device->setMediaListener(listener);
+        auto origin = make_shared<HeldSource>(RTSP_SCHEMA, device->getMediaTuple());
+        device->setTrackListener(origin);
+        listener->setOwnerPoller(s_poller);
+        listener->_src = std::move(origin);
+        inputAudios(device);
+        device->close(MediaSource::NullMediaSource());
+        device = nullptr;
+    });
+    expect(order == vector<string>({ RTMP_SCHEMA, FMP4_SCHEMA, TS_SCHEMA, RTSP_SCHEMA }), "the protocol of the publisher is not unregistered last");
+}
 
 // 监听者的归属线程可能自行变更，例如国标推流的连接换到另一个线程，关流时必须查询最新的
 // The owner thread of a listener may change by itself, e.g. the connection of a GB28181 stream moves to another thread, so the latest one must be
@@ -1932,6 +2103,7 @@ void startServer() {
         option.enable_rtmp = option.enable_rtsp = option.enable_ts = option.enable_fmp4 = true;
         option.rtmp_demand = option.rtsp_demand = option.ts_demand = option.fmp4_demand = false;
         option.max_track = 1;
+        option.stream_replace = s_stream_replace;
         if (s_async_reply) {
             s_other_poller->async([invoker, option]() { invoker("", option); }, false);
             return;
@@ -2015,6 +2187,11 @@ int main() {
             run(schema + " publish when closing" + suffix, [&]() { testPublishWhenClosing(schema, true, again); });
             run(schema + " publish when closing from other thread" + suffix, [&]() { testPublishWhenClosing(schema, false, again); });
         }
+        run(schema + " publish when closing without direct proxy", [&]() { testPublishWhenClosing(schema, true, CloseAgain::kNo, false); });
+        run(schema + " publish when closing from other thread without direct proxy", [&]() {
+            testPublishWhenClosing(schema, false, CloseAgain::kNo, false);
+        });
+        run(schema + " close when the stream name is replaced", [&]() { testCloseReplaced(schema); });
         run(schema + " listener when taking over", [&]() { testTakeOverListener(schema); });
         run(schema + " paced sender when taking over", [&]() { testTakeOverPacedSender(schema); });
         run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });
@@ -2049,6 +2226,14 @@ int main() {
 
     run("close after the owner thread is changed", testCloseAfterOwnerChanged);
     run("close from other thread", testCloseFromOtherThread);
+    for (auto enable_vhost : { false, true }) {
+        for (auto replace : { false, true }) {
+            auto suffix = string(replace ? " with another name" : "") + (enable_vhost ? " and vhost" : "");
+            run("close when the listener holds the source" + suffix, [&]() { testCloseHeldSource(true, replace, enable_vhost); });
+            run("close from other thread when the listener holds the source" + suffix, [&]() { testCloseHeldSource(false, replace, enable_vhost); });
+        }
+    }
+    run("close again when the source of the publisher is released", testCloseReleasedOrigin);
     run("closing fixes the owner thread", []() { testCloseFixesOwner(true); });
     run("closing from other thread fixes the owner thread", []() { testCloseFixesOwner(false); });
     run("close while the owner thread is queried", testCloseWhileQuerying);

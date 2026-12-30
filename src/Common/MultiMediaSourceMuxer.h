@@ -251,7 +251,10 @@ protected:
 
 private:
     void interceptEvents();
-    void unregistSources();
+    // 获取本对象已注册的源，推流协议的在最后；关流后不会再有新的源注册
+    // Get the registered sources of this object, the one of the protocol of the publisher is the last. No source is registered any more after closing
+    std::vector<MediaSource::Ptr> getSources() const;
+    static void unregistSources(const std::vector<MediaSource::Ptr> &sources);
     void createGopCacheIfNeed();
     std::shared_ptr<MediaSinkInterface> makeRecorder(Recorder::type type);
 
@@ -268,6 +271,9 @@ private:
     std::function<void(const Frame::Ptr &frame)> _on_frame;
     std::shared_ptr<class FramePacedSender> _paced_sender;
     MediaTuple _tuple;
+    // 被stream_replace替换前的名字
+    // The name before it is replaced by stream_replace
+    std::string _origin_stream;
     ProtocolOption _option;
     toolkit::Ticker _last_check;
     std::unordered_map<int, Stamp> _stamps;
