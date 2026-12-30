@@ -235,9 +235,11 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
                 // 也可能是rtcp，两者的版本号位置相同
                 // It may be rtcp as well, the version is at the same position in both of them
                 if ((uint8_t)next_rtp[0] >> 6 != RtpPacket::kRtpVersion) {
-                    // 以'$'或ehome私有头开头时，说明实际上不是2字节的rtp头
-                    // If it begins with '$' or the ehome private header, it is not the 2-byte rtp header in fact
-                    if (!ssrc || (!interleaved && (data[cur] == '$' || isEhome(data + cur, len - cur)))) {
+                    // 以4字节的rtp头或ehome私有头开头时，说明实际上不是2字节的rtp头。长度的高字节也可能恰好是'$'，因此还要检查4字节的头之后是否为rtp或rtcp
+                    // If it begins with the 4-byte rtp header or the ehome private header, it is not the 2-byte rtp header in fact. The high byte of a length may happen to
+                    // be '$' as well, so it is also checked whether rtp or rtcp follows the 4-byte header
+                    bool is_interleaved = data[cur] == '$' && (uint8_t)next_rtp[kInterleavedSize] >> 6 == RtpPacket::kRtpVersion;
+                    if (!ssrc || (!interleaved && (is_interleaved || isEhome(data + cur, len - cur)))) {
                         break;
                     }
                     continue;

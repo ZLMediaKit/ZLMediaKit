@@ -623,6 +623,7 @@ string makeOther(char type) {
         case 'r': rtp[1] = (char)201; return rtp.substr(0, 8); // 最短的rtcp，即没有报告块的rr / the shortest rtcp, an rr without any report block
         case 'p': return string(100, 'p');                    // 私有数据 / private data
         case 'h': return string(256, 'p');                    // 它的长度字段像ehome私有头 / its length field looks like the ehome private header
+        case 'd': return string(('$' << 8) + 100, 'p');       // 它的长度字段像'$' / its length field looks like '$'
         case '1': return string(1, 'p');
         default: return string();                             // 空帧 / an empty frame
     }
@@ -960,7 +961,7 @@ int main() {
                 testRecoverDelivery(framing, residual);
             }
             for (int rtp_count : { 1, 2 }) {
-                for (auto others : { "o", "s", "r", "p", "1", "e", "pp", "ee", "pe", "sp", "re", "sr", "oo" }) {
+                for (auto others : { "o", "s", "r", "p", "d", "1", "e", "pp", "ee", "pe", "sp", "re", "sr", "oo" }) {
                     testRecoverMixed(framing, others, rtp_count);
                 }
                 for (bool known_ssrc : { false, true }) {
