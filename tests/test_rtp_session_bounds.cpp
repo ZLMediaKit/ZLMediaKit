@@ -14,6 +14,7 @@
 // 2) 真实 RtpSession 状态机：搜索得到的丢弃段比分包偏移量(2/4/260)更短时，长度不得下溢，且后续正常 rtp 必须能继续收到；
 //    恢复后再次错位也必须能恢复。覆盖2字节、4字节('$')和ehome的包头，以及不同的tcp分段。
 // 3) 残留数据恰好像rtp、首包被截断或包头也损坏、夹杂rtcp或其他ssrc、尚无ssrc或流对象、长时间无法恢复时，不得误判包头格式与ssrc，也不得缓存过多数据。
+// 4) 包头中的长度超过rtpMaxSize时，不得等待或跳过这个长度的数据，其后的包必须全部收到。
 // Regression tests for the recovery of the tcp context in RtpSession
 // 1) searchRtp: if there is a bogus match near the head of the buffer or not enough data, the returned position must be inside the buffer, and no data outside of
 //    it may be read (it used to be a heap out-of-bounds read, CWE-125). It only recovers if three packets follow each other with the same header format, and useless data must
@@ -22,6 +23,7 @@
 //    the session must recover again when the context is lost a second time. They cover the 2-byte, 4-byte ('$') and ehome headers and different tcp segments.
 // 3) If the residual data looks like rtp, the first packet is cut off or its header is damaged as well, there are rtcp packets or another ssrc, there is no ssrc or
 //    process yet, or it can not be recovered for a long time, the header format and the ssrc must not be misjudged, and not too much data may be cached.
+// 4) If the length in a packet header is greater than rtpMaxSize, data of this length must be neither waited for nor skipped, all packets after it must be received.
 
 #include <algorithm>
 #include <cstdint>
@@ -61,13 +63,13 @@ void writeU32BE(vector<char> &buf, size_t offset, uint32_t value) {
 
 // 在 buf 的 frame_offset 处写一帧 [2字节长度][12字节RTP头][payload]，SSRC 位于
 // frame_offset + 10。rtp_len 为长度字段值，等于 RTP 头 + payload 的总长。
-void writeFramedRtp(vector<char> &buf, size_t frame_offset, uint32_t ssrc, uint16_t rtp_len = 30) {
+void writeFramedRtp(vector<char> &buf, size_t frame_offset, uint32_t ssrc, uint16_t rtp_len = 30, uint16_t seq = 1) {
     buf[frame_offset] = (char)(rtp_len >> 8);
     buf[frame_offset + 1] = (char)(rtp_len & 0xff);
     buf[frame_offset + 2] = (char)0x80; // V=2
     buf[frame_offset + 3] = (char)96;   // PT=96
-    buf[frame_offset + 4] = 0;          // seq hi
-    buf[frame_offset + 5] = 1;          // seq lo
+    buf[frame_offset + 4] = (char)(seq >> 8);
+    buf[frame_offset + 5] = (char)(seq & 0xff);
     // timestamp 全 0
     writeU32BE(buf, frame_offset + 10, ssrc); // SSRC
 }
@@ -112,7 +114,7 @@ void testSearchTwoBytes() {
     for (uint32_t ssrc : { kSSRC, 0u }) {
         vector<char> buf(5 + 32 * 3, 0);
         for (int i = 0; i < 3; ++i) {
-            writeFramedRtp(buf, 5 + 32 * i, kSSRC);
+            writeFramedRtp(buf, 5 + 32 * i, kSSRC, 30, i);
         }
         auto ret = search(buf, 0, SIZE_MAX, ssrc);
         expect(ret.found && !ret.interleaved && ret.offset == 5, "it should recover from the first packet");
@@ -142,9 +144,9 @@ void testSearchTwoBytes() {
     vector<char> buf(32 * 3, 0);
     auto reset = [&](uint32_t ssrc0, uint32_t ssrc1, uint32_t ssrc2) {
         fill(buf.begin(), buf.end(), 0);
-        writeFramedRtp(buf, 0, ssrc0);
-        writeFramedRtp(buf, 32, ssrc1);
-        writeFramedRtp(buf, 64, ssrc2);
+        writeFramedRtp(buf, 0, ssrc0, 30, 1);
+        writeFramedRtp(buf, 32, ssrc1, 30, 2);
+        writeFramedRtp(buf, 64, ssrc2, 30, 3);
     };
     for (size_t other : { 32, 64 }) {
         for (int payload_type : { 97, 200 }) {
@@ -161,6 +163,21 @@ void testSearchTwoBytes() {
     expect(!search(buf).found && !search(buf, 0, SIZE_MAX, 0).found, "three packets without another one of the same ssrc must be rejected");
     reset(kSSRC, kSSRC, kSSRC);
     expect(!search(buf, 0, SIZE_MAX, kSSRC + 2).found, "packets with another ssrc must be rejected");
+
+    // ssrc未知时，相同ssrc的包序号也必须相接，包括回绕；已知时不要求
+    // If the ssrc is unknown, the sequence numbers of the packets with the same ssrc must follow each other as well, also if they wrap around; this is not required
+    // if it is known
+    struct {
+        uint16_t seq[3];
+        bool found;
+    } sequences[] = { { { 1, 2, 9 }, true }, { { 1, 9, 2 }, true }, { { 1, 9, 3 }, true }, { { 0xffff, 0, 9 }, true }, { { 1, 1, 1 }, false }, { { 2, 1, 0 }, false }, { { 1, 4, 5 }, false } };
+    for (auto &item : sequences) {
+        for (int i = 0; i < 3; ++i) {
+            writeFramedRtp(buf, 32 * i, kSSRC, 30, item.seq[i]);
+        }
+        expect(search(buf, 0, SIZE_MAX, 0).found == item.found, "the sequence numbers must follow each other if the ssrc is unknown");
+        expect(search(buf).found, "the sequence numbers do not matter if the ssrc is known");
+    }
 
     // rtp头无效、长度不吻合、长度小于rtp头、长度超过 rtpMaxSize 时不是恢复点
     // It is not a recovery point if an rtp header is invalid, or a length does not match, is less than the rtp header or greater than rtpMaxSize
@@ -195,16 +212,16 @@ void testSearchTwoBytes() {
     auto ret = search(large, 0, 1000);
     expect(!ret.found && ret.offset == 1000 - 15, "it must not wait for a packet greater than rtpMaxSize");
     expect(!search(large).found, "a packet greater than rtpMaxSize must be rejected");
-    // 首包正常而第二个包超长时，已知的ssrc也相同才能恢复；第二个包是其他ssrc或ssrc未知时，不足以确认
-    // If the first packet is normal and the second one is too large, it can only recover if both have the known ssrc; it is not enough to confirm it if the second
-    // one has another ssrc or the ssrc is unknown
-    reset(kSSRC, kSSRC, 0);
-    writeFramedRtp(buf, 32, kSSRC, 11 * 1024);
-    ret = search(buf);
-    expect(ret.found && ret.offset == 0, "it should recover from a normal packet followed by one greater than rtpMaxSize");
-    expect(!search(buf, 0, SIZE_MAX, 0).found, "it must not recover from a packet greater than rtpMaxSize if the ssrc is unknown");
-    writeFramedRtp(buf, 32, kSSRC + 1, 11 * 1024);
-    expect(!search(buf).found, "it must not recover from a packet greater than rtpMaxSize with another ssrc");
+    // 首包正常而第二个包超长时，两者的ssrc相同才能恢复
+    // If the first packet is normal and the second one is too large, it can only recover if both have the same ssrc
+    for (uint32_t ssrc : { kSSRC, 0u }) {
+        reset(kSSRC, kSSRC, 0);
+        writeFramedRtp(buf, 32, kSSRC, 11 * 1024, 2);
+        ret = search(buf, 0, SIZE_MAX, ssrc);
+        expect(ret.found && ret.offset == 0, "it should recover from a normal packet followed by one greater than rtpMaxSize");
+        writeFramedRtp(buf, 32, kSSRC + 1, 11 * 1024, 2);
+        expect(!search(buf, 0, SIZE_MAX, ssrc).found, "it must not recover from a packet greater than rtpMaxSize with another ssrc");
+    }
 }
 
 // 4字节的rtp头('$' + 通道号 + 2字节长度)：恢复点必须包含'$'和通道号
@@ -577,17 +594,23 @@ void testRecoverMixed(Framing framing, int payload_type, size_t size, int rtp_co
     expect(session->received == expected, name + ": all packets should be received, received: " + to_string(session->received.size()));
 }
 
-// 每隔一个或两个正常包就有一个超过rtpMaxSize的包时，正常包必须全部收到
-// If there is a packet greater than rtpMaxSize after each normal packet or after every two of them, all normal packets must be received
-void testRecoverTooLarge(Framing framing, int normal_count) {
-    auto name = "framing=" + to_string(framing) + " normal_count=" + to_string(normal_count);
+// 每隔一个或两个正常包就有一个超过rtpMaxSize的包时，正常包必须全部收到；首包就超长时ssrc尚未知
+// If there is a packet greater than rtpMaxSize after each normal packet or after every two of them, all normal packets must be received; the ssrc is not known yet
+// if the first packet is too large
+void testRecoverTooLarge(Framing framing, int normal_count, bool known_ssrc) {
+    auto name = "framing=" + to_string(framing) + " normal_count=" + to_string(normal_count) + " known_ssrc=" + to_string(known_ssrc);
     auto session = make_shared<RecoverySession>();
     vector<string> expected;
+    if (!known_ssrc) {
+        session->feed(makeDamagedFrame(framing, 0, true));
+    }
     for (uint16_t seq = 0; seq < 20; ++seq) {
         expected.emplace_back(makeRtp(seq, false));
         session->feed(makeFrame(framing, expected.back(), seq == 0));
         if (seq % normal_count == 0) {
-            session->feed(makeDamagedFrame(framing, 100 + seq, true));
+            // 序号与前一个包相接
+            // Its sequence number follows the packet before it
+            session->feed(makeDamagedFrame(framing, seq + 1, true));
         }
     }
     // 最后需要后续的包才能确认恢复点
@@ -595,6 +618,136 @@ void testRecoverTooLarge(Framing framing, int normal_count) {
     session->feed(makeFrame(framing, makeRtp(20, false), false) + makeFrame(framing, makeRtp(21, false), false));
     session->received.resize((std::min)(session->received.size(), expected.size()));
     expect(session->received == expected, name + ": all normal packets should be received, received: " + to_string(session->received.size()));
+}
+
+// 一个包的长度字段损坏为超过rtpMaxSize的值，其后的包必须全部收到，无论是逐个到达，还是与它一次到达；损坏时可能正在搜索
+// The length field of a packet is damaged and greater than rtpMaxSize. All packets after it must be received, whether they arrive one by one or together with it. A
+// search may be running at this time
+void testDamagedLength(Framing framing, bool searching, bool at_once) {
+    auto name = "framing=" + to_string(framing) + " searching=" + to_string(searching) + " at_once=" + to_string(at_once);
+    auto session = make_shared<RecoverySession>();
+    vector<string> expected, frames;
+    auto add = [&](uint16_t seq) {
+        expected.emplace_back(makeRtp(seq, false));
+        frames.emplace_back(makeFrame(framing, expected.back(), seq == 0));
+    };
+    add(0);
+    if (searching) {
+        frames.emplace_back(makeBadFrame(1));
+        expected.emplace_back(frames.back().substr(2));
+        frames.emplace_back("residual data");
+        add(2);
+    }
+    auto rtp = makeRtp(3, false);
+    auto damaged = makeFrame(framing, rtp, false);
+    auto length = damaged.size() - rtp.size() - 2 - (framing == kEhomeFirst || framing == kEhomeEach);
+    damaged[length] = (char)(12000 >> 8);
+    damaged[length + 1] = (char)(12000 & 0xff);
+    frames.emplace_back(damaged);
+    // 总长度超过损坏的长度
+    // They are longer than the damaged length in total
+    for (uint16_t seq = 4; seq < 60; ++seq) {
+        add(seq);
+    }
+    string all;
+    size_t fed = 0;
+    for (auto &frame : frames) {
+        if (at_once) {
+            all += frame;
+        } else {
+            session->feed(frame);
+            // 除了损坏的包与残留数据，最多还有两个包等待确认，不能等到收满损坏的长度
+            // Except for the damaged packet and the residual data, at most two packets are waiting to be confirmed, not all the data of the damaged length
+            expect(session->received.size() + 3 + searching >= ++fed, name + ": the packets should be received in time, received: " + to_string(session->received.size()));
+        }
+    }
+    session->feed(all);
+    expect(session->received == expected, name + ": all packets after the damaged length should be received, received: " + to_string(session->received.size()));
+}
+
+// 包之间残留几个字节，使其后的包头被误读为超长时，紧接着的包也不得丢失；长度恰好等于rtpMaxSize的包是正常的
+// A few bytes remain between two packets, so the next header is misread as too large; the packet right after them must not be lost either. A packet whose length is
+// exactly rtpMaxSize is normal
+void testMisreadLength(Framing framing) {
+    // 最后一个会被误读为ehome私有头
+    // The last one is misread as the ehome private header
+    for (auto &residual : { string("\xff"), string("\xff\xff"), string("\x01\x00\x02", 3) }) {
+        if (framing == kEhomeEach && residual[0] == 1) {
+            // 下一个包的私有头会被当成长度，不是超长
+            // The private header of the next packet is taken as the length, which is not too large
+            continue;
+        }
+        auto session = make_shared<RecoverySession>();
+        vector<string> expected;
+        for (uint16_t seq = 0; seq < 10; ++seq) {
+            auto rtp = makeRtp(seq, false);
+            // ehome的rtp会多一个字节'\r'
+            // The ehome rtp has another byte '\r'
+            rtp.resize(seq == 5 ? 10 * 1024 - (framing == kEhomeFirst || framing == kEhomeEach) : 300, 'A');
+            expected.emplace_back(rtp);
+            session->feed(makeFrame(framing, rtp, seq == 0) + (seq ? "" : residual));
+        }
+        expect(session->received == expected, "framing=" + to_string(framing) + " residual=" + to_string(residual.size()) + ": all packets should be received, received: "
+                   + to_string(session->received.size()));
+    }
+}
+
+// 重新加载配置后，已建立的连接也使用新的rtpMaxSize
+// After the config is reloaded, the existing connections use the new rtpMaxSize as well
+void testReloadMaxSize() {
+    auto session = make_shared<RecoverySession>();
+    vector<string> expected;
+    uint16_t seq = 0;
+    auto reload = [](int max_size) {
+        using namespace toolkit;
+        mINI::Instance()[Rtp::kRtpMaxSize] = max_size;
+        NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
+    };
+    auto feed = [&](size_t size, bool received) {
+        auto rtp = makeRtp(seq, false);
+        rtp.resize(size, 'A');
+        if (received) {
+            expected.emplace_back(rtp);
+        }
+        session->feed(makeFrame(kTwoBytes, rtp, seq++ == 0));
+    };
+    reload(20);
+    feed(15 * 1024, true);
+    reload(10);
+    feed(15 * 1024, false);
+    for (int i = 0; i < 3; ++i) {
+        feed(300, true);
+    }
+    reload(20);
+    feed(15 * 1024, true);
+    reload(10);
+    expect(session->received == expected, "the new rtpMaxSize should be used after it is reloaded, received: " + to_string(session->received.size()));
+}
+
+// 首包真的超长且ssrc未知时，不得将它的内容误判为rtp，即使其中有多个包头相接，ssrc也相同
+// If the first packet is really too large and the ssrc is unknown, its content must not be misjudged as rtp, even if there are headers with the same ssrc in it which
+// follow each other according to their lengths
+void testTooLargeContent(Framing framing) {
+    auto session = make_shared<RecoverySession>();
+    auto rtp = makeRtp(0, false);
+    rtp.resize(60000, 'A');
+    vector<char> content(64, 0);
+    writeFramedRtp(content, 0, kSSRC);
+    writeFramedRtp(content, 32, kSSRC);
+    for (size_t pos = 1000; pos + 1000 < rtp.size(); pos += content.size()) {
+        rtp.replace(pos, content.size(), content.data(), content.size());
+    }
+    auto frame = makeFrame(framing, rtp, true);
+    for (size_t pos = 0; pos < frame.size(); pos += 1400) {
+        session->feed(frame.substr(pos, 1400));
+    }
+    vector<string> expected;
+    for (uint16_t seq = 1; seq < 10; ++seq) {
+        expected.emplace_back(makeRtp(seq, false));
+        session->feed(makeFrame(framing, expected.back(), false));
+    }
+    expect(session->received == expected, "framing=" + to_string(framing) + ": the content of a packet that is too large must not be misjudged, received: "
+               + to_string(session->received.size()));
 }
 
 // 第三个包的rtp头一到达，前两个包就必须交付，不能等到之后再收到数据
@@ -684,6 +837,7 @@ int main() {
         testSearchTwoBytes();
         testSearchInterleaved();
         testRecoverAfterShortDiscard();
+        testReloadMaxSize();
         for (auto framing : { kTwoBytes, kFourBytes, kEhomeFirst, kEhomeEach }) {
             testRecoverAgain(framing);
             testRecoverTruncated(framing);
@@ -694,7 +848,16 @@ int main() {
                 testRecoverMixed(framing, 97, 28, rtp_count);
                 testRecoverMixed(framing, 200, 28, rtp_count);
                 testRecoverMixed(framing, 201, 8, rtp_count);
-                testRecoverTooLarge(framing, rtp_count);
+                for (bool known_ssrc : { false, true }) {
+                    testRecoverTooLarge(framing, rtp_count, known_ssrc);
+                }
+            }
+            testTooLargeContent(framing);
+            testMisreadLength(framing);
+            for (bool searching : { false, true }) {
+                for (bool at_once : { false, true }) {
+                    testDamagedLength(framing, searching, at_once);
+                }
             }
             for (bool known_ssrc : { false, true }) {
                 for (size_t stuffing = 0; stuffing < 8; ++stuffing) {

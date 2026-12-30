@@ -89,14 +89,6 @@ void RtpSession::onRtpPacket(const char *data, size_t len) {
         WarnP(this) << "Not rtp packet";
         return;
     }
-    if (!_is_udp) {
-        GET_CONFIG(uint32_t, rtpMaxSize, Rtp::kRtpMaxSize);
-        if (len > 1024 * rtpMaxSize) {
-            _search_rtp = true;
-            WarnL << "rtp包长度异常(" << len << ")，发送端可能缓存溢出并覆盖，开始搜索ssrc以便恢复上下文";
-            return;
-        }
-    }
 
     // 未设置ssrc时，尝试获取ssrc  [AUTO-TRANSLATED:30f31a81]
     // Try to get ssrc when ssrc is not set
@@ -137,6 +129,14 @@ void RtpSession::onRtpPacket(const char *data, size_t len) {
         }
     }
     _ticker.resetTime();
+}
+
+const char *RtpSession::onRtpTooLarge(const char *data, size_t len) {
+    WarnL << "rtp包长度异常(" << len << ")，发送端可能缓存溢出并覆盖，开始搜索ssrc以便恢复上下文";
+    _search_rtp = true;
+    // 只丢弃一个字节，其后的数据可能都是正常的包
+    // Only one byte is discarded, the data after it may be normal packets
+    return data + 1;
 }
 
 ssize_t RtpSession::onRecvHeader(const char *data, size_t len) {
@@ -204,19 +204,17 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
             bool same_ssrc = false;
             for (; following < kFollowingCount; ++following) {
                 size_t rtp_len = (uint8_t)data[cur] << 8 | (uint8_t)data[cur + 1];
-                bool too_large = rtp_len > 1024 * rtpMaxSize;
-                if (too_large && ssrc) {
-                    // 超长包如果ssrc也相同(循环后检查)，就是流中真实的包，收到后会因超长而重新搜索，因此不必再检查其后的包，否则会连首个rtp一起丢弃。
-                    // ssrc未知时，这两个ssrc都来自待检查的数据，不足以确认
-                    // If the packet that is too large has the same ssrc (checked after the loop), it is a real packet of the stream, and the search starts
-                    // again when it is received, so the packets after it are not checked, otherwise the first rtp would be discarded as well. If the ssrc is
-                    // unknown, both of them come from the data being checked, which is not enough to confirm it
+                if (rtp_len > 1024 * rtpMaxSize) {
+                    // 首个rtp之后的超长包如果ssrc也相同(循环后检查)，就是流中真实的包，读到它的长度时会重新搜索，因此不必再检查其后的包，否则会连首个rtp一起丢弃
+                    // If a packet that is too large follows the first rtp and has the same ssrc (checked after the loop), it is a real packet of the stream,
+                    // and the search starts again when its length is read, so the packets after it are not checked, otherwise the first rtp would be discarded
+                    // as well
                     following = kFollowingCount;
                     break;
                 }
                 // 首个必须是rtp，其后的可能是rtcp
                 // The first one must be rtp, the later ones may be rtcp
-                if (too_large || rtp_len < (following ? kMinRtcpSize : kHeaderSize)) {
+                if (rtp_len < (following ? kMinRtcpSize : kHeaderSize)) {
                     break;
                 }
                 cur += kLengthSize + rtp_len + prefix_size;
@@ -233,7 +231,11 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
                 }
                 uint32_t next_ssrc = 0;
                 getSSRC(next_rtp, kHeaderSize, next_ssrc);
-                same_ssrc = same_ssrc || next_ssrc == rtp_ssrc;
+                // ssrc未知时，两个ssrc都来自待检查的数据，不足以确认，因此序号也必须相接，中间可能有其他包
+                // If the ssrc is unknown, both of them come from the data being checked, which is not enough to confirm it, so the sequence numbers must follow
+                // each other as well, there may be another packet between them
+                uint16_t seq_diff = ((uint8_t)next_rtp[2] << 8 | (uint8_t)next_rtp[3]) - ((uint8_t)rtp[2] << 8 | (uint8_t)rtp[3]);
+                same_ssrc = same_ssrc || (next_ssrc == rtp_ssrc && (ssrc || (seq_diff && seq_diff <= kFollowingCount)));
             }
             // 其中一个可以是rtcp或其他ssrc的rtp
             // One of them may be rtcp or rtp with another ssrc

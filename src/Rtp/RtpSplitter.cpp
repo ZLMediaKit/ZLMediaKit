@@ -11,7 +11,13 @@
 #if defined(ENABLE_RTPPROXY)
 #include <string.h>
 #include "RtpSplitter.h"
+#include "Common/config.h"
 namespace mediakit{
+
+RtpSplitter::RtpSplitter() {
+    GET_CONFIG(uint32_t, rtpMaxSize, Rtp::kRtpMaxSize);
+    _rtp_max_size = &rtpMaxSize;
+}
 
 ssize_t RtpSplitter::onRecvHeader(const char *data,size_t len){
     // 忽略偏移量  [AUTO-TRANSLATED:7fbc3d5d]
@@ -88,8 +94,11 @@ const char *RtpSplitter::onSearchPacketTail(const char *data, size_t len) {
 const char *RtpSplitter::onSearchPacketTail_l(const char *data, size_t len) {
     // 这是rtp包  [AUTO-TRANSLATED:627d4881]
     // This is an rtp packet
-    uint16_t length = (((uint8_t *) data)[0] << 8) | ((uint8_t *) data)[1];
-    if (len < (size_t)(length + 2)) {
+    size_t length = (((uint8_t *) data)[0] << 8) | ((uint8_t *) data)[1];
+    if (length > 1024 * *_rtp_max_size) {
+        return onRtpTooLarge(data + 2 - _offset, length);
+    }
+    if (len < length + 2) {
         // 数据不够  [AUTO-TRANSLATED:72802244]
         // Not enough data
         return nullptr;
