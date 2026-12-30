@@ -17,6 +17,11 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 #include "Common/config.h"
 #include "Network/Socket.h"
 #include "Poller/EventPoller.h"
@@ -269,6 +274,40 @@ void expectBindFailure(const EventPoller::Ptr &poller, uint16_t peer_port) {
     expect(server->allocationTransactionId().empty(), "bind failure must not record a transaction ID");
 }
 
+#if !defined(_WIN32)
+// 文件描述符耗尽时应回复508。必须是第一次分配，此时才初始化端口池，arm64曾因为取随机数需要打开文件而抛异常，不回复客户端
+// The response must be 508 if the file descriptors are used up. It must be the first allocation, because the pool of ports is initialized
+// then. On arm64, a file had to be opened there to get a random number, which threw, and the client got no response
+void testAllocateWithoutFreeFd() {
+    auto poller = EventPollerPool::Instance().getPoller();
+    auto server = make_shared<TestIceServer>(poller);
+    auto pair = makePair(poller, "127.0.0.1", 39999);
+    auto request = makeRequest(StunPacket::Method::ALLOCATE, "allocate0000");
+
+    // 将上限设为最小的可用文件描述符，已打开的不受影响
+    // Set the limit to the lowest available file descriptor, those already open are not affected
+    int fd = ::open("/dev/null", O_RDONLY);
+    ::close(fd);
+    struct rlimit limit;
+    getrlimit(RLIMIT_NOFILE, &limit);
+    auto old_limit = limit;
+    limit.rlim_cur = fd;
+    setrlimit(RLIMIT_NOFILE, &limit);
+    string error;
+    try {
+        server->handleAllocateRequest(request, pair);
+    } catch (const exception &ex) {
+        error = ex.what();
+    }
+    setrlimit(RLIMIT_NOFILE, &old_limit);
+
+    expect(error.empty(), "Allocate must not throw without a free file descriptor: " + error);
+    expectResponse(server->response(), StunPacket::Class::ERROR_RESPONSE, StunPacket::Method::ALLOCATE,
+                   StunAttrErrorCode::Code::InsuficientCapacity);
+    expect(!server->hasAllocation(), "Allocate without a free file descriptor must not create an allocation");
+}
+#endif
+
 void testAllocateInvalidLocalIp() {
     // 192.0.2.1为文档专用地址，不会是本机地址
     // 192.0.2.1 is reserved for documentation, so it is never a local address
@@ -279,7 +318,10 @@ void testAllocateInvalidLocalIp() {
     NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
 }
 
-#if !defined(_WIN32)
+// 占用者与中继绑定的地址相同，且没有开启端口复用，所以各系统都会绑定失败；windows的依据是微软文档中同一用户的绑定结果表
+// The occupied ports are bound to the same address as the relay without port reuse, so binding fails on all the systems. For windows, it
+// is specified by the table of the bind calls made under the same user account in
+// https://learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse
 void testAllocateOccupiedPort() {
     auto poller = EventPollerPool::Instance().getPoller();
     set<uint16_t> free_ports;
@@ -341,7 +383,6 @@ void testAllocateOccupiedPort() {
         allocations.emplace_back(std::move(server));
     }
 }
-#endif
 } // namespace
 
 int main() {
@@ -352,15 +393,14 @@ int main() {
         mINI::Instance()["rtc.port_range"] = to_string(s_first_port) + "-" + to_string(s_first_port + kPortCount);
         NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
 
+#if !defined(_WIN32)
+        testAllocateWithoutFreeFd();
+#endif
         testAllocateHandlers();
         testRefreshHandlers();
         testAllocateCapacityFailure();
         testAllocateInvalidLocalIp();
-#if !defined(_WIN32)
-        // windows下端口被占用时仍可能绑定成功，不检查
-        // An occupied port may still be bound on windows, so it is not checked
         testAllocateOccupiedPort();
-#endif
         cout << "test_turn_allocation passed" << endl;
         return 0;
     } catch (const exception &ex) {
