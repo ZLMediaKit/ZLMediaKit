@@ -642,6 +642,55 @@ private:
     atomic<int> _last_byte { -1 };
 };
 
+// 先生成3个包再抛出异常的rtp打包器，代替VP8的打包器(其他测试不使用VP8)
+// An rtp encoder which creates 3 packets and then throws, it replaces the one of VP8, which is not used by the other tests
+class ThrowingEncoder : public RtpCodec {
+public:
+    // 替换不是线程安全的，因此在其他线程启动前调用
+    // Replacing it is not thread-safe, so this is called before other threads are started
+    static void install() {
+        // 首次查找时才注册内置的打包器，因此先查找一次，否则会被其覆盖
+        // The built-in encoders are only registered when one is looked up for the first time, so do this first, otherwise they would replace this one
+        Factory::getTrackByCodecId(CodecVP8);
+        static const CodecPlugin plugin = { []() { return CodecVP8; }, nullptr, nullptr,
+                                            [](uint8_t) -> RtpCodec::Ptr { return std::make_shared<ThrowingEncoder>(); }, nullptr, nullptr, nullptr, nullptr };
+        Factory::registerPlugin(plugin);
+    }
+
+    // 在flush()还是inputFrame()中抛出，以及抛出的类型
+    // Whether to throw in flush() or in inputFrame(), and the type
+    static bool s_in_flush;
+    static bool s_length_error;
+
+    bool inputFrame(const Frame::Ptr &frame) override {
+        _data.assign(frame->data(), frame->size());
+        if (!s_in_flush) {
+            output();
+        }
+        return true;
+    }
+
+    void flush() override { output(); }
+
+private:
+    void output() {
+        for (int i = 0; i < 3; ++i) {
+            auto data = _data + to_string(i);
+            inputRtp(getRtpInfo().makeRtp(TrackVideo, data.data(), data.size(), i == 2, 0), false);
+        }
+        if (s_length_error) {
+            throw std::length_error("test");
+        }
+        throw runtime_error("test");
+    }
+
+private:
+    string _data;
+};
+
+bool ThrowingEncoder::s_in_flush = false;
+bool ThrowingEncoder::s_length_error = false;
+
 void testTalk(bool tcp) {
     string name = tcp ? "talk, tcp" : "talk, udp";
     // 收流、对讲源流、设备各使用一个线程
@@ -813,6 +862,41 @@ void testTalk(bool tcp) {
         if (connected) {
             throw runtime_error("the state of the connection is changed in another thread, " + name);
         }
+
+        // 打包时抛出异常，已生成的包应立即发送，不能等到下一帧；std::length_error只丢弃该帧，其他异常应继续抛出
+        // If an exception is thrown while packing, the packets which are already created should be sent at once, not with the next frame. For
+        // std::length_error only this frame is skipped, any other exception should be passed on
+        source->poller()->sync([&]() { sender->addTrack(std::make_shared<VideoTrackImp>(CodecVP8, 1280, 720, 25)); });
+        for (int i = 0; i < 4; ++i) {
+            auto in_flush = ThrowingEncoder::s_in_flush = i & 1;
+            auto length_error = ThrowingEncoder::s_length_error = i & 2;
+            auto data = string(length_error ? "length_error" : "exception") + (in_flush ? " in flush" : " in inputFrame");
+            bool thrown = false;
+            source->poller()->sync([&]() {
+                try {
+                    sender->inputFrame(std::make_shared<FrameFromPtr>(CodecVP8, (char *)data.data(), data.size(), 0));
+                    if (in_flush) {
+                        sender->flush();
+                    }
+                } catch (const std::exception &) {
+                    thrown = true;
+                }
+            });
+            if (thrown == length_error) {
+                throw runtime_error(data + (thrown ? " should not be passed on, " : " should be passed on, ") + name);
+            }
+            waitFor([&]() {
+                // 之前的包可能较晚收到，因此按内容查找
+                // Earlier packets may be received late, so look for the content
+                vector<string> received;
+                for (auto &packet : device.receivedPackets()) {
+                    if (packet.compare(RtpPacket::kRtpHeaderSize, data.size(), data) == 0) {
+                        received.emplace_back(packet.substr(RtpPacket::kRtpHeaderSize));
+                    }
+                }
+                return received == vector<string> { data + "0", data + "1", data + "2" };
+            }, "the packets created before the exception are not received, " + data + ", " + name);
+        }
         return;
     }
 
@@ -918,6 +1002,7 @@ int main() {
     // 无需等待音频
     // It is not necessary to wait for the audio
     mINI::Instance()[General::kWaitAddTrackMS] = 100;
+    ThrowingEncoder::install();
     try {
         testSwitch();
         for (auto mode : { PauseMode::kStop, PauseMode::kOwnerChanged, PauseMode::kSourceDestroyed, PauseMode::kPausedByOthers }) {
