@@ -74,24 +74,9 @@ public:
     // 轨道重置前调用：输出缓存的帧，并恢复到初始状态，定时器不变
     // Called before the tracks are reset: output the cached frames and restore the initial state, the timer is kept
     void reset() {
-        std::multimap<uint64_t, Frame::Ptr> cache;
-        {
-            std::lock_guard<std::recursive_mutex> lck(_mtx);
-            cache.swap(_cache);
-            _last_dts.clear();
-        }
-        // 解锁后才输出和释放，因为释放帧时可能执行用户回调，此时其他线程也必须可以查询归属线程
-        // Output and release them after unlocking, because a user callback may be executed when a frame is released, and other threads must be able to
-        // query the owner thread now
-        for (auto &pr : cache) {
-            try {
-                _cb(pr.second);
-            } catch (std::exception &ex) {
-                // 只丢弃这一帧，与定时器输出时一致，否则会中断轨道的重置
-                // Only this frame is dropped, the same as when it is output by the timer, otherwise resetting the tracks would be interrupted
-                WarnL << "Output cached frame failed: " << ex.what();
-            }
-        }
+        std::lock_guard<std::recursive_mutex> lck(_mtx);
+        flushCache(0);
+        _last_dts.clear();
     }
 
     bool inputFrame(const Frame::Ptr &frame) override {
@@ -104,16 +89,17 @@ public:
         if (!_timer) {
             resetTimer();
         }
-        // 不能使用引用，因为输出时可能重置
-        // It must not be a reference, because it may be reset during the output
-        auto last_dts = _last_dts[frame->getIndex()];
+        // 输出前先更新，因为输出时可能重置，之后引用会失效
+        // Update it before the output, because it may be reset during the output, and the reference is invalid then
+        auto &index_dts = _last_dts[frame->getIndex()];
+        auto last_dts = index_dts;
+        index_dts = frame->dts();
         if (last_dts > frame->dts()) {
             WarnL << "Dts decrease: " << last_dts << "->" << frame->dts()
                   << ", flush paced sender cache: " << _cache.size();
             flushCache(frame->dts());
         }
         _cache.emplace(frame->dts(), Frame::getCacheAbleFrame(frame));
-        _last_dts[frame->getIndex()] = frame->dts();
         if (_cache.size() > kMaxCacheSize) {
             WarnL << "Force flush paced sender cache: size=" << _cache.size();
             flushCache(frame->dts());
@@ -180,12 +166,16 @@ private:
     }
 
     void outputFront() {
-        // 先移除再输出：输出时可能重置，之前的迭代器会失效；输出抛异常时也只丢弃这一帧，而不是一直重试
+        // 先移除再输出：输出时可能重置，之前的迭代器会失效；输出抛异常时也只丢弃这一帧，不影响其他缓存的帧、正在输入的帧以及轨道的重置
         // Remove it before the output. It may be reset during the output, and the previous iterator is invalid then. If the output throws an exception,
-        // only this frame is dropped, instead of being tried again and again
+        // only this frame is dropped, the other cached frames, the frame that is being input and resetting the tracks are not affected
         auto frame = std::move(_cache.begin()->second);
         _cache.erase(_cache.begin());
-        _cb(frame);
+        try {
+            _cb(frame);
+        } catch (std::exception &ex) {
+            WarnL << "Output cached frame failed: " << ex.what();
+        }
     }
 
     void flushCache(uint64_t dts) {

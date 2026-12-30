@@ -588,9 +588,9 @@ void testPacedSenderResetAgain() {
     expect(!overwritten, "the new listener is overwritten by the previous one");
 }
 
-// 重置轨道时释放平滑发送缓存的帧。此时可能执行用户回调，例如C API的帧，其他线程也必须可以查询并变更归属线程
-// The frames cached by the paced sender are released when the tracks are reset. A user callback may be executed now, e.g. for a frame of the C API, and
-// other threads must be able to query and change the owner thread
+// 重置轨道时输出并释放平滑发送缓存的帧。释放时其他线程同时变更归属线程，两者都要完成
+// The frames cached by the paced sender are output and released when the tracks are reset. Another thread changes the owner thread while they are
+// released, and both must finish
 void testPacedSenderReleasedWhenResetting(const Writer::Ptr &writer) {
     // 间隔足够长，用例期间定时器不会输出
     // The interval is long enough, so nothing is output by the timer during the case
@@ -599,33 +599,26 @@ void testPacedSenderReleasedWhenResetting(const Writer::Ptr &writer) {
     device->setMediaListener(listener);
 
     thread query;
-    atomic<bool> queried { false };
-    bool released = false, blocked = true;
     // 如果没有在重置时释放，可能在用例结束后才释放
     // If the frame is not released when resetting, it may be released after the case is finished
     auto resetting = make_shared<atomic<bool>>(false);
     auto frame = Frame::getCacheAbleFrame(createAudio(0));
     device->MultiMediaSourceMuxer::inputFrame(Frame::Ptr(frame.get(), [&, frame, resetting](Frame *) {
-        if (!*resetting) {
-            return;
+        if (*resetting) {
+            listener->setPoller(s_pollers[1]);
+            query = thread([&]() { device->getOwnerPoller(MediaSource::NullMediaSource()); });
         }
-        released = true;
-        listener->setPoller(s_pollers[1]);
-        query = thread([&]() {
-            device->getOwnerPoller(MediaSource::NullMediaSource());
-            queried = true;
-        });
-        blocked = !waitFor([&]() { return queried.load(); });
     }));
     inputAudios(device, 20, 1);
     *resetting = true;
     device->resetTracks();
     *resetting = false;
-    if (query.joinable()) {
+    bool released = query.joinable();
+    if (released) {
         query.join();
     }
     expect(released && writer->_count == 2, "the cached frames are not output and released when the tracks are reset");
-    expect(!blocked && device->lastOwnerPoller() == s_pollers[1], "the owner thread can not be changed when a cached frame is released");
+    expect(device->lastOwnerPoller() == s_pollers[1], "the owner thread is not changed");
 }
 
 // 其他线程正在询问归属线程、持有平滑发送时重置轨道。之前的帧只能在重置前输出；新的时间戳大很多时，也必须立即输出
@@ -658,24 +651,39 @@ void testPacedSenderResetWhileAsking(const Writer::Ptr &writer) {
     expect(finished, "the frames are not output");
 }
 
-// 重置后，部分轨道就绪、还在等待其他轨道时，封装器已经是新的，之前的帧必须已经输出，包括转发的读取者也不能漏收
+// 重置后，部分轨道就绪、还在等待其他轨道时，封装器已经是新的，之前的帧必须已经输出，包括播放者和转发的读取者也不能漏收
 // After resetting, some tracks are ready while the others are still being waited for. The muxers are the new ones now, so the previous frames must have
-// been output, and the readers for forwarding must not miss them either
+// been output, and neither the players nor the readers for forwarding may miss them
 void testPacedSenderResetNotReady(const Writer::Ptr &writer) {
     auto device = createDevice("reset_not_ready", 10);
     device->setMediaListener(make_shared<OwnerListener>(s_pollers[0]));
+    // 输出首帧后才能播放
+    // It can only be played after the first frame is output
+    writer->input(device);
     MultiMediaSourceMuxer::RingType::RingReader::Ptr reader;
-    int count = 0, forwarded = 0;
+    RtmpMediaSource::RingType::RingReader::Ptr player;
+    int count = 0, forwarded = 0, played = 0;
     s_pollers[0]->sync([&]() {
+        auto src = dynamic_pointer_cast<RtmpMediaSource>(MediaSource::find(RTMP_SCHEMA, DEFAULT_VHOST, "live", "reset_not_ready", false));
+        if (!src) {
+            return;
+        }
+        player = src->getRing()->attach(s_pollers[0], false);
+        player->setReadCB([&](const RtmpMediaSource::RingDataType &packets) {
+            packets->for_each([&](const RtmpPacket::Ptr &packet) { played += packet->time_stamp >= 100 && packet->time_stamp < 1000000; });
+        });
         reader = device->getFrameReader();
-        reader->setReadCB([&](const Frame::Ptr &) { ++forwarded; });
-        inputAudios(device, 0, 5);
+        reader->setReadCB([&](const Frame::Ptr &frame) { forwarded += frame->dts() >= 100; });
+        inputAudios(device, 100, 5);
         resetTracks(device, writer, 1000000, 1, true);
         count = writer->_count;
     });
     this_thread::sleep_for(chrono::milliseconds(300));
-    s_pollers[0]->sync([&]() { reader = nullptr; });
-    expect(count == 5 && forwarded == 5, "the previous frames are not output before the tracks are reset");
+    s_pollers[0]->sync([&]() {
+        reader = nullptr;
+        player = nullptr;
+    });
+    expect(count == 6 && forwarded == 5 && played == 5, "the previous frames are not output before the tracks are reset");
     expect(!writer->_previous, "a previous frame is output after the tracks are reset");
 }
 
@@ -703,19 +711,32 @@ void testPacedSenderResetWhileOutputting(const Writer::Ptr &writer, bool by_time
     expect(!by_timer || !writer->_previous, "a previous frame is output after the tracks are reset");
 }
 
-// 输出某一帧时抛异常，只丢弃这一帧；重置轨道时也不能因此中断
-// An exception is thrown when a frame is output. Only this frame is dropped, and resetting the tracks is not interrupted by it either
-void testPacedSenderException(const Writer::Ptr &writer, bool reset) {
-    auto device = createDevice(string("paced_sender_exception") + (reset ? "_reset" : ""), 10);
+// 平滑发送由什么引起输出
+// What causes the output of the paced sender
+enum class OutputBy { timer, rollback, reset };
+
+// 输出某一帧时抛异常，只丢弃这一帧，不影响正在输入的帧，也不能中断重置轨道
+// An exception is thrown when a frame is output. Only this frame is dropped, and neither the frame that is being input nor resetting the tracks is
+// affected
+void testPacedSenderException(const Writer::Ptr &writer, OutputBy by) {
+    auto device = createDevice("paced_sender_exception" + to_string((int)by), 10);
     device->setMediaListener(make_shared<OwnerListener>(s_pollers[0]));
-    writer->_bad_stamp = 20;
+    writer->_bad_stamp = 120;
+    bool thrown = false;
     s_pollers[0]->sync([&]() {
-        inputAudios(device, 0, 3);
-        if (reset) {
-            resetTracks(device, writer, 1000000, 1);
+        try {
+            inputAudios(device, 100, 3);
+            if (by == OutputBy::rollback) {
+                inputAudios(device, 20, 1);
+            } else if (by == OutputBy::reset) {
+                resetTracks(device, writer, 1000000, 1);
+            }
+        } catch (std::exception &) {
+            thrown = true;
         }
     });
-    int count = reset ? 3 : 2;
+    expect(!thrown, "the exception of an output is thrown to the input or to the reset of the tracks");
+    int count = by == OutputBy::timer ? 2 : 3;
     expect(waitFor([&]() { return writer->_count == count; }), "the frames after the failed one are not output");
 }
 
@@ -812,8 +833,9 @@ int main() {
     runWithWriter("paced sender reset, not all tracks are ready", testPacedSenderResetNotReady);
     runWithWriter("paced sender reset in the output of the timer", [](const Writer::Ptr &writer) { testPacedSenderResetWhileOutputting(writer, true); });
     runWithWriter("paced sender reset in the output of an input", [](const Writer::Ptr &writer) { testPacedSenderResetWhileOutputting(writer, false); });
-    runWithWriter("paced sender exception", [](const Writer::Ptr &writer) { testPacedSenderException(writer, false); });
-    runWithWriter("paced sender exception when resetting", [](const Writer::Ptr &writer) { testPacedSenderException(writer, true); });
+    runWithWriter("paced sender exception", [](const Writer::Ptr &writer) { testPacedSenderException(writer, OutputBy::timer); });
+    runWithWriter("paced sender exception, the timestamp goes back", [](const Writer::Ptr &writer) { testPacedSenderException(writer, OutputBy::rollback); });
+    runWithWriter("paced sender exception when resetting", [](const Writer::Ptr &writer) { testPacedSenderException(writer, OutputBy::reset); });
     runWithWriter("paced sender created while asking", testPacedSenderCreatedWhileAsking);
     runWithWriter("device owner poller", testDeviceOwnerPoller);
     // 析构时会打印日志，因此不能晚于日志单例
