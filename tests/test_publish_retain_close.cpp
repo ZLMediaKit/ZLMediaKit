@@ -729,6 +729,21 @@ void testRefuse(bool async_reply) {
     expect(!first.closed() && sourceCount(stream) == schemas().size(), "the first publisher is affected");
 }
 
+// 保留期间，sdp无效的推流端被拒绝，不能影响保留，之后仍可以继续推流
+// While the source is kept, a publisher with an invalid sdp is refused. The source is still kept, and can be published again after that
+void testRefuseWhenRetained() {
+    string stream = "refuse_retained";
+    RegistEvents events;
+    Publisher first(RTSP_SCHEMA, stream);
+    Viewer viewer(RTSP_SCHEMA, stream);
+    first.drop(stream);
+    Announcer(stream, "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n").waitRefused("403");
+    Publisher second;
+    second.publish(RTSP_SCHEMA, stream);
+    waitFor([&]() { return second.replied(); }, "no reply of publishing again");
+    expect(!second.refused() && events.equal(stream, 1, 0) && !viewer.detached(), "the source is not kept after refusing another publisher");
+}
+
 #ifdef ENABLE_WEBRTC
 // 在s_other_poller通过WebRTC推流，返回它的标识；被拒绝时返回空
 // Publish with WebRTC in s_other_poller, and return its identifier, which is empty if it is refused
@@ -1797,6 +1812,7 @@ int main() {
     }
     run("refuse", []() { testRefuse(false); });
     run("refuse asynchronously", []() { testRefuse(true); });
+    run("refuse when retained", testRefuseWhenRetained);
 #ifdef ENABLE_WEBRTC
     run("rtc stop after continuing", []() { testRtcContinue(); });
     run("rtc close before listening", []() { testRtcCloseBeforeListening(CloseTime::kBeforeListening); });

@@ -241,6 +241,19 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
             return;
         }
 
+        // 必须在接管保留中的源之前检查。接管后不再保留，如果那时才拒绝，这个源会随即注销，正在观看的播放器也会断开
+        // It must be checked before taking over a source that is kept. The source is not kept any more after that, so if this were refused then, the
+        // source would be unregistered at once, and its viewers would be disconnected
+        SdpParser sdpParser(parser.content());
+        auto sdp_track = sdpParser.getAvailableTrack();
+        if (sdp_track.empty()) {
+            // sdp无效
+            static constexpr auto err = "sdp中无有效track";
+            sendRtspResponse("403 Forbidden", { "Content-Type", "text/plain" }, err);
+            shutdown(SockException(Err_shutdown, StrPrinter << err << ":" << full_url));
+            return;
+        }
+
         assert(!_push_src);
         auto src = MediaSource::find(RTSP_SCHEMA, _media_info.vhost, _media_info.app, _media_info.stream);
         auto push_failed = (bool)src;
@@ -277,17 +290,9 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
             return;
         }
 
-        SdpParser sdpParser(parser.content());
         _sessionid = makeRandStr(12);
-        _sdp_track = sdpParser.getAvailableTrack();
+        _sdp_track = std::move(sdp_track);
         _duration = sdpParser.getTrack(TrackTitle)->_duration;
-        if (_sdp_track.empty()) {
-            // sdp无效
-            static constexpr auto err = "sdp中无有效track";
-            sendRtspResponse("403 Forbidden", { "Content-Type", "text/plain" }, err);
-            shutdown(SockException(Err_shutdown, StrPrinter << err << ":" << full_url));
-            return;
-        }
         _rtcp_context.clear();
         for (auto &track : _sdp_track) {
             _rtcp_context.emplace_back(std::make_shared<RtcpContextForRecv>());
