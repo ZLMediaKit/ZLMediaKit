@@ -171,9 +171,6 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
     static constexpr size_t kLengthSize = 2;
     static constexpr size_t kInterleavedSize = 2;
     static constexpr size_t kHeaderSize = RtpPacket::kRtpHeaderSize;
-    // 最短的rtcp，即没有报告块的rr
-    // The shortest rtcp packet, which is an rr without any report block
-    static constexpr size_t kMinRtcpSize = 8;
     // 首个rtp之后必须以相同格式的包头相接的包数。只检查一个包不能确定包头格式：
     // 首个rtp的末尾被截断时，它的长度可能恰好落在后面某个包之前，看似另一种格式；而再下一个包的位置由后者自身的长度决定，与格式不符
     // The number of packets which must follow the first rtp with the same header format. The format can not be determined from a single one: if the end of the
@@ -220,9 +217,9 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
                     confirmed = same_ssrc;
                     break;
                 }
-                // 首个必须是rtp，其后的可能是rtcp；ssrc已知时还可能是任意长度的其他数据
-                // The first one must be rtp, the later ones may be rtcp, or any other data of any length if the ssrc is known
-                if (rtp_len < (i == 0 ? kHeaderSize : (ssrc ? 0 : kMinRtcpSize))) {
+                // 首个必须是rtp，其后的可能是更短的rtcp或其他数据
+                // The first one must be rtp, the later ones may be rtcp or other data, which can be shorter
+                if (i == 0 && rtp_len < kHeaderSize) {
                     break;
                 }
                 cur += kLengthSize + rtp_len + prefix_size;

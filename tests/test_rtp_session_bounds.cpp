@@ -207,20 +207,18 @@ void testSearchTwoBytes() {
     writeFramedRtp(buf, 12, kOverlapped);
     writeFramedRtp(buf, 44, kOverlapped);
     expect(!search(buf, 0, 44 + 14, kOverlapped).found, "a length less than the rtp header must be rejected");
+    // 首包可以只有rtp头
+    // The first packet may only consist of the rtp header
+    writeFramedRtp(buf, 0, kSSRC, 12);
+    writeFramedRtp(buf, 14, kSSRC);
+    writeFramedRtp(buf, 46, kSSRC);
+    expect(search(buf).found && search(buf).offset == 0, "a length equal to the rtp header should be accepted");
     // 中间是最短的rtcp
     // The shortest rtcp packet is in the middle
     reset(kSSRC, kSSRC + 1, 0);
     buf[32 + 1] = 8;
     writeFramedRtp(buf, 32 + 2 + 8, kSSRC, 30, 2);
     expect(search(buf).found && search(buf, 0, SIZE_MAX, 0).found, "the shortest rtcp packet should be accepted");
-    // 第二个包的长度小于最短的rtcp，其ssrc的第二个字节同时是下一个包的rtp头。ssrc已知时，后续数据的长度不限
-    // The length of the second packet is less than the shortest rtcp packet, the second byte of its ssrc is the rtp header of the next packet as well. If the ssrc is
-    // known, the later data may have any length
-    constexpr uint32_t kOverlappedHeader = 0x11803344;
-    reset(kOverlappedHeader, kOverlappedHeader, 0);
-    buf[32 + 1] = 7;
-    expect(!search(buf, 0, SIZE_MAX, 0).found, "a length less than the shortest rtcp packet must be rejected if the ssrc is unknown");
-    expect(search(buf, 0, SIZE_MAX, kOverlappedHeader).found, "the later data may have any length if the ssrc is known");
     vector<char> large(3 * (2 + 11 * 1024), 0);
     for (int i = 0; i < 3; ++i) {
         writeFramedRtp(large, i * (2 + 11 * 1024), kSSRC, 11 * 1024);
