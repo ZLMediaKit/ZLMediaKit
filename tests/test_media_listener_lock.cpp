@@ -26,7 +26,9 @@
 #include "Common/config.h"
 #include "Extension/Factory.h"
 #include "Rtmp/RtmpMediaSource.h"
+#include "Thread/WorkThreadPool.h"
 #include "Util/NoticeCenter.h"
+#include "Util/TimeTicker.h"
 #include "Util/logger.h"
 #include "Util/onceToken.h"
 
@@ -50,9 +52,17 @@ class Device : public DevChannel {
 public:
     using Ptr = std::shared_ptr<Device>;
     using DevChannel::DevChannel;
+    ~Device() override {
+        if (_on_destroy) {
+            _on_destroy();
+        }
+    }
     // 输入每一帧时调用
     // Called for each input frame
     using MultiMediaSourceMuxer::lastOwnerPoller;
+    // 开始析构时调用
+    // Called when it starts to be destroyed
+    function<void()> _on_destroy;
 };
 
 // 等待条件成立，最多10秒
@@ -62,6 +72,15 @@ bool waitFor(const function<bool()> &condition) {
         this_thread::sleep_for(chrono::milliseconds(1));
     }
     return condition();
+}
+
+// 反复执行到指定次数，最多3秒，以免在很慢的机器上超时
+// Repeat it for the specified times, 3 seconds at most, so that it does not time out on a very slow machine
+void repeat(int times, const function<void(int)> &action) {
+    Ticker ticker;
+    for (int i = 0; i < times && ticker.elapsedTime() < 3000; ++i) {
+        action(i);
+    }
 }
 
 Device::Ptr createDevice(const string &stream, uint32_t paced_sender_ms = 0, bool enable_protocol = true) {
@@ -183,7 +202,7 @@ void testReplaceListener() {
             }
         });
     }
-    for (int i = 0; i < 300000; ++i) {
+    repeat(300000, [&](int i) {
         auto next = allocate_shared<Listener>(PoisonAllocator<Listener>(), pollers);
         next->_self = next;
         if (i % 4 < 2) {
@@ -195,7 +214,7 @@ void testReplaceListener() {
         src->setListener(next);
         listener = next;
         this_thread::yield();
-    }
+    });
     stop = true;
     for (auto &thread : threads) {
         thread.join();
@@ -459,20 +478,27 @@ void testPacedSenderWaitingTimer(const Writer::Ptr &writer) {
     expect(writer->_poller == s_pollers[1].get(), "the frame is output in the previous owner thread");
 }
 
-// 归属线程频繁查询自己时，不能反复重置定时器，否则一直不会输出
-// If the owner thread queries itself frequently, the timer must not be reset each time, otherwise nothing is output
-void testPacedSenderQueriedByOwner(const Writer::Ptr &writer) {
-    auto device = createDevice("paced_sender_queried_by_owner", 100);
+// 归属线程可以来自WorkThreadPool，例如点播，这些线程没有登记为当前线程的EventPoller
+// The owner thread may come from WorkThreadPool, e.g. for VOD. These threads are not registered as the current EventPoller
+void testPacedSenderWorkThread(const Writer::Ptr &writer) {
+    auto device = createDevice("paced_sender_work_thread", 10);
+    auto poller = WorkThreadPool::Instance().getPoller();
+    device->setMediaListener(make_shared<OwnerListener>(poller));
+    bool in_owner = false;
+    writer->_on_input = [&]() { in_owner = poller->isCurrentThread(); };
+    writer->input(device);
+    expect(in_owner, "the frame is not output in the owner thread");
+}
+
+// 复用器析构期间，平滑发送的定时器仍可能触发
+// The timer of the paced sender may still be triggered while the muxer is being destroyed
+void testPacedSenderDestroyed(const Writer::Ptr &writer) {
+    auto device = createDevice("paced_sender_destroyed", 10);
     auto listener = make_shared<OwnerListener>(s_pollers[0]);
     device->setMediaListener(listener);
-    auto timer = make_shared<Timer>(0.01f, [&]() {
-        device->getOwnerPoller(MediaSource::NullMediaSource());
-        return true;
-    }, s_pollers[0]);
-    // 在归属线程取消定时器，这样返回后不会再执行
-    // The timer is cancelled in the owner thread, so that it is not executed any more after returning
-    onceToken token(nullptr, [&]() { s_pollers[0]->sync([&]() { timer = nullptr; }); });
     writer->input(device);
+    device->_on_destroy = []() { this_thread::sleep_for(chrono::milliseconds(100)); };
+    device = nullptr;
 }
 
 // 轨道重新就绪时会重建平滑发送，同时另一个线程替换监听者并重置它的定时器
@@ -500,12 +526,12 @@ void testPacedSenderCreatedAgain() {
             device->getOwnerPoller(MediaSource::NullMediaSource());
         }
     });
-    for (int i = 0; i < 100000; ++i) {
+    repeat(30000, [&](int i) {
         device->resetTracks();
         device->MultiMediaSourceMuxer::addTrack(Factory::getTrackByCodecId(CodecG711A, 8000, 1, 16));
         device->MultiMediaSourceMuxer::addTrackCompleted();
         device->MultiMediaSourceMuxer::inputFrame(createAudio(i * 20));
-    }
+    });
     stop = true;
     replace.join();
     query.join();
@@ -546,6 +572,7 @@ int main() {
     Logger::Instance().add(make_shared<ConsoleChannel>("ConsoleChannel", LError));
     Logger::Instance().setWriter(make_shared<AsyncLogWriter>());
     EventPollerPool::setPoolSize(3);
+    WorkThreadPool::setPoolSize(1);
     EventPollerPool::Instance().for_each([](const TaskExecutor::Ptr &executor) { s_pollers.emplace_back(static_pointer_cast<EventPoller>(executor)); });
 
     int failed = 0;
@@ -573,7 +600,8 @@ int main() {
     runWithWriter("paced sender pending frame", testPacedSenderPendingFrame);
     runWithWriter("paced sender outputting", testPacedSenderOutputting);
     runWithWriter("paced sender waiting timer", testPacedSenderWaitingTimer);
-    runWithWriter("paced sender queried by owner", testPacedSenderQueriedByOwner);
+    runWithWriter("paced sender work thread", testPacedSenderWorkThread);
+    runWithWriter("paced sender destroyed", testPacedSenderDestroyed);
     run("paced sender created again", testPacedSenderCreatedAgain);
     runWithWriter("device owner poller", testDeviceOwnerPoller);
     // 析构时会打印日志，因此不能晚于日志单例

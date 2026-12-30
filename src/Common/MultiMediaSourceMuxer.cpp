@@ -55,7 +55,6 @@ public:
     // The thread of the timer is got after locking, so the last one that is got takes effect if several threads reset it at the same time
     void resetTimer() {
         std::lock_guard<std::recursive_mutex> lck(_mtx);
-        _poller = _get_poller();
         std::weak_ptr<FramePacedSender> weak_self = shared_from_this();
         _timer = std::make_shared<Timer>(_paced_sender_ms / 1000.0f, [weak_self]() {
             if (auto strong_self = weak_self.lock()) {
@@ -63,17 +62,13 @@ public:
                 return true;
             }
             return false;
-        }, _poller);
+        }, _get_poller());
     }
 
-    // 在归属线程调用，返回后只在该线程输出；输出时持锁，因此加锁成功即表示之前的线程的输出已结束
-    // It is called in the owner thread, and only outputs in this thread after it returns. It is locked during the output, so the output in the
-    // previous thread has finished once it is locked here
-    void switchToOwnerPoller() {
+    // 输出时持锁，因此加锁成功即表示之前的输出已结束
+    // It is locked during the output, so the previous output has finished once it is locked here
+    void waitOutput() {
         std::lock_guard<std::recursive_mutex> lck(_mtx);
-        if (_poller != EventPoller::getCurrentPoller()) {
-            resetTimer();
-        }
     }
 
     bool inputFrame(const Frame::Ptr &frame) override {
@@ -127,9 +122,11 @@ private:
 
     void onTick() {
         std::lock_guard<std::recursive_mutex> lck(_mtx);
-        if (_poller != EventPoller::getCurrentPoller()) {
-            // 等待锁期间定时器已重置到其他线程，不能再在之前的线程输出
-            // The timer has been reset to another thread while this was waiting for the lock. Do not output in the previous thread any more
+        auto poller = _get_poller();
+        if (!poller || !poller->isCurrentThread()) {
+            // 复用器已析构；或者归属线程已变更，不能再在之前的线程输出，变更者随后会重置定时器，也可能重置时本次已在等待锁
+            // The muxer is destroyed, or the owner thread is changed, so do not output in the previous thread any more. The one that changed it resets
+            // the timer after that, or has reset it while this was already waiting for the lock
             return;
         }
 
@@ -177,7 +174,6 @@ private:
 private:
     uint32_t _paced_sender_ms;
     std::function<EventPoller::Ptr()> _get_poller;
-    EventPoller::Ptr _poller;
     uint64_t _virtual_pos = 0;
     std::unordered_map<int/*track index*/, uint64_t> _last_dts;
     OnFrame _cb;
@@ -733,10 +729,10 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
         }
         if (poller.get() == last) {
             if (paced_sender && poller->isCurrentThread()) {
-                // 可能刚被其他线程变更为当前线程，定时器还没有重置；返回后即可使用复用器，因此先确保之前的线程不再输出
-                // Another thread may have just changed it to the current thread, and not reset the timer yet. The muxer can be used after this
-                // returns, so make sure that nothing is output in the previous thread any more
-                paced_sender->switchToOwnerPoller();
+                // 可能刚被其他线程变更为当前线程，返回后即可使用复用器，因此先等待之前的线程输出结束
+                // Another thread may have just changed it to the current thread, which can use the muxer after this returns, so wait for the
+                // output in the previous thread to finish first
+                paced_sender->waitOutput();
             }
             return poller;
         }
