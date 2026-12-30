@@ -28,6 +28,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #include <openssl/rsa.h>
 #include <cstdio>  // std::sprintf(), std::fopen()
 #include <cstring> // std::memcpy(), std::strcmp()
+#include <exception>
 #include "Util/util.h"
 #include "Util/SSLBox.h"
 #include "Util/SSLUtil.h"
@@ -716,12 +717,63 @@ namespace RTC
         }
     }
 
+    size_t DtlsTransport::GetFingerprintByteLength(FingerprintAlgorithm algorithm)
+    {
+        switch (algorithm)
+        {
+            case FingerprintAlgorithm::SHA1:
+                return 20;
+            case FingerprintAlgorithm::SHA224:
+                return 28;
+            case FingerprintAlgorithm::SHA256:
+                return 32;
+            case FingerprintAlgorithm::SHA384:
+                return 48;
+            case FingerprintAlgorithm::SHA512:
+                return 64;
+            case FingerprintAlgorithm::NONE:
+            default:
+                return 0;
+        }
+    }
+
+    bool DtlsTransport::IsValidFingerprint(const Fingerprint& fingerprint)
+    {
+        const size_t byteLen = GetFingerprintByteLength(fingerprint.algorithm);
+        if (byteLen == 0)
+            return false;
+
+        const size_t expectedLen = (byteLen * 3) - 1;
+        if (fingerprint.value.size() != expectedLen)
+            return false;
+
+        for (size_t i = 0; i < byteLen; ++i)
+        {
+            const unsigned char hi = static_cast<unsigned char>(fingerprint.value[i * 3]);
+            const unsigned char lo = static_cast<unsigned char>(fingerprint.value[(i * 3) + 1]);
+            if (!std::isxdigit(hi) || !std::isxdigit(lo))
+                return false;
+            if ((i + 1 < byteLen) && fingerprint.value[(i * 3) + 2] != ':')
+                return false;
+        }
+        return true;
+    }
+
     bool DtlsTransport::SetRemoteFingerprint(Fingerprint fingerprint)
     {
         MS_TRACE();
 
-        MS_ASSERT(
-          fingerprint.algorithm != FingerprintAlgorithm::NONE, "no fingerprint algorithm provided");
+        if (!IsValidFingerprint(fingerprint))
+        {
+            MS_WARN_TAG(dtls, "invalid or missing remote fingerprint provided");
+            return false;
+        }
+
+        for (size_t i = 0; i < fingerprint.value.size(); ++i)
+        {
+            fingerprint.value[i] =
+              static_cast<char>(std::toupper(static_cast<unsigned char>(fingerprint.value[i])));
+        }
 
         this->remoteFingerprint = fingerprint;
 
@@ -743,6 +795,11 @@ namespace RTC
 
         int written;
         int read;
+
+        if (!data || len == 0)
+        {
+            return;
+        }
 
         if (!IsRunning())
         {
@@ -780,10 +837,11 @@ namespace RTC
         // Application data received. Notify to the listener.
         if (read > 0)
         {
-            // It is allowed to receive DTLS data even before validating remote fingerprint.
-            if (!this->handshakeDone)
+            // Never forward DTLS application data until remote certificate fingerprint
+            // validation and DTLS-SRTP setup have fully transitioned to CONNECTED.
+            if (this->state != DtlsState::CONNECTED)
             {
-                MS_WARN_TAG(dtls, "ignoring application data received while DTLS handshake not done");
+                MS_WARN_TAG(dtls, "ignoring application data received while DTLS is not connected");
 
                 return;
             }
@@ -926,8 +984,23 @@ namespace RTC
             this->timer = nullptr;
 
             // Process the handshake just once (ignore if DTLS renegotiation).
-            if (!wasHandshakeDone && this->remoteFingerprint.algorithm != FingerprintAlgorithm::NONE)
+            if (!wasHandshakeDone)
+            {
+                if (!IsValidFingerprint(this->remoteFingerprint))
+                {
+                    MS_WARN_TAG(dtls, "remote fingerprint not set when DTLS handshake finished");
+
+                    Reset();
+
+                    // Set state and notify the listener.
+                    this->state = DtlsState::FAILED;
+                    this->listener->OnDtlsTransportFailed(this);
+
+                    return false;
+                }
+
                 return ProcessHandshake();
+            }
 
             return true;
         }
@@ -993,9 +1066,11 @@ namespace RTC
     {
         MS_TRACE();
 
-        MS_ASSERT(
-          this->state == DtlsState::CONNECTING || this->state == DtlsState::CONNECTED,
-          "invalid DTLS state");
+        if (this->state != DtlsState::CONNECTING && this->state != DtlsState::CONNECTED)
+        {
+            MS_WARN_TAG(dtls, "invalid DTLS state in SetTimeout");
+            return false;
+        }
 
         int64_t ret;
         struct timeval dtlsTimeout{ 0, 0 };
@@ -1070,9 +1145,16 @@ namespace RTC
         if (srtpCryptoSuite != RTC::SrtpSession::CryptoSuite::NONE)
         {
             // Extract the SRTP keys (will notify the listener with them).
-            ExtractSrtpKeys(srtpCryptoSuite);
+            if (ExtractSrtpKeys(srtpCryptoSuite))
+                return true;
 
-            return true;
+            Reset();
+
+            // Set state and notify the listener.
+            this->state = DtlsState::FAILED;
+            this->listener->OnDtlsTransportFailed(this);
+
+            return false;
         }
 
         // NOTE: We assume that "use_srtp" DTLS extension is required even if
@@ -1212,7 +1294,7 @@ namespace RTC
         return true;
     }
 
-    inline void DtlsTransport::ExtractSrtpKeys(RTC::SrtpSession::CryptoSuite srtpCryptoSuite)
+    inline bool DtlsTransport::ExtractSrtpKeys(RTC::SrtpSession::CryptoSuite srtpCryptoSuite)
     {
         MS_TRACE();
 
@@ -1256,25 +1338,28 @@ namespace RTC
             }
         }
 
-        auto* srtpMaterial = new uint8_t[srtpMasterLength * 2];
+        std::vector<uint8_t> srtpMaterial(srtpMasterLength * 2);
         uint8_t* srtpLocalKey{ nullptr };
         uint8_t* srtpLocalSalt{ nullptr };
         uint8_t* srtpRemoteKey{ nullptr };
         uint8_t* srtpRemoteSalt{ nullptr };
-        auto* srtpLocalMasterKey  = new uint8_t[srtpMasterLength];
-        auto* srtpRemoteMasterKey = new uint8_t[srtpMasterLength];
-        int ret;
+        std::vector<uint8_t> srtpLocalMasterKey(srtpMasterLength);
+        std::vector<uint8_t> srtpRemoteMasterKey(srtpMasterLength);
 
-        ret = SSL_export_keying_material(
-          this->ssl, srtpMaterial, srtpMasterLength * 2, "EXTRACTOR-dtls_srtp", 19, nullptr, 0, 0);
+        int ret = SSL_export_keying_material(
+          this->ssl, srtpMaterial.data(), srtpMasterLength * 2, "EXTRACTOR-dtls_srtp", 19, nullptr, 0, 0);
 
-        MS_ASSERT(ret != 0, "SSL_export_keying_material() failed");
+        if (ret != 1)
+        {
+            LOG_OPENSSL_ERROR("SSL_export_keying_material() failed");
+            return false;
+        }
 
         switch (this->localRole)
         {
             case Role::SERVER:
             {
-                srtpRemoteKey  = srtpMaterial;
+                srtpRemoteKey  = srtpMaterial.data();
                 srtpLocalKey   = srtpRemoteKey + srtpKeyLength;
                 srtpRemoteSalt = srtpLocalKey + srtpKeyLength;
                 srtpLocalSalt  = srtpRemoteSalt + srtpSaltLength;
@@ -1284,7 +1369,7 @@ namespace RTC
 
             case Role::CLIENT:
             {
-                srtpLocalKey   = srtpMaterial;
+                srtpLocalKey   = srtpMaterial.data();
                 srtpRemoteKey  = srtpLocalKey + srtpKeyLength;
                 srtpLocalSalt  = srtpRemoteKey + srtpKeyLength;
                 srtpRemoteSalt = srtpLocalSalt + srtpSaltLength;
@@ -1299,26 +1384,39 @@ namespace RTC
         }
 
         // Create the SRTP local master key.
-        std::memcpy(srtpLocalMasterKey, srtpLocalKey, srtpKeyLength);
-        std::memcpy(srtpLocalMasterKey + srtpKeyLength, srtpLocalSalt, srtpSaltLength);
+        std::memcpy(srtpLocalMasterKey.data(), srtpLocalKey, srtpKeyLength);
+        std::memcpy(srtpLocalMasterKey.data() + srtpKeyLength, srtpLocalSalt, srtpSaltLength);
         // Create the SRTP remote master key.
-        std::memcpy(srtpRemoteMasterKey, srtpRemoteKey, srtpKeyLength);
-        std::memcpy(srtpRemoteMasterKey + srtpKeyLength, srtpRemoteSalt, srtpSaltLength);
+        std::memcpy(srtpRemoteMasterKey.data(), srtpRemoteKey, srtpKeyLength);
+        std::memcpy(srtpRemoteMasterKey.data() + srtpKeyLength, srtpRemoteSalt, srtpSaltLength);
 
         // Set state and notify the listener.
         this->state = DtlsState::CONNECTED;
-        this->listener->OnDtlsTransportConnected(
-          this,
-          srtpCryptoSuite,
-          srtpLocalMasterKey,
-          srtpMasterLength,
-          srtpRemoteMasterKey,
-          srtpMasterLength,
-          this->remoteCert);
+        try
+        {
+            this->listener->OnDtlsTransportConnected(
+              this,
+              srtpCryptoSuite,
+              srtpLocalMasterKey.data(),
+              srtpMasterLength,
+              srtpRemoteMasterKey.data(),
+              srtpMasterLength,
+              this->remoteCert);
+        }
+        catch (const std::exception& ex)
+        {
+            MS_WARN_TAG(dtls, "OnDtlsTransportConnected() failed: %s", ex.what());
+            this->state = DtlsState::CONNECTING;
+            return false;
+        }
+        catch (...)
+        {
+            MS_WARN_TAG(dtls, "OnDtlsTransportConnected() failed with unknown exception");
+            this->state = DtlsState::CONNECTING;
+            return false;
+        }
 
-        delete[] srtpMaterial;
-        delete[] srtpLocalMasterKey;
-        delete[] srtpRemoteMasterKey;
+        return true;
     }
 
     inline RTC::SrtpSession::CryptoSuite DtlsTransport::GetNegotiatedSrtpCryptoSuite()
@@ -1428,6 +1526,11 @@ namespace RTC
     inline void DtlsTransport::OnTimer()
     {
         MS_TRACE();
+
+        if (!IsRunning())
+        {
+            return;
+        }
 
         // Workaround for https://github.com/openssl/openssl/issues/7998.
         if (this->handshakeDone)

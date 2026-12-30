@@ -23,6 +23,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #include <openssl/bio.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <cctype>
 #include <map>
 #include <string>
 #include <vector>
@@ -143,13 +144,20 @@ namespace RTC
         }
         static FingerprintAlgorithm GetFingerprintAlgorithm(const std::string& fingerprint)
         {
-            auto it = DtlsTransport::string2FingerprintAlgorithm.find(fingerprint);
+            std::string lower = fingerprint;
+            for (size_t i = 0; i < lower.size(); ++i)
+            {
+                lower[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(lower[i])));
+            }
+            auto it = DtlsTransport::string2FingerprintAlgorithm.find(lower);
 
             if (it != DtlsTransport::string2FingerprintAlgorithm.end())
                 return it->second;
             else
                 return DtlsTransport::FingerprintAlgorithm::NONE;
         }
+        static size_t GetFingerprintByteLength(FingerprintAlgorithm algorithm);
+        static bool IsValidFingerprint(const Fingerprint& fingerprint);
         static std::string& GetFingerprintAlgorithmString(FingerprintAlgorithm fingerprint)
         {
             auto it = DtlsTransport::fingerprintAlgorithm2String.find(fingerprint);
@@ -221,7 +229,7 @@ namespace RTC
         bool SetTimeout();
         bool ProcessHandshake();
         bool CheckRemoteFingerprint();
-        void ExtractSrtpKeys(RTC::SrtpSession::CryptoSuite srtpCryptoSuite);
+        bool ExtractSrtpKeys(RTC::SrtpSession::CryptoSuite srtpCryptoSuite);
         RTC::SrtpSession::CryptoSuite GetNegotiatedSrtpCryptoSuite();
 
     private:

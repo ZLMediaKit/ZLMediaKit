@@ -56,6 +56,26 @@ namespace RTC
         };
 
     public:
+        struct UsrSctpOps
+        {
+            using ReceiveCb = int (*)(
+              struct socket*, union sctp_sockstore, void*, size_t, struct sctp_rcvinfo, int, void*);
+            using SendCb = int (*)(struct socket*, uint32_t, void*);
+
+            void (*register_address)(void*) = nullptr;
+            void (*deregister_address)(void*) = nullptr;
+            struct socket* (*socket)(
+              int, int, int, ReceiveCb, SendCb, uint32_t, void*) = nullptr;
+            int (*set_ulpinfo)(struct socket*, void*) = nullptr;
+            int (*set_non_blocking)(struct socket*, int) = nullptr;
+            int (*setsockopt)(struct socket*, int, int, const void*, socklen_t) = nullptr;
+            int (*bind)(struct socket*, struct sockaddr*, socklen_t) = nullptr;
+            void (*close)(struct socket*) = nullptr;
+        };
+
+        static UsrSctpOps GetDefaultUsrSctpOps();
+        static void SetUsrSctpOpsForTest(const UsrSctpOps* ops);
+
         static bool IsSctp(const uint8_t* data, size_t len)
         {
             // clang-format off
@@ -115,6 +135,7 @@ namespace RTC
         size_t messageBufferLen{ 0u };
         uint16_t lastSsnReceived{ 0u }; // Valid for us since no SCTP I-DATA support.
         std::shared_ptr<SctpEnv> _env;
+        UsrSctpOps _ops;
     };
 
     //保证线程安全

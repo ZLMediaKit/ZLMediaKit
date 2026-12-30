@@ -675,6 +675,7 @@ public:
     uint32_t sctp_port { 0 };
 
     void checkValid() const;
+    bool isActive() const { return port != 0 || bundle_only; }
     const RtcCodecPlan *getPlan(uint8_t pt) const;
     const RtcCodecPlan *getPlan(const char *codec) const;
     const RtcCodecPlan *getRelatedRtxPlan(uint8_t pt) const;
