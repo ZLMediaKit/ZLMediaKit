@@ -82,6 +82,15 @@ size_t sourceCount(const string &stream) {
     return ret;
 }
 
+// 解除监听，并等待其他线程正在执行的回调结束，因为回调会访问用例的局部变量
+// Remove the listener, and wait for the callbacks that are being executed in other threads, because they access the local variables of the cases
+void delListener(void *tag) {
+    NoticeCenter::Instance().delListener(tag);
+    for (auto &poller : { s_poller, s_other_poller }) {
+        poller->sync([]() {});
+    }
+}
+
 // 统计注册、注销和无人观看事件
 // Counts the registration, unregistration and none reader events
 class RegistEvents {
@@ -96,7 +105,7 @@ public:
             ++_none_reader[sender.getMediaTuple().stream];
         });
     }
-    ~RegistEvents() { NoticeCenter::Instance().delListener(this); }
+    ~RegistEvents() { delListener(this); }
 
     bool equal(const string &stream, int regist, int unregist) {
         lock_guard<mutex> lck(_mtx);
@@ -322,7 +331,7 @@ void testCloseAndPublish(const string &schema) {
             waitFor([&]() { return second.replied(); }, "no reply of publishing again");
         }
     });
-    onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(&tag, Broadcast::kBroadcastMediaChanged); });
+    onceToken token(nullptr, [&]() { delListener(&tag); });
     expect(closeStream(schema, stream) && started, "close failed");
     waitFor([&]() { return sourceCount(stream) == schemas().size(); }, "not all protocols are registered after publishing again");
 }
@@ -381,7 +390,7 @@ void testTakeOverPacedSender(const string &schema) {
     s_paced_sender_ms = 10;
     onceToken token(nullptr, [&]() {
         s_paced_sender_ms = 0;
-        NoticeCenter::Instance().delListener(output.get(), Broadcast::kBroadcastCreateMuxer);
+        delListener(output.get());
     });
     Publisher first(schema, stream);
     waitFor([&]() { return output->_poller == s_poller.get(); }, "the data is not output in the thread of the first publisher");
@@ -434,7 +443,7 @@ void testCloseBeforeTelling(const string &schema) {
             registered = listener->_told;
         }
     });
-    onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(listener.get(), Broadcast::kBroadcastMediaChanged); });
+    onceToken token(nullptr, [&]() { delListener(listener.get()); });
     s_poller->sync([&]() {
         muxer->setDelegate(listener);
         src->close(true);
@@ -447,15 +456,19 @@ void testCloseBeforeTelling(const string &schema) {
 // 新的推流端取得所有权后、设置监听者前刚好关流，且之前的推流端还没有释放：关流通知的是之前的推流端，因此新的推流端不能继续推到已关闭的源
 // The stream is closed right after a new publisher gets the ownership and right before it sets the listener, and the previous publisher is
 // not released yet: the previous publisher is the one told to close, so the new one must not go on publishing to the closed source
-void testCloseBeforeListening(const string &schema) {
-    // 取得所有权时会在新推流端的线程查询是否已关流，在查询刚结束时关流
-    // Whether the stream is closed is queried in the thread of the new publisher when getting the ownership, close it right after the query
+// times为2时，在设置监听者后的检查刚结束时关流，此时关流通知的是新的推流端，它也不能继续推流
+// If times is 2, it is closed right after the check that follows setting the listener. The new publisher is told to disconnect then, so it does not
+// continue publishing either
+void testCloseBeforeListening(const string &schema, int times) {
+    // 新推流端的线程在取得所有权时、设置监听者后各查询一次是否已关流，在第几次查询刚结束时关流
+    // Whether the stream is closed is queried in the thread of the new publisher when getting the ownership, and after setting the listener. It is
+    // closed right after the specified query
     struct CloseAfterQuery : public MediaSourceEventInterceptor {
         shared_ptr<MultiMediaSourceMuxer> getMuxer(MediaSource &sender) const override {
             auto muxer = MediaSourceEventInterceptor::getMuxer(sender);
             auto src = sender.shared_from_this();
             return shared_ptr<MultiMediaSourceMuxer>(muxer.get(), [this, muxer, src](MultiMediaSourceMuxer *) {
-                if (s_other_poller->isCurrentThread() && !_queried.exchange(true)) {
+                if (s_other_poller->isCurrentThread() && ++_count == _times) {
                     _ok = src->close(true);
                     // 等待之前的推流端的线程执行完关流
                     // Wait for the closing to be finished in the thread of the previous publisher
@@ -463,11 +476,12 @@ void testCloseBeforeListening(const string &schema) {
                 }
             });
         }
-        mutable atomic<bool> _queried { false };
+        int _times = 0;
+        mutable atomic<int> _count { 0 };
         mutable atomic<bool> _ok { false };
     };
 
-    auto stream = "before_listening_" + schema;
+    auto stream = "before_listening_" + schema + to_string(times);
     Publisher first(schema, stream);
     auto src = findSource(schema, stream);
     // 不让之前的推流端释放
@@ -477,13 +491,14 @@ void testCloseBeforeListening(const string &schema) {
     waitFor([&]() { return src->getOwnership() != nullptr; }, "the publisher is not disconnected");
 
     auto listener = make_shared<CloseAfterQuery>();
+    listener->_times = times;
     listener->setDelegate(src->getMuxer());
     src->MediaSource::setListener(listener);
     Publisher second;
     second.publish(schema, stream, 1);
     waitFor([&]() { return second.replied(); }, "no reply of publishing again");
     expect(listener->_ok, "close failed");
-    expect(second.refused(), "the publisher keeps publishing to the closed source");
+    waitFor([&]() { return second.refused() || (times == 2 && second.closed()); }, "the publisher keeps publishing to the closed source");
     waitUnregistered(stream);
     Publisher third(schema, stream);
 }
@@ -500,7 +515,7 @@ void testCloseWhenDisconnecting(const string &schema) {
             src->close(true);
         }
     });
-    onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(&tag, Broadcast::kBroadcastFlowReport); });
+    onceToken token(nullptr, [&]() { delListener(&tag); });
     first.disconnect();
     waitUnregistered(stream);
     waitFor([&]() { return viewer.detached(); }, "the viewer of the closed stream is not disconnected");
@@ -565,7 +580,7 @@ void testDestroySameName() {
         locked += finds.back().wait_for(chrono::seconds(1)) != future_status::ready;
     });
     onceToken token(nullptr, [&]() {
-        NoticeCenter::Instance().delListener(&tuple, Broadcast::kBroadcastMediaChanged);
+        delListener(&tuple);
         Logger::Instance().setLevel(LTrace);
     });
 
@@ -683,7 +698,8 @@ int main() {
         run(schema + " paced sender when taking over", [&]() { testTakeOverPacedSender(schema); });
         run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });
         run(schema + " close before telling", [&]() { testCloseBeforeTelling(schema); });
-        run(schema + " close before listening", [&]() { testCloseBeforeListening(schema); });
+        run(schema + " close before listening", [&]() { testCloseBeforeListening(schema, 1); });
+        run(schema + " close after listening", [&]() { testCloseBeforeListening(schema, 2); });
         run(schema + " close when disconnecting", [&]() { testCloseWhenDisconnecting(schema); });
         run(schema + " expire", [&]() { testExpire(schema, false); });
         run(schema + " close and expire", [&]() { testExpire(schema, true); });
@@ -696,5 +712,8 @@ int main() {
     s_servers[0].clear();
     s_servers[1].clear();
     NoticeCenter::Instance().delListener(&s_retain_ms);
+    // 析构时会打印日志，因此不能晚于日志单例
+    // They are logged when they are destroyed, so this must not be later than the logger
+    s_poller = s_other_poller = nullptr;
     return failed;
 }
