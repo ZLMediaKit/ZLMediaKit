@@ -543,6 +543,51 @@ void testPacedSenderCreatedAgain() {
     expect(!overwritten, "the new listener is overwritten by the previous one");
 }
 
+// 询问归属线程期间重建平滑发送，旧的还缓存着帧。释放帧时可能执行用户回调，例如C API的帧，此时其他线程也必须可以查询归属线程
+// The paced sender is created again while the owner thread is being asked, and the old one still caches a frame. A user callback may be executed when the
+// frame is released, e.g. for a frame of the C API, and other threads must be able to query the owner thread now
+void testPacedSenderReleasedWhileAsking() {
+    // 间隔足够长，用例期间不会输出
+    // The interval is long enough, so nothing is output during the case
+    auto device = createDevice("released_while_asking", 100000, false);
+    auto create = [&](const Frame::Ptr &frame) {
+        device->resetTracks();
+        device->MultiMediaSourceMuxer::addTrack(Factory::getTrackByCodecId(CodecG711A, 8000, 1, 16));
+        device->MultiMediaSourceMuxer::addTrackCompleted();
+        device->MultiMediaSourceMuxer::inputFrame(frame);
+    };
+    auto listener = make_shared<OwnerListener>(s_pollers[0]);
+    device->setMediaListener(listener);
+
+    thread query;
+    atomic<bool> queried { false };
+    bool asked = false, created = false, released_after_created = false, blocked = true;
+    auto frame = Frame::getCacheAbleFrame(createAudio(0));
+    create(Frame::Ptr(frame.get(), [&, frame](Frame *) {
+        released_after_created = created;
+        query = thread([&]() {
+            device->getOwnerPoller(MediaSource::NullMediaSource());
+            queried = true;
+        });
+        blocked = !waitFor([&]() { return queried.load(); });
+    }));
+    listener->setPoller(s_pollers[1]);
+    listener->_on_answered = [&]() {
+        if (asked) {
+            return;
+        }
+        asked = true;
+        create(createAudio(20));
+        created = true;
+    };
+    device->getOwnerPoller(MediaSource::NullMediaSource());
+    if (query.joinable()) {
+        query.join();
+    }
+    expect(released_after_created && device->lastOwnerPoller() == s_pollers[1], "the paced sender is not created again while asking");
+    expect(!blocked, "the owner thread can not be queried when the old paced sender is released");
+}
+
 // 设置监听者后，立即在它的归属线程输入数据；之后监听者变更归属线程，有人查询后也要跟随；监听者没有归属线程时，沿用之前的
 // The data is input in the owner thread of the listener as soon as it is set. If the listener changes its owner thread later, follow it after
 // anyone has queried it. If the listener has no owner thread, keep using the previous one
@@ -608,6 +653,7 @@ int main() {
     runWithWriter("paced sender work thread", testPacedSenderWorkThread);
     runWithWriter("paced sender destroyed", testPacedSenderDestroyed);
     run("paced sender created again", testPacedSenderCreatedAgain);
+    run("paced sender released while asking", testPacedSenderReleasedWhileAsking);
     runWithWriter("device owner poller", testDeviceOwnerPoller);
     // 析构时会打印日志，因此不能晚于日志单例
     // They are logged when they are destroyed, so this must not be later than the logger
