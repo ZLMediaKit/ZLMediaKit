@@ -51,6 +51,9 @@ constexpr uint32_t kShortRetainMS = 500;
 
 atomic<uint32_t> s_retain_ms { kLongRetainMS };
 atomic<uint32_t> s_paced_sender_ms { 0 };
+// 是否在另一个线程返回推流鉴权结果，相当于使用webhook
+// Whether the result of the publishing authentication is returned in another thread, like when webhook is used
+atomic<bool> s_async_reply { false };
 EventPoller::Ptr s_poller;
 EventPoller::Ptr s_other_poller;
 DevChannel::Ptr s_device;
@@ -304,6 +307,52 @@ private:
     atomic<bool> _detached { false };
     atomic<int> _packets { 0 };
     shared_ptr<void> _reader;
+};
+
+// 只发送ANNOUNCE请求的RTSP客户端，被拒绝后不会主动断开
+// A RTSP client that only sends the ANNOUNCE request, and does not disconnect by itself after being refused
+class Announcer {
+public:
+    Announcer(const string &stream, const string &sdp) {
+        auto port = s_servers[0][RTSP_SCHEMA]->getPort();
+        auto request = "ANNOUNCE rtsp://127.0.0.1:" + to_string(port) + "/live/" + stream + " RTSP/1.0\r\nCSeq: 1\r\nContent-Type: application/sdp\r\n"
+            + "Content-Length: " + to_string(sdp.size()) + "\r\n\r\n" + sdp;
+        s_poller->sync([&]() {
+            _sock = Socket::createSocket(s_poller);
+            _sock->setOnRead([this](const Buffer::Ptr &buf, struct sockaddr *, int) {
+                lock_guard<mutex> lck(_mtx);
+                _reply.append(buf->data(), buf->size());
+            });
+            _sock->setOnErr([this](const SockException &) { _closed = true; });
+            _sock->connect("127.0.0.1", port, [this, request](const SockException &ex) {
+                if (!ex) {
+                    _sock->send(request);
+                }
+            });
+        });
+    }
+
+    ~Announcer() {
+        s_poller->sync([&]() { _sock = nullptr; });
+    }
+
+    // 等待服务器拒绝并断开。握手超时远大于等待时间，因此不会是超时才断开的
+    // Wait for being refused and disconnected by the server. The handshake timeout is much longer than the waiting time, so it is not disconnected because
+    // of the timeout
+    void waitRefused(const string &code) {
+        waitFor([&]() {
+            lock_guard<mutex> lck(_mtx);
+            return _reply.find("RTSP/1.0 " + code) == 0;
+        }, "the publisher is not refused with " + code);
+        waitFor([&]() { return _closed.load(); }, "the refused publisher is not disconnected");
+        s_poller->sync([]() {});
+    }
+
+private:
+    atomic<bool> _closed { false };
+    mutex _mtx;
+    string _reply;
+    Socket::Ptr _sock;
 };
 
 bool closeStream(const string &schema, const string &stream, bool force = true) {
@@ -665,6 +714,19 @@ void testCloseBeforeListening(const string &schema, CloseTime time) {
     session = nullptr;
     waitReleased(src);
     Publisher third(schema, stream);
+}
+
+// 流正在推送时，另一个推流端被拒绝后必须立即断开，无论鉴权结果是同步还是异步返回
+// When a stream is being published, another publisher is refused and must be disconnected at once, no matter whether the authentication result is returned
+// synchronously or asynchronously
+void testRefuse(bool async_reply) {
+    auto stream = string("refuse_") + (async_reply ? "async" : "sync");
+    Publisher first(RTSP_SCHEMA, stream);
+    s_async_reply = async_reply;
+    onceToken token(nullptr, []() { s_async_reply = false; });
+    Announcer second(stream, dynamic_pointer_cast<RtspMediaSource>(findSource(RTSP_SCHEMA, "device"))->getSdp());
+    second.waitRefused("406");
+    expect(!first.closed() && sourceCount(stream) == schemas().size(), "the first publisher is affected");
 }
 
 #ifdef ENABLE_WEBRTC
@@ -1640,6 +1702,10 @@ void startServer() {
         option.enable_rtmp = option.enable_rtsp = option.enable_ts = option.enable_fmp4 = true;
         option.rtmp_demand = option.rtsp_demand = option.ts_demand = option.fmp4_demand = false;
         option.max_track = 1;
+        if (s_async_reply) {
+            s_other_poller->async([invoker, option]() { invoker("", option); }, false);
+            return;
+        }
         invoker("", option);
     });
 
@@ -1672,6 +1738,9 @@ int main() {
     mINI::Instance()[General::kFlowThreshold] = 0;
     mINI::Instance()[Hls::kDeleteDelaySec] = 0;
     mINI::Instance()[General::kStreamNoneReaderDelayMS] = 10;
+    // 远大于用例的等待时间，确保被拒绝的推流端不是因为超时而断开
+    // Much longer than the waiting time of the cases, so that a refused publisher is not disconnected because of the timeout
+    mINI::Instance()[Rtsp::kHandshakeSecond] = 3600;
 #ifdef ENABLE_WEBRTC
     // 远大于用例的等待时间，确保WebRTC推流端不是因为超时而释放
     // Much longer than the waiting time of the cases, so that the WebRTC publisher is not released because of the timeout
@@ -1726,6 +1795,8 @@ int main() {
         run(schema + " expire", [&]() { testExpire(schema, false); });
         run(schema + " close and expire", [&]() { testExpire(schema, true); });
     }
+    run("refuse", []() { testRefuse(false); });
+    run("refuse asynchronously", []() { testRefuse(true); });
 #ifdef ENABLE_WEBRTC
     run("rtc stop after continuing", []() { testRtcContinue(); });
     run("rtc close before listening", []() { testRtcCloseBeforeListening(CloseTime::kBeforeListening); });

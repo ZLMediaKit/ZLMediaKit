@@ -271,8 +271,10 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
 
         if (push_failed) {
             sendRtspResponse("406 Not Acceptable", { "Content-Type", "text/plain" }, "Already publishing.");
-            string err = StrPrinter << "ANNOUNCE: Already publishing:" << _media_info.shortUrl() << endl;
-            throw SockException(Err_shutdown, err);
+            // 鉴权异步返回时在事件循环中执行，抛异常不会断开连接
+            // This is executed in the event loop if the authentication result is returned asynchronously, where an exception does not close the connection
+            shutdown(SockException(Err_shutdown, StrPrinter << "ANNOUNCE: Already publishing:" << _media_info.shortUrl()));
+            return;
         }
 
         SdpParser sdpParser(parser.content());
