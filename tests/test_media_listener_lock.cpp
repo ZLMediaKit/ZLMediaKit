@@ -67,6 +67,9 @@ bool waitFor(const function<bool()> &condition) {
 Device::Ptr createDevice(const string &stream, uint32_t paced_sender_ms = 0, bool enable_protocol = true) {
     ProtocolOption option;
     option.paced_sender_ms = paced_sender_ms;
+    // 保留原始时间戳
+    // Keep the original timestamps
+    option.modify_stamp = ProtocolOption::kModifyStampOff;
     option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = false;
     option.enable_ts = option.enable_fmp4 = false;
     option.enable_rtmp = option.enable_rtsp = enable_protocol;
@@ -260,8 +263,11 @@ void testReplacedWhileAsking() {
     auto device = createDevice("replaced_while_asking");
     auto first = make_shared<OwnerListener>(s_pollers[0]);
     auto second = make_shared<OwnerListener>(s_pollers[2]);
-    device->setMediaListener(first);
-    expect(device->lastOwnerPoller() == s_pollers[0], "it is not switched to the owner thread of the new listener");
+    for (auto &listener : { second, first }) {
+        device->setMediaListener(listener);
+        auto poller = listener->getOwnerPoller(MediaSource::NullMediaSource());
+        expect(device->lastOwnerPoller() == poller, "it is not switched to the owner thread of the new listener");
+    }
     int changed = first->_changed;
     device->getOwnerPoller(MediaSource::NullMediaSource());
     expect(first->_changed == changed, "the owner thread is changed unexpectedly");
@@ -352,6 +358,20 @@ void testPacedSenderTimer(const Writer::Ptr &writer) {
     expect(writer->input(device) == s_pollers[1].get(), "the frame is not output in the changed owner thread");
 }
 
+// 归属线程在首帧之前切换，且时间戳不从0开始时，首帧也必须立即输出
+// If the owner thread is switched before the first frame, and the timestamps do not start at 0, the first frame must also be output at once
+void testPacedSenderFirstFrame(const Writer::Ptr &writer) {
+    auto device = createDevice("paced_sender_first_frame", 10);
+    auto last = device->getOwnerPoller(MediaSource::NullMediaSource());
+    auto listener = make_shared<OwnerListener>(s_pollers[s_pollers[0] == last]);
+    // 此时不会查询归属线程，因此首帧使轨道就绪时才切换
+    // The owner thread is not queried now, so it is switched when the first frame makes the track ready
+    device->setDelegate(listener);
+    device->inputFrame(createAudio(100000));
+    expect(waitFor([&]() { return writer->_count > 0; }), "the first frame is not output");
+    expect(device->getOwnerPoller(MediaSource::NullMediaSource()) != last, "the owner thread is not switched");
+}
+
 // 轨道重新就绪时会重建平滑发送，同时另一个线程替换监听者并重置它的定时器
 // The paced sender is created again when the tracks become ready again, while another thread replaces the listener and resets its timer
 void testPacedSenderCreatedAgain() {
@@ -431,6 +451,7 @@ int main() {
     run("replace listener", testReplaceListener);
     run("replaced while asking", testReplacedWhileAsking);
     runWithWriter("paced sender timer", testPacedSenderTimer);
+    runWithWriter("paced sender first frame", testPacedSenderFirstFrame);
     run("paced sender created again", testPacedSenderCreatedAgain);
     runWithWriter("device owner poller", testDeviceOwnerPoller);
     return failed;

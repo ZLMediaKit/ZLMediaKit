@@ -67,8 +67,12 @@ public:
 
     bool inputFrame(const Frame::Ptr &frame) override {
         std::lock_guard<std::recursive_mutex> lck(_mtx);
-        if (!_timer) {
+        if (_last_dts.empty()) {
+            // 归属线程可能在首帧之前切换，此时定时器已存在，因此不能由其判断是否为首帧
+            // The owner thread may be switched before the first frame, the timer exists then, so it does not tell whether this is the first frame
             setCurrentStamp(frame->dts());
+        }
+        if (!_timer) {
             resetTimer([]() { return EventPoller::getCurrentPoller(); });
         }
         auto &last_dts = _last_dts[frame->getIndex()];
