@@ -1060,9 +1060,10 @@ SocketHelper::Ptr IceServer::allocateRelayed(const Pair::Ptr& pair) {
         }
     }
 
-    // 端口池中的端口可能已被其他socket占用(例如系统分配的随机端口)，需更换端口重试；先取新端口再归还旧端口，避免接着又取到同一个
-    // A port of the pool may be in use by another socket, such as a random port allocated by the system, so try another one. The new
-    // port is taken before the old one is returned, so that the same port is not taken twice in a row
+    // 端口池中的端口可能已被其他socket占用(例如系统分配的随机端口)，需更换端口重试；绑定失败的端口在函数返回时才归还，避免又取到同一个
+    // A port of the pool may be in use by another socket, such as a random port allocated by the system, so try another one. The ports
+    // which can not be bound are not returned until this function returns, so that none of them is taken again
+    std::vector<std::shared_ptr<uint16_t>> failed_ports;
     std::shared_ptr<uint16_t> port;
     SocketHelper::Ptr socket;
     for (int try_count = 0; try_count < 3 && !socket; ++try_count) {
@@ -1073,6 +1074,7 @@ SocketHelper::Ptr IceServer::allocateRelayed(const Pair::Ptr& pair) {
         socket = createRelayedUdpSocket(pair->get_peer_ip(), pair->get_peer_port(), local_ip, *port);
         if (!socket->getSock()->alive()) {
             socket = nullptr;
+            failed_ports.emplace_back(std::move(port));
         }
     }
     if (!socket) {
