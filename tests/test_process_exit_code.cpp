@@ -104,6 +104,11 @@ static int runShell(Process &process, const string &script) {
 }
 
 int main() {
+    // 启动者可能屏蔽了SIGTERM等信号，子进程会继承该设置，导致不能正常退出
+    // SIGTERM or other signals may be blocked by the launcher. The child processes inherit this, so they would not exit normally
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, nullptr);
     // 启动者可能忽略了该信号
     // It may be ignored by the launcher
     signal(SIGCHLD, SIG_DFL);

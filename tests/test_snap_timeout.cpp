@@ -258,6 +258,11 @@ static void runTests() {
 
 int main() {
 #ifndef _WIN32
+    // 启动者可能屏蔽了SIGTERM等信号，子进程会继承该设置，导致不能正常退出
+    // SIGTERM or other signals may be blocked by the launcher. The child processes inherit this, so they would not exit normally
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, nullptr);
     try {
         runTests();
     } catch (std::exception &ex) {
