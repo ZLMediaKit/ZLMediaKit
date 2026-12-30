@@ -123,7 +123,9 @@ class Receiver {
 public:
     Receiver() {
         _sock = Socket::createSocket();
-        if (!_sock->bindUdpSock(0, "127.0.0.1")) {
+        // 端口不能共用，否则可能与其他进程分到同一个端口
+        // The port must not be shared, otherwise the same one may be allocated to another process
+        if (!_sock->bindUdpSock(0, "127.0.0.1", false)) {
             throw runtime_error("bind udp port failed");
         }
         _sock->setOnRead([this](Buffer::Ptr &buf, struct sockaddr *, int) {

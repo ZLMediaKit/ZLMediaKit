@@ -650,7 +650,11 @@ void testTalk(bool tcp) {
     source->start();
 
     auto server = std::make_shared<RtpServer>();
-    recv_poller->sync([&]() { server->start(0, "127.0.0.1", MediaTuple { DEFAULT_VHOST, "live", "device", "" }, tcp ? RtpServer::PASSIVE : RtpServer::NONE); });
+    recv_poller->sync([&]() {
+        // 端口不能共用，否则设备的包可能被其他进程收走
+        // The port must not be shared, otherwise the packets of the device may be received by another process
+        server->start(0, "127.0.0.1", MediaTuple { DEFAULT_VHOST, "live", "device", "" }, tcp ? RtpServer::PASSIVE : RtpServer::NONE, false);
+    });
     Device device(pollers[2], tcp);
     StoppedCounter stopped;
 
