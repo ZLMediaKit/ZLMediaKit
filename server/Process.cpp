@@ -19,6 +19,7 @@
 #include <windows.h>
 #endif
 
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <stdexcept>
@@ -130,7 +131,11 @@ void Process::run(const string &cmd, string log_file) {
         // Redirect child process logs to /dev/null if no log file is specified.
         log_file = "NUL";
     } else {
-        log_file = StrPrinter << log_file << "." << getCurrentMillisecond();
+        // 同一毫秒内可能启动多个进程，所以再加上序号，否则它们会互相覆盖同一文件中的日志
+        // Several processes may be started in the same millisecond, so also add an index. Otherwise they overwrite the logs of each other
+        // in the same file
+        static std::atomic<unsigned> s_index(0);
+        log_file = StrPrinter << log_file << "." << getCurrentMillisecond() << "." << ++s_index;
     }
 
     // 重定向shell日志至文件  [AUTO-TRANSLATED:3480502b]
@@ -150,18 +155,33 @@ void Process::run(const string &cmd, string log_file) {
     }
 
     LPTSTR lpDir = const_cast<char *>(cmd.data());
-    if (CreateProcess(NULL, lpDir, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+    // 写完日志开头后才让子进程运行，否则它的输出可能在日志开头之前
+    // The child process does not run until the header of the log is written, otherwise its output may be before the header
+    if (CreateProcess(NULL, lpDir, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+        _pid = pi.dwProcessId;
+        _handle = pi.hProcess;
+        if (fp) {
+            fprintf(fp, "\r\n\r\n#### pid=%d,cmd=%s #####\r\n\r\n", _pid, cmd.data());
+        }
+        InfoL << "start child process " << _pid << ", log file:" << log_file;
+        if (fp) {
+            fflush(fp);
+        }
+        if (ResumeThread(pi.hThread) == (DWORD)-1) {
+            // 不能让它一直挂起，所以结束它，与异常退出的进程一样处理
+            // It must not stay suspended, so terminate it. Then it is handled like a process that exits with an error
+            WarnL << "resume child process fail: " << get_uv_errmsg();
+            TerminateProcess(pi.hProcess, 1);
+        }
         // 下面两行关闭句柄，解除本进程和新进程的关系，不然有可能 不小心调用TerminateProcess函数关掉子进程  [AUTO-TRANSLATED:d50fada2]
         // The following two lines close the handle and break the relationship between the current process and the new process. Otherwise, the TerminateProcess function may accidentally close the child process.
         CloseHandle(pi.hThread);
-        _pid = pi.dwProcessId;
-        _handle = pi.hProcess;
-        fprintf(fp, "\r\n\r\n#### pid=%d,cmd=%s #####\r\n\r\n", _pid, cmd.data());
-        InfoL << "start child process " << _pid << ", log file:" << log_file;
     } else {
         WarnL << "start child process fail: " << get_uv_errmsg();
     }
-    fclose(fp);
+    if (fp) {
+        fclose(fp);
+    }
 #else
 
 #if (defined(__linux) || defined(__linux__))

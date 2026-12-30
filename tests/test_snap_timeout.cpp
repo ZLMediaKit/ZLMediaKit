@@ -10,7 +10,19 @@
 
 // 用shell脚本代替ffmpeg，验证截图的结果，以及超时后子进程被结束并回收
 // Use shell scripts instead of ffmpeg to test the result of a snapshot, and that the child process is closed and reaped after a timeout
+// windows下没有shell脚本，只验证子进程的日志
+// There are no shell scripts on Windows, so only the log of the child process is tested there
 #include <iostream>
+#include <stdexcept>
+#include <string>
+
+#define EXPECT(exp) \
+    do { \
+        if (!(exp)) { \
+            throw runtime_error(string("line ") + to_string(__LINE__) + ": " #exp); \
+        } \
+    } while (0)
+
 #ifndef _WIN32
 #include <cerrno>
 #include <csignal>
@@ -18,8 +30,6 @@
 #include <memory>
 #include <mutex>
 #include <set>
-#include <stdexcept>
-#include <string>
 #include <thread>
 #include <fcntl.h>
 #include <sys/resource.h>
@@ -120,13 +130,6 @@ static bool forkFail() {
 string System::execute(const string &) {
     return "";
 }
-
-#define EXPECT(exp) \
-    do { \
-        if (!(exp)) { \
-            throw runtime_error(string("line ") + to_string(__LINE__) + ": " #exp); \
-        } \
-    } while (0)
 
 struct Result {
     int called = 0;
@@ -254,6 +257,81 @@ static void runTests() {
 
     File::delete_file(dir);
 }
+#else
+// 头文件的顺序与Process.cpp一致
+// The headers are in the same order as in Process.cpp
+#include "../server/ShellParser.h"
+#include <io.h>
+#include <windows.h>
+#include "Util/File.h"
+#include "Util/util.h"
+#include "Util/TimeTicker.h"
+
+using namespace std;
+using namespace toolkit;
+
+static bool s_resume_fail = false;
+
+// 恢复运行后等子进程退出；如果此时日志开头还未写入文件，就会在它的输出之后
+// Wait until the child process exits after it is resumed. If the header of the log is not written to the file yet, it is after the output
+static DWORD hookResumeThread(HANDLE thread, HANDLE process) {
+    if (s_resume_fail) {
+        return (DWORD)-1;
+    }
+    auto ret = ResumeThread(thread);
+    WaitForSingleObject(process, 10 * 1000);
+    return ret;
+}
+
+// 创建子进程后也等它退出，最多1秒；如果它没有挂起，它的输出就会在日志开头之前
+// Also wait until it exits after it is created, at most 1 second. If it is not suspended, its output is before the header of the log
+#undef CreateProcess
+#define CreateProcess(...) (CreateProcessA(__VA_ARGS__) && WaitForSingleObject(pi.hProcess, 1000) != WAIT_FAILED)
+#define ResumeThread(thread) hookResumeThread(thread, pi.hProcess)
+// 所有子进程都在同一毫秒启动
+// All child processes are started in the same millisecond
+#define getCurrentMillisecond() 1
+#include "../server/Process.cpp"
+#undef CreateProcess
+#undef ResumeThread
+#undef getCurrentMillisecond
+
+static void runTests() {
+    const string dir = exeDir() + "test_snap_timeout_tmp/";
+    const string cmd = "cmd /c \"echo reason& exit 3\"";
+
+    // 日志开头在子进程的输出之前，否则截图失败的原因会被丢弃
+    // The header of the log is before the output of the child process, otherwise the reason of a failed snapshot is dropped
+    Process process;
+    process.run(cmd, dir + "ffmpeg.log");
+    process.wait(true);
+    const string log_file = process.log_file();
+    const auto log = File::loadFile(log_file);
+    EXPECT(process.exit_code() == 3);
+    EXPECT(start_with(log, "\r\n\r\n#### pid=") && end_with(log, "reason\r\n"));
+
+    // 不同的子进程不能共用日志文件
+    // Different child processes must not share a log file
+    process.run(cmd, dir + "ffmpeg.log");
+    process.wait(true);
+    EXPECT(process.log_file() != log_file);
+    EXPECT(File::loadFile(log_file) == log);
+
+    // 日志文件无法打开，因为其目录是一个文件
+    // The log file can not be opened, because its directory is a file
+    process.run(cmd, log_file + "/ffmpeg.log");
+    process.wait(true);
+    EXPECT(process.exit_code() == 3);
+
+    // 子进程无法恢复运行时不能一直挂起
+    // The child process must not stay suspended if it can not be resumed
+    s_resume_fail = true;
+    process.run(cmd, "");
+    process.wait(true);
+    EXPECT(process.exit_code() == 1);
+
+    File::delete_file(dir);
+}
 #endif // _WIN32
 
 int main() {
@@ -263,6 +341,7 @@ int main() {
     sigset_t none;
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, nullptr);
+#endif
     try {
         runTests();
     } catch (std::exception &ex) {
@@ -270,6 +349,5 @@ int main() {
         return 1;
     }
     cout << "test_snap_timeout passed" << endl;
-#endif
     return 0;
 }
