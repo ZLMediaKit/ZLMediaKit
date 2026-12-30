@@ -706,44 +706,43 @@ MultiMediaSourceMuxer::RingType::RingReader::Ptr MultiMediaSourceMuxer::getFrame
 EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
     while (true) {
         std::shared_ptr<MediaSourceEvent> listener;
-        EventPoller *last;
+        EventPoller::Ptr last;
         std::shared_ptr<FramePacedSender> paced_sender;
         {
             std::lock_guard<std::mutex> lck(_mtx_listener);
-            listener = _listener.lock();
-            if (!listener || _closed) {
-                // 关流后归属线程不再变更，因为正在或即将在该线程清空
-                // The owner thread is not changed any more after closing, because the objects are being cleared in it, or will be soon
-                return _poller;
+            if (!_closed) {
+                // 关流后归属线程不再变更，因为正在或即将在该线程清空，因此不再询问监听者
+                // The owner thread is not changed any more after closing, because the objects are being cleared in it, or will be soon, so the listener is
+                // not asked any more
+                listener = _listener.lock();
             }
-            last = _poller.get();
+            last = _poller;
             paced_sender = _paced_sender;
         }
         EventPoller::Ptr poller;
-        try {
-            poller = listener->getOwnerPoller(sender);
-        } catch (MediaSourceEvent::NotImplemented &) {
-            // listener未重载getOwnerPoller  [AUTO-TRANSLATED:0ebf2e53]
-            // Listener did not reload getOwnerPoller
-        } catch (std::exception &ex) {
-            // listener暂时无法确定归属线程，使用之前的归属线程，否则关流会中途失败且不会再执行一次
-            // The listener can not tell its owner thread for now. Use the previous one, otherwise closing the stream would fail halfway, and it is
-            // not executed again
-            WarnL << "Exception occurred: " << ex.what();
+        if (listener) {
+            try {
+                poller = listener->getOwnerPoller(sender);
+            } catch (MediaSourceEvent::NotImplemented &) {
+                // listener未重载getOwnerPoller  [AUTO-TRANSLATED:0ebf2e53]
+                // Listener did not reload getOwnerPoller
+            } catch (std::exception &ex) {
+                // listener暂时无法确定归属线程，使用之前的归属线程，否则关流会中途失败且不会再执行一次
+                // The listener can not tell its owner thread for now. Use the previous one, otherwise closing the stream would fail halfway, and it is
+                // not executed again
+                WarnL << "Exception occurred: " << ex.what();
+            }
         }
-        if (!poller) {
-            // 监听者没有归属线程，使用之前的
-            // The listener has no owner thread, so use the previous one
-            return lastOwnerPoller();
-        }
-        if (poller.get() == last) {
-            if (paced_sender && poller->isCurrentThread()) {
+        if (!poller || poller == last) {
+            // 归属线程没有变更；没有监听者，或者它没有归属线程时，也使用之前的
+            // The owner thread is not changed. The previous one is also used if there is no listener, or if it has no owner thread
+            if (paced_sender && last->isCurrentThread()) {
                 // 可能刚被其他线程变更为当前线程，返回后即可使用复用器，因此先等待之前的线程输出结束
                 // Another thread may have just changed it to the current thread, which can use the muxer after this returns, so wait for the
                 // output in the previous thread to finish first
                 paced_sender->waitOutput();
             }
-            return poller;
+            return last;
         }
         EventPoller::Ptr old;
         {

@@ -1096,6 +1096,56 @@ void testCloseTogether() {
     expect(events.equal(stream, 1, 1), "unexpected events after closing");
 }
 
+// 归属线程变更后，之前的线程可能还在输出。在新的归属线程查询，返回后即可使用复用器，因此必须等输出结束才能返回，即使查询时已经关流，或者监听者无法确定
+// 归属线程
+// The previous owner thread may still be outputting after the owner thread is changed. The muxer can be used after the query returns in the new owner
+// thread, so it must not return until the output has finished, even if the stream has been closed, or the listener can not tell its owner thread
+void testQueryWaitsOutput(const string &name, const function<void(Device &, CloseListener &)> &before_query) {
+    auto stream = "query_waits_output_" + name;
+    auto listener = createListener(s_other_poller);
+    auto output = make_shared<Output>();
+    auto device = createPacedDevice(stream, listener, output);
+    onceToken token(nullptr, [&]() { s_poller->sync([&]() { device = nullptr; }); });
+    semaphore outputting, resume, query;
+    atomic<bool> finished { false }, queried { false }, waited { false };
+    output->onNext([&]() {
+        outputting.post();
+        resume.wait();
+        finished = true;
+    });
+    s_poller->sync([&]() { inputAudios(device, 10, 10); });
+    outputting.wait();
+    bool in_other_thread = output->_poller == s_other_poller.get();
+    // 归属线程已变更为s_poller，变更它的线程在重置定时器时等待输出结束
+    // The owner thread has been changed to s_poller, and the thread that changed it waits for the output to finish when resetting the timer
+    listener->setOwnerPoller(s_poller);
+    auto change = async(launch::async, [&]() { device->getOwnerPoller(MediaSource::NullMediaSource()); });
+    for (int i = 0; i < 2000 && device->lastOwnerPoller() != s_poller; ++i) {
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    bool changed = device->lastOwnerPoller() == s_poller;
+    // 查询早于关流的清空任务
+    // The query is earlier than the task that clears the objects after closing
+    s_poller->async([&]() {
+        query.wait();
+        device->getOwnerPoller(MediaSource::NullMediaSource());
+        waited = finished.load();
+        queried = true;
+    });
+    before_query(*device, *listener);
+    query.post();
+    // 如果没有等待，会在恢复输出之前返回
+    // It returns before the output is resumed if it does not wait
+    for (int i = 0; i < 30 && !queried; ++i) {
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
+    resume.post();
+    change.get();
+    s_poller->sync([]() {});
+    expect(in_other_thread && changed && queried, "the owner thread is not changed during the output");
+    expect(waited, "the query returns before the output in the previous owner thread has finished");
+}
+
 // 在平滑发送的输出回调里关流。如果归属线程已变更，必须等本次输出结束才能在新的归属线程清空，而关流本身不能等待清空
 // The stream is closed in the callback of an output of the paced sender. If the owner thread has been changed, the objects can not be cleared in the new
 // owner thread until this output has finished, and the closing itself can not wait for the clearing
@@ -1693,6 +1743,19 @@ int main() {
     run("close when the listener is replaced by one in another thread", []() { testCloseWhenChanging(true, s_other_poller); });
     run("close when the owner thread is changed again", []() { testCloseWhenChanging(false, s_other_poller); });
     run("close by two threads", testCloseTogether);
+    run("query during the output", []() { testQueryWaitsOutput("unchanged", [](Device &, CloseListener &) {}); });
+    run("query during the output after closing", []() {
+        testQueryWaitsOutput("closed", [](Device &device, CloseListener &) { device.close(MediaSource::NullMediaSource()); });
+    });
+    run("query during the output without a listener", []() {
+        testQueryWaitsOutput("no_listener", [](Device &device, CloseListener &) { device.setDelegate(weak_ptr<MediaSourceEvent>()); });
+    });
+    run("query during the output without the owner thread of the listener", []() {
+        testQueryWaitsOutput("no_owner", [](Device &, CloseListener &listener) { listener.setOwnerPoller(nullptr); });
+    });
+    run("query during the output with exception of the listener", []() {
+        testQueryWaitsOutput("exception", [](Device &, CloseListener &listener) { listener.throwException(); });
+    });
     run("close in the output", []() { testCloseInOutput(false); });
     run("close in the output of the previous owner thread", []() { testCloseInOutput(true); });
     run("close with exception of the url", testCloseWithUrlException);
