@@ -383,6 +383,9 @@ void RtpSender::flush() {
         } catch (const std::length_error &ex) {
             WarnL << "Skipping oversized buffered RTP frame: " << ex.what();
         }
+        if (_pending_rtp) {
+            sendPendingRtp();
+        }
     }
 }
 
@@ -397,12 +400,16 @@ bool RtpSender::inputFrame(const Frame::Ptr &frame) {
     if (!_is_connect) {
         return false;
     }
+    bool ret = false;
     try {
-        return _interface->inputFrame(frame);
+        ret = _interface->inputFrame(frame);
     } catch (const std::length_error &ex) {
         WarnL << "Skipping oversized RTP frame: " << ex.what();
-        return false;
     }
+    if (_pending_rtp) {
+        sendPendingRtp();
+    }
+    return ret;
 }
 
 void RtpSender::onSendRtpUdp(const toolkit::Buffer::Ptr &buf, bool check) {
@@ -448,63 +455,70 @@ void RtpSender::onClose(const SockException &ex) {
 
 // 此函数在其他线程执行  [AUTO-TRANSLATED:3569a681]
 // This function is executed in another thread
+void RtpSender::sendRtpList(const shared_ptr<List<Buffer::Ptr>> &rtp_list) {
+    size_t i = 0;
+    auto size = rtp_list->size();
+    rtp_list->for_each([&](Buffer::Ptr &packet) {
+        switch (_args.con_type) {
+            case MediaSourceEvent::SendRtpArgs::kUdpActive:
+            case MediaSourceEvent::SendRtpArgs::kUdpPassive: {
+                onSendRtpUdp(packet, i == 0);
+                // udp模式，rtp over tcp前4个字节可以忽略  [AUTO-TRANSLATED:5d648f4b]
+                // UDP mode, the first 4 bytes of rtp over tcp can be ignored
+                _socket_rtp->send(std::make_shared<BufferRtp>(std::move(packet), RtpPacket::kRtpTcpHeaderSize), nullptr, 0, ++i == size);
+                break;
+            }
+            case MediaSourceEvent::SendRtpArgs::kTcpActive:
+            case MediaSourceEvent::SendRtpArgs::kTcpPassive: {
+                // tcp模式, rtp over tcp前2个字节可以忽略,只保留后续rtp长度的2个字节  [AUTO-TRANSLATED:a3bc338a]
+                // TCP mode, the first 2 bytes of rtp over tcp can be ignored, only the subsequent 2 bytes of rtp length are retained
+                _socket_rtp->send(std::make_shared<BufferRtp>(std::move(packet), 2), nullptr, 0, ++i == size);
+                break;
+            }
+            case MediaSourceEvent::SendRtpArgs::kVoiceTalk: {
+                auto type = _socket_rtp->alive() ? _socket_rtp->sockType() : SockNum::Sock_Invalid;
+                if (type == SockNum::Sock_UDP) {
+                    _socket_rtp->send(std::make_shared<BufferRtp>(std::move(packet), RtpPacket::kRtpTcpHeaderSize), nullptr, 0, ++i == size);
+                } else if (type == SockNum::Sock_TCP) {
+                    _socket_rtp->send(std::make_shared<BufferRtp>(std::move(packet), 2), nullptr, 0, ++i == size);
+                } else {
+                    auto strong_self = shared_from_this();
+                    _poller->async([strong_self]() { strong_self->onErr(SockException(Err_other, "dst socket disconnected")); });
+                }
+                break;
+            }
+            default: CHECK(0);
+        }
+        if (_args.enable_origin_recv_limit && _socket_rtp->sockType() == toolkit::SockNum::Sock_TCP && _socket_rtp->isSocketBusy()) {
+            pauseSource(true);
+        }
+    });
+}
+
 void RtpSender::onFlushRtpList(shared_ptr<List<Buffer::Ptr>> rtp_list) {
     if (!_is_connect) {
         // 连接成功后才能发送数据  [AUTO-TRANSLATED:14d00ad5]
         // Data can only be sent after the connection is successful
         return;
     }
-
-    auto send_func = [this](const shared_ptr<List<Buffer::Ptr>> &rtp_list) {
-        size_t i = 0;
-        auto size = rtp_list->size();
-        rtp_list->for_each([&](Buffer::Ptr &packet) {
-            switch (_args.con_type) {
-                case MediaSourceEvent::SendRtpArgs::kUdpActive:
-                case MediaSourceEvent::SendRtpArgs::kUdpPassive: {
-                    onSendRtpUdp(packet, i == 0);
-                    // udp模式，rtp over tcp前4个字节可以忽略  [AUTO-TRANSLATED:5d648f4b]
-                    // UDP mode, the first 4 bytes of rtp over tcp can be ignored
-                    _socket_rtp->send(std::make_shared<BufferRtp>(std::move(packet), RtpPacket::kRtpTcpHeaderSize), nullptr, 0, ++i == size);
-                    break;
-                }
-                case MediaSourceEvent::SendRtpArgs::kTcpActive:
-                case MediaSourceEvent::SendRtpArgs::kTcpPassive: {
-                    // tcp模式, rtp over tcp前2个字节可以忽略,只保留后续rtp长度的2个字节  [AUTO-TRANSLATED:a3bc338a]
-                    // TCP mode, the first 2 bytes of rtp over tcp can be ignored, only the subsequent 2 bytes of rtp length are retained
-                    _socket_rtp->send(std::make_shared<BufferRtp>(std::move(packet), 2), nullptr, 0, ++i == size);
-                    break;
-                }
-                case MediaSourceEvent::SendRtpArgs::kVoiceTalk: {
-                    auto type = _socket_rtp->alive() ? _socket_rtp->sockType() : SockNum::Sock_Invalid;
-                    if (type == SockNum::Sock_UDP) {
-                        _socket_rtp->send(std::make_shared<BufferRtp>(std::move(packet), RtpPacket::kRtpTcpHeaderSize), nullptr, 0, ++i == size);
-                    } else if (type == SockNum::Sock_TCP) {
-                        _socket_rtp->send(std::make_shared<BufferRtp>(std::move(packet), 2), nullptr, 0, ++i == size);
-                    } else {
-                        auto strong_self = shared_from_this();
-                        _poller->async([strong_self]() { strong_self->onErr(SockException(Err_other, "dst socket disconnected")); });
-                    }
-                    break;
-                }
-                default: CHECK(0);
-            }
-            if (_args.enable_origin_recv_limit && _socket_rtp->sockType() == toolkit::SockNum::Sock_TCP && _socket_rtp->isSocketBusy()) {
-                pauseSource(true);
-            }
-        });
-    };
     // 已在socket所属线程时直接发送，不必每次都创建异步任务
     // Send directly if it is already in the thread of the socket, so that no asynchronous task is created each time
     if (_socket_rtp->getPoller()->isCurrentThread()) {
-        send_func(rtp_list);
+        sendRtpList(rtp_list);
+    } else if (_pending_rtp) {
+        _pending_rtp->append(*rtp_list);
     } else {
-        // 语音对讲在收流socket的线程发送；持有强引用，文件读完并销毁源流后最后一帧仍能发送
-        // The voice talk is sent in the thread of the receiving socket; the strong reference makes sure that the last frame is still sent after the
-        // file is read to the end and the source is destroyed
-        auto strong_self = shared_from_this();
-        _socket_rtp->getPoller()->async([strong_self, rtp_list, send_func]() { send_func(rtp_list); });
+        _pending_rtp = std::move(rtp_list);
     }
+}
+
+void RtpSender::sendPendingRtp() {
+    // 语音对讲在收流socket的线程发送；持有强引用，文件读完并销毁源流后最后一帧仍能发送
+    // The voice talk is sent in the thread of the receiving socket; the strong reference makes sure that the last frame is still sent after the
+    // file is read to the end and the source is destroyed
+    auto strong_self = shared_from_this();
+    auto rtp_list = std::move(_pending_rtp);
+    _socket_rtp->getPoller()->async([strong_self, rtp_list]() { strong_self->sendRtpList(rtp_list); });
 }
 
 void RtpSender::onErr(const SockException &ex) {

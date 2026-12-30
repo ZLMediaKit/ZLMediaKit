@@ -109,6 +109,12 @@ private:
     // 合并写输出  [AUTO-TRANSLATED:23544836]
     // Merge write output
     void onFlushRtpList(std::shared_ptr<toolkit::List<toolkit::Buffer::Ptr> > rtp_list);
+    // 在socket所属线程发送
+    // Send in the thread of the socket
+    void sendRtpList(const std::shared_ptr<toolkit::List<toolkit::Buffer::Ptr>> &rtp_list);
+    // 切换到socket所属线程，发送本次输入产生的rtp
+    // Switch to the thread of the socket and send the rtp packets created by this input
+    void sendPendingRtp();
     // udp/tcp连接成功回调  [AUTO-TRANSLATED:ca35017d]
     // UDP/TCP connection success callback
     void onConnect();
@@ -136,6 +142,9 @@ private:
     toolkit::Socket::Ptr _socket_rtcp;
     toolkit::EventPoller::Ptr _poller;
     MediaSinkInterface::Ptr _interface;
+    // 等待切换线程的rtp；一帧通常有多个包，合并后只需切换一次
+    // The rtp packets waiting to be passed to the thread of the socket; a frame usually has several packets, which are passed together
+    std::shared_ptr<toolkit::List<toolkit::Buffer::Ptr>> _pending_rtp;
     std::shared_ptr<RtcpContext> _rtcp_context;
     toolkit::Ticker _rtcp_send_ticker;
     toolkit::Ticker _rtcp_recv_ticker;

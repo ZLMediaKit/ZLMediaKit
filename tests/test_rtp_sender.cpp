@@ -554,13 +554,26 @@ public:
     // Whether the last packet of the voice talk belongs to this frame
     bool received(int index) const { return _last_byte == index; }
 
+    // 已收到的对讲包
+    // The received packets of the voice talk
+    vector<string> receivedPackets() {
+        vector<string> ret;
+        _poller->sync([&]() { ret = _received; });
+        return ret;
+    }
+
 private:
+    void onPacket(const char *data, size_t len) {
+        _received.emplace_back(data, len);
+        _last_byte = (uint8_t)data[len - 1];
+    }
+
     void setSock(const Socket::Ptr &sock) {
         _sock = sock;
         _sock->setOnErr([](const SockException &) {});
         _sock->setOnRead([this](Buffer::Ptr &buf, struct sockaddr *, int) {
             if (!_tcp) {
-                _last_byte = (uint8_t)buf->data()[buf->size() - 1];
+                onPacket(buf->data(), buf->size());
                 return;
             }
             _cache.append(buf->data(), buf->size());
@@ -570,8 +583,8 @@ private:
                 if (_cache.size() < pos + 2 + len) {
                     break;
                 }
+                onPacket(_cache.data() + pos + 2, len);
                 pos += 2 + len;
-                _last_byte = (uint8_t)_cache[pos - 1];
             }
             _cache.erase(0, pos);
         });
@@ -582,6 +595,7 @@ private:
     EventPoller::Ptr _poller;
     Socket::Ptr _sock;
     vector<string> _packets;
+    vector<string> _received;
     string _cache;
     atomic<int> _last_byte { -1 };
 };
@@ -656,16 +670,26 @@ void testTalk(bool tcp) {
     }
     waitFor([&]() { return s_logs->find("enable_origin_recv_limit").size() == 1; }, "no warning for the unsupported option, " + name);
 
+    // 一起发送的包使用同一个回调，每次都更换它，以统计发送的次数
+    // The packets which are sent together use the same callback, it is replaced each time to count how often data is sent
     atomic<bool> in_sock_thread { true };
+    atomic<size_t> packet_count { 0 };
     atomic<int> send_count { 0 };
-    recv_poller->sync([&]() {
-        sock->setOnSendResult([&](const Buffer::Ptr &, bool) {
-            ++send_count;
+    function<void()> count_send = [&]() {
+        auto counted = std::make_shared<bool>(false);
+        sock->setOnSendResult([&, counted](const Buffer::Ptr &, bool) {
+            ++packet_count;
+            if (!*counted) {
+                *counted = true;
+                ++send_count;
+                count_send();
+            }
             if (!recv_poller->isCurrentThread()) {
                 in_sock_thread = false;
             }
         });
-    });
+    };
+    recv_poller->sync(count_send);
     for (int i = 0; i < kFrameCount; ++i) {
         device.send();
         source->input(1);
@@ -679,6 +703,30 @@ void testTalk(bool tcp) {
     recv_poller->sync([&]() { sock->setOnSendResult(nullptr); });
     if (!in_sock_thread) {
         throw runtime_error("the voice talk is not sent in the thread of the receiving socket, " + name);
+    }
+    // 一帧有多个包时，只切换一次线程；内容与顺序不变
+    // If a frame has several packets, the thread is only switched once; the content and the order do not change
+    if (send_count != kFrameCount || packet_count < 2 * kFrameCount) {
+        throw runtime_error(to_string(kFrameCount) + " frames are sent in " + to_string(send_count) + " parts, " + name);
+    }
+    vector<string> packets;
+    waitFor([&]() { return (packets = device.receivedPackets()).size() >= packet_count; }, "some packets are not received, " + name);
+    string content;
+    for (size_t i = 0; i < packets.size(); ++i) {
+        auto seq = [&](size_t index) { return (uint16_t)((uint8_t)packets[index][2] << 8 | (uint8_t)packets[index][3]); };
+        if (i && seq(i) != (uint16_t)(seq(i - 1) + 1)) {
+            throw runtime_error("the packets are not in order, " + name);
+        }
+        content.append(packets[i], RtpPacket::kRtpHeaderSize, string::npos);
+    }
+    size_t pos = 0;
+    for (int i = kFrameCount; i > 0; --i) {
+        string frame(3000, (char)source->lastIndex(i - 1));
+        pos = content.find(frame, pos);
+        if (pos == string::npos) {
+            throw runtime_error("a frame is incomplete, " + name);
+        }
+        pos += frame.size();
     }
     if (stopped.count()) {
         throw runtime_error("the sending is reported as interrupted when it is stopped, " + name);
