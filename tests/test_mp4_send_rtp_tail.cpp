@@ -9,19 +9,25 @@
  */
 
 // mp4点播通过rtp发送回归用例
-// 覆盖: 文件读完后，最后一批数据应发送完再销毁，不能丢失文件末尾；视频的最后一帧应在读取后立即发送，而不是等到销毁时；循环读取时应从头开始。
-// Regression test for sending an mp4 file by rtp: after the file is read to the end, the last batch of data should be sent before the destruction, and
-// the end of the file must not be lost; the last frame of the video should be sent as soon as it is read, rather than when the file is destroyed; a
-// repeated file should start from the beginning again.
+// 覆盖: 文件读完后，最后一批数据应发送完再通知关流并销毁，不能丢失文件末尾；视频的最后一帧应在读取后立即发送，而不是等到销毁时；其间停止发送
+// 或主动关流时，不再发送文件末尾；循环读取时应从头开始。
+// Regression test for sending an mp4 file by rtp: after the file is read to the end, the last batch of data should be sent before the source is reported
+// as closed and destroyed, and the end of the file must not be lost; the last frame of the video should be sent as soon as it is read, rather than when
+// the file is destroyed; if the sending is stopped or the source is closed meanwhile, the end of the file is no longer sent; a repeated file should
+// start from the beginning again.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <list>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "Common/config.h"
 #include "Extension/Factory.h"
@@ -40,20 +46,22 @@ using namespace mediakit;
 #if defined(ENABLE_MP4) && defined(ENABLE_RTPPROXY)
 namespace {
 
-static constexpr int kFrameCount = 145;
 static constexpr int kVideoFrameCount = 10;
 static constexpr int kInvalidFrameCount = 30;
+// 刚好为4包，因此打包时没有缓存
+// It is exactly 4 packets, so nothing is cached for packing
+static constexpr int kEndFrameCount = 20;
 
 // 生成G711 mp4文件，每帧20毫秒，内容为帧序号
 // Generates a G711 mp4 file, each frame is 20ms long and filled with its index
-void makeMP4(const string &path) {
+void makeMP4(const string &path, int count) {
     auto track = Factory::getTrackByCodecId(CodecG711A, 8000, 1, 16);
     MP4Muxer muxer;
     muxer.openMP4(path);
     if (!muxer.addTrack(track)) {
         throw runtime_error("add track failed");
     }
-    for (int i = 0; i < kFrameCount; ++i) {
+    for (int i = 0; i < count; ++i) {
         string payload(160, (char)i);
         auto frame = std::make_shared<FrameFromPtr>(CodecG711A, (char *)payload.data(), payload.size(), i * 20);
         frame->setIndex(track->getIndex());
@@ -119,8 +127,8 @@ void waitFor(const Func &func, const string &message) {
 
 using SendRtpArgs = MediaSourceEvent::SendRtpArgs;
 
-// 记录收到的最后一帧的序号
-// Records the index of the last frame received
+// 记录收到的负载与最后一帧的序号
+// Records the payloads and the index of the last frame received
 class Receiver {
 public:
     Receiver() {
@@ -132,7 +140,11 @@ public:
         }
         _sock->setOnRead([this](Buffer::Ptr &buf, struct sockaddr *, int) {
             if (buf->size() > RtpPacket::kRtpHeaderSize) {
-                last_frame = (uint8_t)buf->data()[buf->size() - 1];
+                lock_guard<mutex> lck(_mtx);
+                _payloads.emplace_back(buf->data() + RtpPacket::kRtpHeaderSize, buf->size() - RtpPacket::kRtpHeaderSize);
+                last_frame = (uint8_t)_payloads.back().back();
+            } else {
+                _marked = true;
             }
         });
     }
@@ -150,27 +162,47 @@ public:
         args.dst_url = "127.0.0.1";
         args.dst_port = _sock->get_local_port();
         auto started = _started;
-        src.startSendRtp(args, [started](uint16_t, const SockException &ex) { started->set_value(ex); });
+        src.startSendRtp(args, [started](uint16_t, const SockException &ex) { started->set_value(make_pair(ex, EventPoller::getCurrentPoller())); });
     }
 
-    // 等待开始发送的结果；不能在开始发送的线程等待
-    // Wait for the result of starting the sending; it must not be waited for in the thread that starts it
-    void waitStarted() {
+    // 等待开始发送的结果，返回发送者的线程，在读取文件的后台线程时返回空；不能在发送者的线程等待
+    // Wait for the result of starting the sending, and return the thread of the sender, or null if it is the background thread that reads the file; it must
+    // not be waited for in the thread of the sender
+    EventPoller::Ptr waitStarted() {
         auto result = _started->get_future();
         if (result.wait_for(chrono::seconds(10)) != future_status::ready) {
             throw runtime_error("timeout: start sending");
         }
-        auto ex = result.get();
-        if (ex) {
-            throw runtime_error(string("start sending failed: ") + ex.what());
+        auto pr = result.get();
+        if (pr.first) {
+            throw runtime_error(string("start sending failed: ") + pr.first.what());
         }
+        return pr.second;
+    }
+
+    vector<string> payloads() {
+        lock_guard<mutex> lck(_mtx);
+        return _payloads;
+    }
+
+    // 等待收到此前已发送的全部数据：向自己发送一个标记，本机的udp包按发送的顺序到达
+    // Wait until all the data sent before is received: a mark is sent to itself, local udp packets arrive in the order in which they are sent
+    void waitReceived() {
+        auto addr = SockUtil::make_sockaddr("127.0.0.1", _sock->get_local_port());
+        _marked = false;
+        _sock->send("m", (struct sockaddr *)&addr, SockUtil::get_sock_len((struct sockaddr *)&addr));
+        waitFor([&]() { return _marked.load(); }, "the mark is not received");
     }
 
     atomic<int> last_frame { -1 };
 
 private:
+    mutex _mtx;
+    vector<string> _payloads;
+    atomic<bool> _marked { false };
     Socket::Ptr _sock;
-    std::shared_ptr<promise<SockException>> _started = std::make_shared<promise<SockException>>();
+    using StartResult = std::pair<SockException, EventPoller::Ptr>;
+    std::shared_ptr<promise<StartResult>> _started = std::make_shared<promise<StartResult>>();
 };
 
 ProtocolOption makeOption() {
@@ -204,7 +236,8 @@ std::shared_ptr<void> stopOnExit(const MP4Reader::Ptr &reader) {
     });
 }
 
-void testAudio(const string &path) {
+void testAudio(const string &path, int count) {
+    makeMP4(path, count);
     // 在上线事件中或之后开始发送；前者的发送者与读取文件不在同一线程
     // The sending is started in the event of being online or after it; in the former case the sender and the reading of the file are in different threads
     // 源流可能在其他线程延后销毁，此时也会触发事件，因此由监听者持有接收者
@@ -235,16 +268,26 @@ void testAudio(const string &path) {
     waitFor([&]() { return in_event->last_frame >= 0 && after_event.last_frame >= 0; }, "no rtp received");
     waitFor([&]() { return !findSource(tuple); }, "the file is not finished");
 
-    // 打包时最多缓存100毫秒，允许缺少，但不能缺少最后一次读取的全部数据(约400毫秒)
-    // At most 100ms is cached for packing and may be missing, but the whole data of the last reading (about 400ms) must not be missing
+    // 最后一次读取的数据，以及打包时缓存的不足一包(100毫秒)的数据，均须收到，且中间不能缺少或重复
+    // The data of the last reading, and the data cached for packing that does not fill a packet (100ms), must be received, and nothing may be missing or
+    // repeated before it
     for (auto receiver : { in_event.get(), &after_event }) {
         // 接收线程可能未及时调度，因此等待
         // The receiving thread may not be scheduled in time, so wait for it
-        for (int i = 0; i < 1000 && receiver->last_frame < kFrameCount - 10; ++i) {
+        for (int i = 0; i < 1000 && receiver->last_frame != count - 1; ++i) {
             this_thread::sleep_for(chrono::milliseconds(10));
         }
-        if (receiver->last_frame < kFrameCount - 10) {
-            throw runtime_error("the end of the file is lost, last frame: " + to_string(receiver->last_frame) + ", total: " + to_string(kFrameCount)
+        string data;
+        for (auto &payload : receiver->payloads()) {
+            data += payload;
+        }
+        for (size_t i = 0; i < data.size(); ++i) {
+            if ((uint8_t)data[i] != (uint8_t)data[0] + i / 160) {
+                throw runtime_error("the received audio is not continuous");
+            }
+        }
+        if (data.size() % 160 || (uint8_t)data.back() != count - 1) {
+            throw runtime_error("the end of the file is lost, last frame: " + to_string((uint8_t)data.back()) + ", total: " + to_string(count)
                                 + (receiver == in_event.get() ? ", sent in the event" : ""));
         }
     }
@@ -312,6 +355,184 @@ void testVideo(const string &path) {
     waitFor([&]() { return !findSource(tuple); }, "the file is not finished");
 }
 
+// 文件已读完，但发送者的线程繁忙，尚未发送文件末尾时，以各种方式结束
+// The file has been read to the end, but the thread of the sender is busy and has not sent the end of the file yet, and it ends in each way
+enum class End {
+    // 发送者的线程恢复后，发送完再通知关流；另一个发送者与读取文件在同一线程
+    // The thread of the sender recovers, and the source is reported as closed after everything is sent; another sender is in the thread that reads the file
+    kSent,
+    // 同上，但定时器不持有reader，读完后由创建者释放
+    // The same as above, but the reader is not held by the timer, and it is released by its creator after the file is read
+    kReleased,
+    // 只有与读取文件在同一线程的发送者
+    // There is only the sender in the thread that reads the file
+    kSentInSameThread,
+    // 停止发送或主动关流，之后不再发送
+    // The sending is stopped or the source is closed, nothing is sent after that
+    kStopped,
+    kClosed,
+};
+
+void testEnd(const string &path, End end) {
+    auto same_thread = end == End::kSentInSameThread;
+    auto wait_sent = end != End::kStopped && end != End::kClosed;
+    auto name = ", end=" + to_string((int)end);
+    MediaTuple tuple { DEFAULT_VHOST, "live", "test", "" };
+    // 前者在上线事件中开始发送，因此与读取文件不在同一线程
+    // The sending of the former is started in the event of being online, so it is not in the thread that reads the file
+    auto in_event = std::make_shared<Receiver>(), after_event = std::make_shared<Receiver>();
+    std::list<std::shared_ptr<Receiver>> receivers;
+    if (!same_thread) {
+        receivers.emplace_back(in_event);
+    }
+    if (wait_sent) {
+        receivers.emplace_back(after_event);
+    }
+    auto closed = std::make_shared<atomic<int>>(0);
+    auto all_sent = std::make_shared<atomic<bool>>(false);
+    auto close_thread = std::make_shared<std::thread::id>();
+    NoticeCenter::Instance().addListener(in_event.get(), Broadcast::kBroadcastMediaChanged, [=](BroadcastMediaChangedArgs) {
+        if (sender.getSchema() != RTSP_SCHEMA) {
+            return;
+        }
+        if (bRegist) {
+            if (!same_thread) {
+                in_event->startSend(sender, SendRtpArgs::kRtpES, true, 8);
+            }
+            return;
+        }
+        // 通知关流时，文件末尾须已发送。在此等待其到达，读取线程因此不能再发送；接收在其他线程
+        // The end of the file must already be sent when the source is reported as closed. Wait here for its arrival, so the reading thread cannot send it
+        // anymore; it is received in another thread
+        for (int i = 0; wait_sent && !*all_sent && i < 1000; ++i) {
+            *all_sent = std::all_of(receivers.begin(), receivers.end(), [](const std::shared_ptr<Receiver> &receiver) {
+                return receiver->last_frame == kEndFrameCount - 1;
+            });
+            this_thread::sleep_for(chrono::milliseconds(10));
+        }
+        *close_thread = this_thread::get_id();
+        ++*closed;
+    });
+    auto del_listener = std::shared_ptr<void>(nullptr, [in_event](void *) { NoticeCenter::Instance().delListener(in_event.get()); });
+
+    auto reader = std::make_shared<MP4Reader>(tuple, path, makeOption());
+    MediaSourceEvent &event = *reader;
+    auto poller = event.getOwnerPoller(MediaSource::NullMediaSource());
+    auto stopper = stopOnExit(reader);
+    auto read_end = std::make_shared<atomic<bool>>(false);
+    reader->getDemuxer()->getTracks(false)[0]->addDelegate([read_end](const Frame::Ptr &frame) {
+        if ((uint8_t)frame->data()[frame->size() - 1] == kEndFrameCount - 1) {
+            *read_end = true;
+        }
+        return true;
+    });
+    // 音频文件无需读取即可上线，开始发送后才读取
+    // An audio file is online without reading it, and it is only read after the sending is started
+    event.pause(MediaSource::NullMediaSource(), true);
+    reader->startReadMP4(100, end != End::kReleased);
+    auto src = findSource(tuple);
+    if (!src) {
+        throw runtime_error("media source not found" + name);
+    }
+    std::weak_ptr<MultiMediaSourceMuxer> muxer = src->getMuxer();
+    src = nullptr;
+    if (wait_sent) {
+        poller->sync([&]() { after_event->startSend(*findSource(tuple), SendRtpArgs::kRtpES, true, 8); });
+    }
+    auto sender_poller = poller;
+    for (auto &receiver : receivers) {
+        auto started_poller = receiver->waitStarted();
+        if (!started_poller != (receiver == after_event)) {
+            throw runtime_error("the sender is in a wrong thread" + name);
+        }
+        if (started_poller) {
+            sender_poller = started_poller;
+        }
+        // 回调之后才登记发送者
+        // The sender is registered after the callback
+        sender_poller->sync([]() {});
+        poller->sync([]() {});
+    }
+
+    auto unblock = std::make_shared<promise<void>>();
+    auto unblocker = std::shared_ptr<void>(nullptr, [unblock](void *) { unblock->set_value(); });
+    if (!same_thread) {
+        sender_poller->async([unblock]() { unblock->get_future().wait(); });
+    }
+    // 10倍速，因此一次读完
+    // It is 10 times faster, so it is read to the end at once
+    poller->sync([&]() { event.speed(MediaSource::NullMediaSource(), 10.0f); });
+    if (end != End::kReleased) {
+        reader = nullptr;
+    }
+    waitFor([&]() { return read_end->load(); }, "the file is not read" + name);
+    // 等待本次读取结束，以及其排入的任务执行完
+    // Wait for the end of this reading, and for the tasks queued by it
+    poller->sync([]() {});
+    poller->sync([&]() { reader = nullptr; });
+    poller->sync([]() {});
+
+    if (!same_thread) {
+        if (*closed) {
+            throw runtime_error("the source is closed before the end of the file is sent" + name);
+        }
+        // 已不再读取文件，因此不能再控制播放；关流前不能以相同名称点播
+        // The file is not read any more, so the playing can no longer be controlled; it cannot be played by the same name before the source is closed
+        auto controlled = false;
+        poller->sync([&]() {
+            auto src = findSource(tuple);
+            controlled = src->seekTo(0) || src->pause(true) || src->speed(1.0f);
+        });
+        if (controlled) {
+            throw runtime_error("the playing is controlled after the file is read to the end" + name);
+        }
+        if (MediaSource::createFromMP4(RTSP_SCHEMA, tuple.vhost, tuple.app, tuple.stream, path, false)) {
+            throw runtime_error("the file is played by the same name before the source is closed" + name);
+        }
+    }
+    poller->sync([&]() {
+        switch (end) {
+            case End::kStopped: findSource(tuple)->stopSendRtp(""); break;
+            case End::kClosed: findSource(tuple)->close(true); break;
+            default: break;
+        }
+    });
+    if (end == End::kClosed && !*closed) {
+        throw runtime_error("the source is not closed at once" + name);
+    }
+    unblocker = nullptr;
+
+    waitFor([&]() { return muxer.expired(); }, "the source is not destroyed" + name);
+    sender_poller->sync([]() {});
+    poller->sync([]() {});
+    if (*closed != 1) {
+        throw runtime_error("the source is reported as closed " + to_string(*closed) + " times" + name);
+    }
+    if (*close_thread != poller->getThreadId()) {
+        throw runtime_error("the source is closed in a wrong thread" + name);
+    }
+    if (wait_sent && !*all_sent) {
+        throw runtime_error("the source is reported as closed before the end of the file is sent" + name);
+    }
+    if (!wait_sent) {
+        in_event->waitReceived();
+        if (!in_event->payloads().empty()) {
+            throw runtime_error("the end of the file is still sent after it is stopped" + name);
+        }
+    }
+
+    // 关流后能以相同名称点播
+    // It can be played by the same name after the source is closed
+    del_listener = nullptr;
+    src = MediaSource::createFromMP4(RTSP_SCHEMA, tuple.vhost, tuple.app, tuple.stream, path, false);
+    if (!src) {
+        throw runtime_error("the file cannot be played by the same name after the source is closed" + name);
+    }
+    src->getOwnerPoller()->sync([&]() { src->close(true); });
+    src = nullptr;
+    waitFor([&]() { return !findSource(tuple); }, "the source is not closed" + name);
+}
+
 // 循环读取时，读完后应从头开始，而不是关闭
 // If the file is repeated, it should start from the beginning after it is read to the end, instead of being closed
 void testRepeat(const string &path) {
@@ -330,6 +551,33 @@ void testRepeat(const string &path) {
     waitFor([&]() { return receiver.last_frame == kVideoFrameCount - 1; }, "the last frame is not received");
     waitFor([&]() { return receiver.last_frame < kVideoFrameCount - 1; }, "the file is not repeated");
     waitFor([&]() { return receiver.last_frame == kVideoFrameCount - 1; }, "the last frame is not received after the file is repeated");
+}
+
+// 循环读取音频时，读完后不能单独发送不足一包的数据
+// If an audio file is repeated, the data that does not fill a packet must not be sent separately after it is read to the end
+void testRepeatAudio(const string &path) {
+    static constexpr int kCount = 23;
+    makeMP4(path, kCount);
+    Receiver receiver;
+    MediaTuple tuple { DEFAULT_VHOST, "live", "test", "" };
+    auto reader = std::make_shared<MP4Reader>(tuple, path, makeOption());
+    auto stopper = stopOnExit(reader);
+    reader->startReadMP4(10, true, true);
+    reader = nullptr;
+    auto src = findSource(tuple);
+    if (!src) {
+        throw runtime_error("media source not found");
+    }
+    src->getOwnerPoller()->sync([&]() { receiver.startSend(*src, SendRtpArgs::kRtpES, true, 8); });
+    src = nullptr;
+    receiver.waitStarted();
+
+    waitFor([&]() { return receiver.payloads().size() > 3 * kCount / 5; }, "the audio file is not repeated");
+    for (auto &payload : receiver.payloads()) {
+        if (payload.size() != 800) {
+            throw runtime_error("a packet that is not full is sent when the audio file is repeated");
+        }
+    }
 }
 
 // 流名为空时只解复用，读完后也应正常销毁
@@ -356,8 +604,15 @@ int main() {
     auto path = exeDir() + "test_mp4_send_rtp_tail.mp4";
     int ret = 0;
     try {
-        makeMP4(path);
-        testAudio(path);
+        // 每包100毫秒，读完时缓存60毫秒与20毫秒
+        // Each packet is 100ms long, and 60ms and 20ms are cached at the end
+        testAudio(path, 143);
+        testAudio(path, 126);
+        testRepeatAudio(path);
+        makeMP4(path, kEndFrameCount);
+        for (auto end : { End::kSent, End::kReleased, End::kSentInSameThread, End::kStopped, End::kClosed }) {
+            testEnd(path, end);
+        }
         makeVideoMP4(path);
         testVideo(path);
         testRepeat(path);

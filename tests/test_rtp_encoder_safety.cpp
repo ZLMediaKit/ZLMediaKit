@@ -11,8 +11,9 @@
 // RTP 打包器异常安全与长度/MTU 边界回归用例：
 // 1. RtpInfo::makeRtp 严格拒绝超过 16 位 RTSP 交错长度上限的负载；
 // 2. RtpInfo 钳制异常 MTU，避免 getMaxSize 下溢或超过 65535；
-// 3. 非低延迟模式下 H264/H265 打包器遇到异常时不会卡死在旧 _last_frame 上。
-// Regression tests for RTP encoder exception safety and length/MTU bounds.
+// 3. 非低延迟模式下 H264/H265 打包器遇到异常时不会卡死在旧 _last_frame 上；
+// 4. RtspMuxer::flush 输出 G711 打包器缓存的不足一包的数据。
+// Regression tests for RTP encoder exception safety and length/MTU bounds, and for the output of the cached G711 data by RtspMuxer::flush.
 
 #include <cstdint>
 #include <cstdlib>
@@ -24,8 +25,10 @@
 #include <vector>
 
 #include "Common/config.h"
+#include "Extension/Factory.h"
 #include "Rtp/PSEncoder.h"
 #include "Rtsp/RtpCodec.h"
+#include "Rtsp/RtspMuxer.h"
 #include "Util/NoticeCenter.h"
 #include "Util/RingBuffer.h"
 #include "ext-codec/H264.h"
@@ -302,6 +305,36 @@ void testEncoderExceptionSafety(const char *name, const std::string &nal_header)
     }
 }
 
+void testG711Flush() {
+    auto track = Factory::getTrackByCodecId(CodecG711A, 8000, 1, 16);
+    RtspMuxer muxer;
+    require(muxer.addTrack(track), "add G711 track failed");
+    std::vector<RtpPacket::Ptr> packets;
+    muxer.getRtpRing()->setDelegate(std::make_shared<CallbackRingDelegate>([&](RtpPacket::Ptr rtp, bool) { packets.emplace_back(std::move(rtp)); }));
+    // 每帧30毫秒，每包20毫秒，因此最后缓存10毫秒
+    // Each frame is 30ms long and each packet is 20ms long, so 10ms is cached at the end
+    std::string data;
+    for (int i = 0; i < 3; ++i) {
+        std::string payload(240, (char)i);
+        data += payload;
+        auto frame = std::make_shared<FrameFromPtr>(CodecG711A, &payload[0], payload.size(), i * 30);
+        frame->setIndex(track->getIndex());
+        require(muxer.inputFrame(frame), "input G711 frame failed");
+    }
+    require(packets.size() == 4, "G711 data that does not fill a packet should be cached");
+    muxer.flush();
+    require(packets.size() == 5, "flush should emit the cached G711 data");
+    std::string received;
+    for (size_t i = 0; i < packets.size(); ++i) {
+        received.append((char *)packets[i]->getPayload(), packets[i]->getPayloadSize());
+        require(packets[i]->getStamp() == packets[0]->getStamp() + i * 160, "the timestamps of G711 packets are not continuous");
+        require(packets[i]->getSeq() == (uint16_t)(packets[0]->getSeq() + i), "the sequence numbers of G711 packets are not continuous");
+    }
+    require(received == data, "the G711 data is changed");
+    muxer.flush();
+    require(packets.size() == 5, "second flush of G711 should be a no-op");
+}
+
 } // namespace
 
 int main() {
@@ -313,5 +346,6 @@ int main() {
 #endif
     testEncoderExceptionSafety<H264RtpEncoder, H264FrameNoCacheAble>("H264", std::string(1, '\x41'));
     testEncoderExceptionSafety<H265RtpEncoder, H265FrameNoCacheAble>("H265", std::string("\x02\x01", 2));
+    testG711Flush();
     return 0;
 }

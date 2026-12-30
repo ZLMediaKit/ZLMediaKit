@@ -43,7 +43,20 @@ bool G711RtpEncoder::inputFrame(const Frame::Ptr &frame) {
          in_pts += _pkt_dur_ms;
         _buffer.erase(0, _pkt_bytes);
     }
+    _buffer_pts = in_pts;
     return true;
+}
+
+void G711RtpEncoder::flush() {
+    if (_buffer.empty()) {
+        return;
+    }
+    // 先清空缓存再输出，保证输出异常时不会反复重试
+    // Clear the cache before the output, so that an error does not retry it forever
+    auto stamp = (_buffer_pts + _pkt_dur_ms - 1) / _pkt_dur_ms * _pkt_dur_ms;
+    auto rtp = getRtpInfo().makeRtp(TrackAudio, _buffer.data(), _buffer.size(), false, stamp);
+    _buffer.clear();
+    RtpCodec::inputRtp(std::move(rtp), false);
 }
 
 } // namespace mediakit

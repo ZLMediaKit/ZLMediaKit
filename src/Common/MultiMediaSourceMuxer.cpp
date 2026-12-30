@@ -899,16 +899,35 @@ bool MultiMediaSourceMuxer::onTrackFrame(const Frame::Ptr &frame_in) {
 }
 
 void MultiMediaSourceMuxer::flush() {
+    // 调用者随后可能释放本对象，因此持有自身，直到各发送者都执行完；只在归属线程释放，这样其他线程不会成为最后的持有者
+    // The caller may release this object right after that, so hold itself until all the senders have finished; it is only released in the owning thread, so
+    // that another thread never becomes the last holder
+    auto self = std::make_shared<Ptr>(shared_from_this());
+    auto poller = getOwnerPoller(MediaSource::NullMediaSource());
+    std::shared_ptr<void> holder(nullptr, [self, poller](void *) {
+        poller->async([self]() { *self = nullptr; }, false);
+    });
 #if defined(ENABLE_RTPPROXY)
     for (auto &pr : _rtp_sender) {
-        auto reader = std::get<0>(pr.second);
+        std::weak_ptr<RingType::RingReader> weak_reader = std::get<0>(pr.second);
         auto sender = std::get<1>(pr.second).lock();
-        if (sender) {
-            // 帧是异步分发给发送者的，因此排在其后执行；持有reader，源流随后销毁时仍能收到这些帧
-            // The frames are dispatched to the senders asynchronously, so it is executed after that; the reader is held, so that these frames are
-            // still received if the source is destroyed right after that
-            sender->getPoller()->async([reader, sender]() { sender->flush(); }, false);
+        if (!sender) {
+            continue;
         }
+        std::weak_ptr<RtpSender> weak_sender = sender;
+        // 帧是异步分发给发送者的，因此排在其后执行；期间停止发送时reader已移除，不再发送
+        // The frames are dispatched to the senders asynchronously, so it is executed after that; if the sending is stopped meanwhile, the reader is removed
+        // and nothing is sent any more
+        sender->getPoller()->async([weak_reader, weak_sender, holder]() mutable {
+            if (auto reader = weak_reader.lock()) {
+                if (auto sender = weak_sender.lock()) {
+                    sender->flush();
+                }
+            }
+            // 同一批任务全部执行完后才会销毁本任务，因此主动释放
+            // This task is only destroyed after all the tasks of the same batch are executed, so release it explicitly
+            holder = nullptr;
+        }, false);
     }
 #endif//ENABLE_RTPPROXY
 }

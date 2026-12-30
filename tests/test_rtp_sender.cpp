@@ -13,12 +13,14 @@
 // 1. 重置track或停止发送时不发送缓存的最后一帧，否则会插入到以相同ssrc发送的其他源流中间；停止时也不抛出异常。
 // 2. 在其他线程读完文件并销毁源流时，发送者仍须发送最后一帧。
 // 3. 语音对讲停止发送、读完文件或销毁源流时，仍须发送最后一帧；以裸流发送时，只在读完文件时发送。
+// 4. 读完文件后立即停止发送时，尚未发送的帧不能在停止后再发送。
 // Regression test for the last frame cached by a rtp sender:
 // 1. It is not sent when the tracks are reset or the sending is stopped, otherwise it is inserted into another source sent with the same ssrc; and no
 //    exception is thrown when it is stopped.
 // 2. It must still be sent if the file is read to the end and the source is destroyed in another thread than the one of the sender.
 // 3. For the voice talk it must still be sent when the sending is stopped, a file is read to the end or the source is destroyed; for raw streams it is
 //    only sent when a file is read to the end.
+// 4. If the sending is stopped right after a file is read to the end, the frames that have not been sent yet must not be sent after it is stopped.
 
 #include <atomic>
 #include <chrono>
@@ -169,6 +171,20 @@ public:
         });
     }
 
+    // 文件读完后立即停止发送
+    // The sending is stopped right after a file is read to the end
+    bool finishAndStop(const string &ssrc) {
+        bool ret = false;
+        _poller->sync([&]() {
+            for (int i = 0; i < 4; ++i) {
+                inputFrame();
+            }
+            _muxer->flush();
+            ret = _muxer->stopSendRtp(ssrc);
+        });
+        return ret;
+    }
+
     // 源流以其他方式结束
     // The source ends in another way
     void destroy() {
@@ -296,6 +312,18 @@ void testSwitch() {
     }
 }
 
+// 获取另一个线程
+// Get another thread
+EventPoller::Ptr getOtherPoller(const EventPoller::Ptr &poller) {
+    EventPoller::Ptr ret;
+    EventPollerPool::Instance().for_each([&](const TaskExecutor::Ptr &executor) {
+        if (executor != poller) {
+            ret = static_pointer_cast<EventPoller>(executor);
+        }
+    });
+    return ret;
+}
+
 // 归属线程变更后读完文件并立即销毁源流，此时发送者的线程繁忙，尚未收到最后一帧
 // After the owning thread has changed, the file is read to the end and the source is destroyed at once, while the thread of the sender is busy and has not
 // received the last frame yet
@@ -303,12 +331,7 @@ void testFinishInOtherThread() {
     auto source = std::make_shared<LiveSource>("test");
     source->start();
     auto sender_poller = source->poller();
-    EventPoller::Ptr poller;
-    EventPollerPool::Instance().for_each([&](const TaskExecutor::Ptr &executor) {
-        if (executor != sender_poller) {
-            poller = static_pointer_cast<EventPoller>(executor);
-        }
-    });
+    auto poller = getOtherPoller(sender_poller);
     Receiver receiver(poller);
     source->startSend(receiver.makeArgs());
     source->input(kFrameCount);
@@ -320,6 +343,44 @@ void testFinishInOtherThread() {
     source->finish();
     unblock.set_value();
     receiver.waitForLastByte(source->lastByte(), "the last frame is not received after the source is destroyed in another thread");
+}
+
+// 读完文件后立即停止发送，此时最后几帧尚未发送；发送者在同一线程，或在其他线程且繁忙
+// The sending is stopped right after the file is read to the end, and the last frames have not been sent yet; the sender is in the same thread, or in
+// another one which is busy
+void testStopAfterFinish(bool other_thread) {
+    auto source = std::make_shared<LiveSource>("test");
+    source->start();
+    auto sender_poller = source->poller();
+    auto poller = getOtherPoller(sender_poller);
+    Receiver receiver(poller);
+    auto args = receiver.makeArgs();
+    source->startSend(args);
+    source->input(kFrameCount);
+    receiver.waitForLastByte(source->lastByte(1), "the frames are not received before the sending is stopped");
+    auto count = receiver.packets().size();
+
+    promise<void> unblock;
+    auto unblocked = unblock.get_future().share();
+    if (other_thread) {
+        sender_poller->async([unblocked]() { unblocked.wait(); });
+        source->setPoller(poller);
+    }
+    auto stopped = source->finishAndStop(args.ssrc);
+    unblock.set_value();
+    if (!stopped) {
+        throw runtime_error("the sending is not stopped after the file is read to the end");
+    }
+    // 等待发送者的线程执行完已有的任务，然后向自己发送一个标记，本机的udp包按发送的顺序到达
+    // Wait until the thread of the sender has finished its pending tasks, and then send a mark to itself, local udp packets arrive in the order in which
+    // they are sent
+    sender_poller->sync([]() {});
+    sender_poller->sync([]() {});
+    receiver.send({ { 0, "m" } }, args.dst_port);
+    receiver.waitForLastByte('m', "the mark is not received");
+    if (receiver.packets().size() != count + 1) {
+        throw runtime_error(string("frames are still sent after the sending is stopped, ") + (other_thread ? "in another thread" : "in the same thread"));
+    }
 }
 
 // 语音对讲以各种方式结束，设备均须收到最后一帧
@@ -424,6 +485,8 @@ int main() {
     try {
         testSwitch();
         testFinishInOtherThread();
+        testStopAfterFinish(false);
+        testStopAfterFinish(true);
         testTalk();
         // 日志按顺序写入，因此收到这一句时，之前的都已写入
         // The logs are written in order, so all the previous ones have been written when this one is received

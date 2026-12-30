@@ -50,6 +50,12 @@ public:
      */
     bool inputFrame(const Frame::Ptr &frame) override;
 
+    /**
+     * 输出缓存的不足一包的数据
+     * Output the cached data that does not fill a packet
+     */
+    void flush() override;
+
     void setOpt(int opt, const toolkit::Any &param) override;
 
 private:
@@ -59,6 +65,9 @@ private:
 
     uint32_t _pkt_dur_ms = 20;
     uint32_t _pkt_bytes = 0;
+    // 缓存数据的时间戳
+    // The timestamp of the cached data
+    uint64_t _buffer_pts = 0;
     toolkit::BufferLikeString _buffer;
 };
 
