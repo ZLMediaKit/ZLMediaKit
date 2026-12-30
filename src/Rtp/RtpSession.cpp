@@ -177,12 +177,11 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
     // first rtp is cut off, its length may happen to end before one of the later packets, which looks like another format. The position of the packet after that
     // one is given by its own length, and does not match this format
     static constexpr int kFollowingCount = 2;
-    // 首个rtp之后最多检查的帧数。流中可能夹有私有数据或空帧，正常接收时只是忽略，因此搜索时也跳过，但不计入上面的包数；每个rtp之后有两个这样的帧时，需要检查6个。
-    // ssrc未知时，被跳过的数据可能正是错误位置的证据，因此不跳过
+    // 首个rtp之后最多检查的帧数。流中可能夹有私有数据或空帧，正常接收时只是忽略，因此搜索时也跳过，但不计入上面的包数；每个rtp之后有两个这样的帧时，需要检查6个
     // The maximum number of frames which are checked after the first rtp. There may be private data or empty frames in the stream. They are just ignored while
     // receiving normally, so the search skips them as well, but does not count them as the packets above; if two of them follow each rtp, 6 frames have to be
-    // checked. If the ssrc is unknown, the skipped data may be the very evidence of a wrong position, so nothing is skipped
-    const int max_frames = ssrc ? 3 * kFollowingCount : kFollowingCount;
+    // checked
+    static constexpr int kMaxFrames = 3 * kFollowingCount;
 
     found = false;
     // 首个因数据不够而无法判断的位置
@@ -209,7 +208,7 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
             auto cur = pos;
             int following = 0;
             bool same_ssrc = false, confirmed = false;
-            for (int i = 0; i < max_frames && !confirmed; ++i) {
+            for (int i = 0; i < kMaxFrames && !confirmed; ++i) {
                 size_t rtp_len = (uint8_t)data[cur] << 8 | (uint8_t)data[cur + 1];
                 if (rtp_len > max_len) {
                     // 恢复后读到超长的长度时会重新搜索，因此不必再检查其后的数据；如果首个rtp之后已有相同ssrc的rtp，它就是流中真实的包，不能丢弃
@@ -243,7 +242,7 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
                     // after the ehome private header
                     bool is_interleaved = has_dollar && data[cur] == '$';
                     bool is_ehome = isEhome(data + cur, len - cur) && cur + kEhomeHeaderSize < len && data[cur + kEhomeHeaderSize] == '$';
-                    if (!ssrc || (!interleaved && (is_interleaved || is_ehome))) {
+                    if (!interleaved && (is_interleaved || is_ehome)) {
                         break;
                     }
                     continue;

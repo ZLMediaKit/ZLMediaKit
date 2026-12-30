@@ -10,7 +10,7 @@
 
 // RtpSession tcp上下文恢复的回归用例
 // 1) searchRtp：伪匹配位于缓冲区前部、数据不足时，返回值必须在缓冲区内，且不会读取缓冲区之外的数据(曾为堆前置越界读 CWE-125)；
-//    只有三个包以相同格式的包头相接时才能恢复(ssrc已知时其间可以夹有其他数据)，无用的数据必须丢弃。
+//    只有三个包以相同格式的包头相接时才能恢复(其间可以夹有其他数据)，无用的数据必须丢弃。
 // 2) 真实 RtpSession 状态机：搜索得到的丢弃段比分包偏移量(2/4/260)更短时，长度不得下溢，且后续正常 rtp 必须能继续收到；
 //    恢复后再次错位也必须能恢复。覆盖2字节、4字节('$')和ehome的包头，以及不同的tcp分段。
 // 3) 残留数据恰好像rtp、首包被截断或包头也损坏、夹杂rtcp、其他ssrc或私有数据、尚无ssrc或流对象、长时间无法恢复时，不得误判包头格式与ssrc，也不得缓存过多数据。
@@ -179,6 +179,7 @@ void testSearchTwoBytes() {
         expect(search(buf).found, "the sequence numbers do not matter if the ssrc is known");
     }
 
+    SearchResult ret;
     // rtp头无效、长度不吻合、长度小于rtp头、长度超过 rtpMaxSize 时不是恢复点
     // It is not a recovery point if an rtp header is invalid, or a length does not match, is less than the rtp header or greater than rtpMaxSize
     for (uint32_t ssrc : { kSSRC, 0u }) {
@@ -193,12 +194,14 @@ void testSearchTwoBytes() {
             expect(!search(buf, 0, SIZE_MAX, ssrc).found, "a wrong length must be rejected");
         }
     }
-    // 首个rtp之后是非rtp的数据时，ssrc未知则立即丢弃，已知则保留并等待更多数据
-    // If the data after the first rtp is not rtp, it is discarded at once if the ssrc is unknown, but kept to wait for more data if it is known
+    // 首个rtp之后是非rtp的数据时，保留并等待更多数据
+    // If the data after the first rtp is not rtp, the first rtp is kept to wait for more data
     reset(kSSRC, 0, 0);
     buf[32 + 2] = 0;
-    expect(search(buf, 0, 32 + 14).offset == 0, "the first rtp should be kept if the ssrc is known");
-    expect(search(buf, 0, 32 + 14, 0).offset > 0, "the first rtp should not be kept if the ssrc is unknown");
+    for (uint32_t ssrc : { kSSRC, 0u }) {
+        ret = search(buf, 0, 32 + 14, ssrc);
+        expect(!ret.found && ret.offset == 0, "the first rtp should be kept");
+    }
     // 首包的长度小于rtp头，其ssrc的后两个字节同时是下一个包的长度字段
     // The length of the first packet is less than the rtp header, the last two bytes of its ssrc are the length field of the next packet as well
     constexpr uint32_t kOverlapped = 0x1122001e;
@@ -223,7 +226,7 @@ void testSearchTwoBytes() {
     for (int i = 0; i < 3; ++i) {
         writeFramedRtp(large, i * (2 + 11 * 1024), kSSRC, 11 * 1024);
     }
-    auto ret = search(large, 0, 1000);
+    ret = search(large, 0, 1000);
     expect(!ret.found && ret.offset == 1000 - 15, "it must not wait for a packet greater than rtpMaxSize");
     expect(!search(large).found, "a packet greater than rtpMaxSize must be rejected");
     // 首包正常而第二个包超长时，两者的ssrc相同才能恢复
@@ -506,6 +509,9 @@ void testRecoverLikeInterleaved(size_t rtp_size, char payload) {
     session->feed(makeFrame(kTwoBytes, makeRtp(seq++, false), false));
     session->feed(makeBadFrame(seq++));
     session->received.clear();
+    // 残留数据的末尾也一样
+    // The same applies to the end of the residual data
+    session->feed(string(2, payload));
     vector<string> expected;
     for (int i = 0; i < 3; ++i) {
         auto rtp = makeRtp(seq++, false).substr(0, 12);
@@ -640,12 +646,15 @@ void testRecoverTruncated(Framing framing, bool known_ssrc, bool at_once, char o
     }
 }
 
-// 每rtp_count个rtp之后都夹杂others中的各帧
-// All frames in others are inserted after every rtp_count rtp packets
-void testRecoverMixed(Framing framing, const string &others, int rtp_count) {
-    auto name = "framing=" + to_string(framing) + " others=" + others + " rtp_count=" + to_string(rtp_count);
+// 每rtp_count个rtp之后都夹杂others中的各帧；首包就超长时ssrc尚未知
+// All frames in others are inserted after every rtp_count rtp packets; the ssrc is not known yet if the first packet is too large
+void testRecoverMixed(Framing framing, const string &others, int rtp_count, bool known_ssrc) {
+    auto name = "framing=" + to_string(framing) + " others=" + others + " rtp_count=" + to_string(rtp_count) + " known_ssrc=" + to_string(known_ssrc);
     auto session = make_shared<RecoverySession>();
     vector<string> expected;
+    if (!known_ssrc) {
+        session->feed(makeDamagedFrame(framing, 0, true));
+    }
     for (uint16_t seq = 0; seq < 20; ++seq) {
         expected.emplace_back(makeRtp(seq, false));
         // 负载恰好以'\r'开头，只有ehome在它之前多一个'\r'
@@ -897,9 +906,9 @@ void testRecoverAfterGarbage(Framing framing, bool known_ssrc) {
         session->feed(garbage);
         max_cached = (std::max)(max_cached, session->cachedSize());
     }
-    // 最多保留两个最大的rtp与第三个的包头，包头可能带ehome私有头
-    // At most two of the largest rtp packets and the header of the third one are kept, the headers may include the ehome private header
-    expect(max_cached <= 2 * (10 * 1024 + 260) + 16, name + ": too much data is cached: " + to_string(max_cached));
+    // 最多保留6个最大的帧与之后的包头，包头可能带ehome私有头
+    // At most 6 of the largest frames and the header after them are kept, the headers may include the ehome private header
+    expect(max_cached <= 6 * (10 * 1024 + 260) + 16, name + ": too much data is cached: " + to_string(max_cached));
     if (known_ssrc) {
         expect(max_cached <= 15, name + ": data without the ssrc should not be kept: " + to_string(max_cached));
     }
@@ -981,10 +990,10 @@ int main() {
                 testRecoverDelivery(framing, residual);
             }
             for (int rtp_count : { 1, 2 }) {
-                for (auto others : { "o", "s", "r", "p", "h", "d", "v", "1", "e", "pp", "ee", "pe", "sp", "re", "sr", "oo" }) {
-                    testRecoverMixed(framing, others, rtp_count);
-                }
                 for (bool known_ssrc : { false, true }) {
+                    for (auto others : { "o", "s", "r", "p", "h", "d", "v", "1", "e", "pp", "ee", "pe", "sp", "re", "sr", "oo" }) {
+                        testRecoverMixed(framing, others, rtp_count, known_ssrc);
+                    }
                     testRecoverTooLarge(framing, rtp_count, known_ssrc);
                 }
             }

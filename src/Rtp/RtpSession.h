@@ -47,15 +47,14 @@ protected:
     ssize_t onRecvHeader(const char *data, size_t len) override;
     const char *onSearchPacketTail(const char *data, size_t len) override;
     /**
-     * 在错位的tcp数据中搜索rtp，其后的两个包必须依长度以相同格式的包头相接，且至少一个的ssrc相同；遇到超长的长度时，只检查到该处为止
-     * @param ssrc 已知的ssrc，此时包之间可以夹有非rtp的数据；0则不限，但序号必须相接
+     * 在错位的tcp数据中搜索rtp，其后的两个包必须依长度以相同格式的包头相接，且至少一个的ssrc相同，包之间可以夹有非rtp的数据；遇到超长的长度时，只检查到该处为止
+     * @param ssrc 已知的ssrc；0则不限，但序号必须相接
      * @param found 是否找到
      * @param interleaved 恢复点是否为4字节的rtp头，仅在找到时有效
      * @return 找到时为恢复点，否则之前的数据不会再用到；一定在data与data+len之间
      * Search for an rtp packet in the tcp data whose context is lost. Two packets must follow according to the lengths, with the same header format, and at least
-     * one of them must have the same ssrc. If a length is too large, nothing after it is checked
-     * @param ssrc The known ssrc, there may be data other than rtp between the packets in this case; any ssrc if it is 0, but then the sequence numbers must
-     * follow each other
+     * one of them must have the same ssrc. There may be data other than rtp between the packets. If a length is too large, nothing after it is checked
+     * @param ssrc The known ssrc; any ssrc if it is 0, but then the sequence numbers must follow each other
      * @param found Whether they are found
      * @param interleaved Whether the recovery point is a 4-byte rtp header, only valid if they are found
      * @return The recovery point if they are found, otherwise the data before it is not needed any more; it is always between data and data+len
