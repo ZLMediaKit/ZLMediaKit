@@ -9,6 +9,9 @@ using namespace toolkit;
 namespace mediakit {
 
 bool VP9Track::inputFrame(const Frame::Ptr &frame) {
+    if (frame->size() <= frame->prefixSize()) {
+        return false;
+    }
     char *dataPtr = frame->data() + frame->prefixSize();
     if (frame->keyFrame()) {
         if (frame->size() - frame->prefixSize() < 10)

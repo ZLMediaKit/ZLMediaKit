@@ -330,29 +330,33 @@ CodecId parseVideoRtmpPacket(const uint8_t *data, size_t size, RtmpPacketInfo *i
         info->video.frame_type = (RtmpFrameType)(classic_header->frame_type);
         switch ((RtmpVideoCodec)(classic_header->codec_id)) {
             case RtmpVideoCodec::h264: {
-                CHECK(size >= 1, "Invalid rtmp buffer size: ", size);
+                // 经典 H264 头占 2 字节（flags + packet_type），仅校验 >= 1 会在读取 h264_pkt_type 时越界
+                // Classic H264 header is 2 bytes (flags + packet_type); checking >= 1 would over-read h264_pkt_type
+                CHECK(size >= sizeof(RtmpVideoHeaderClassic), "Invalid rtmp buffer size: ", size);
                 info->codec = CodecH264;
                 info->video.h264_pkt_type = (RtmpH264PacketType)classic_header->h264_pkt_type;
                 break;
             }
             case RtmpVideoCodec::h265: {
-                CHECK(size >= 1, "Invalid rtmp buffer size: ", size);
+                // 经典 H265 头同样占 2 字节，访问 h264_pkt_type 前必须校验完整头长
+                // Classic H265 header is also 2 bytes; validate full header size before reading h264_pkt_type
+                CHECK(size >= sizeof(RtmpVideoHeaderClassic), "Invalid rtmp buffer size: ", size);
                 info->codec = CodecH265;
                 info->video.h264_pkt_type = (RtmpH264PacketType)classic_header->h264_pkt_type;
                 break;
             }
             case RtmpVideoCodec::vp8: {
-                CHECK(size >= 0, "Invalid rtmp buffer size: ", size);
+                CHECK(size >= 1, "Invalid rtmp buffer size: ", size);
                 info->codec = CodecVP8;
                 break;
             }
             case RtmpVideoCodec::vp9: {
-                CHECK(size >= 0, "Invalid rtmp buffer size: ", size);
+                CHECK(size >= 1, "Invalid rtmp buffer size: ", size);
                 info->codec = CodecVP9;
                 break;
             }
             case RtmpVideoCodec::av1: {
-                CHECK(size >= 0, "Invalid rtmp buffer size: ", size);
+                CHECK(size >= 1, "Invalid rtmp buffer size: ", size);
                 info->codec = CodecAV1;
                 break;
             }

@@ -476,6 +476,9 @@ bool H265Track::inputFrame(const Frame::Ptr &frame) {
 }
 
 bool H265Track::inputFrame_l(const Frame::Ptr &frame) {
+    if (frame->size() <= frame->prefixSize()) {
+        return false;
+    }
     int type = H265_TYPE(frame->data()[frame->prefixSize()]);
     bool was_ready = ready();
     bool ret = true;

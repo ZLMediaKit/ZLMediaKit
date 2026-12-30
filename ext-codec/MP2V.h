@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
  *
  * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
@@ -40,6 +40,9 @@ public:
      * I-frame detection: picture_coding_type == 1 (I-Picture)
      */
     bool keyFrame() const override {
+        if (this->size() <= this->prefixSize()) {
+            return false;
+        }
         auto data = (const uint8_t *)this->data() + this->prefixSize();
         auto size = this->size() - this->prefixSize();
         return isMP2VKeyFrame(data, size);

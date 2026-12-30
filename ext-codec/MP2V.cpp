@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
  *
  * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
@@ -55,7 +55,7 @@ void MP2VTrack::parseSequenceHeader(const uint8_t *data, size_t size) {
 }
 
 bool MP2VTrack::inputFrame(const Frame::Ptr &frame) {
-    if (!_seq_header_parsed) {
+    if (!_seq_header_parsed && frame->size() > frame->prefixSize()) {
         parseSequenceHeader((const uint8_t *)frame->data() + frame->prefixSize(),
                             frame->size() - frame->prefixSize());
     }

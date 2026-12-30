@@ -353,6 +353,9 @@ void H264RtpEncoder::packRtpSingleNalu(const char *data, size_t len, uint64_t pt
 }
 
 bool H264RtpEncoder::inputFrame(const Frame::Ptr &frame) {
+    if (frame->size() <= frame->prefixSize()) {
+        return false;
+    }
     auto ptr = frame->data() + frame->prefixSize();
     switch (H264_TYPE(ptr[0])) {
         case H264Frame::NAL_SPS: {

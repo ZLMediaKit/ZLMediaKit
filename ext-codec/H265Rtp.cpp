@@ -372,6 +372,9 @@ bool H265RtpEncoder::inputFrame_l(const Frame::Ptr &frame, bool is_mark){
     return true;
 }
 bool H265RtpEncoder::inputFrame(const Frame::Ptr &frame) {
+    if (frame->size() <= frame->prefixSize()) {
+        return false;
+    }
     auto ptr = (uint8_t *) frame->data() + frame->prefixSize();
     auto nal_type = H265_TYPE(ptr[0]); //获取NALU的5bit 帧类型
 

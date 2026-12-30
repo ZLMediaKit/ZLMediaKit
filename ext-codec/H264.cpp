@@ -301,7 +301,7 @@ bool getAVCInfo(const string &strSps, int &iVideoWidth, int &iVideoHeight, float
 }
 
 static const char *memfind(const char *buf, ssize_t len, const char *subbuf, ssize_t sublen) {
-    for (auto i = 0; i <= len - sublen; ++i) {
+    for (ssize_t i = 0; i <= len - sublen; ++i) {
         if (memcmp(buf + i, subbuf, sublen) == 0) {
             return buf + i;
         }
@@ -311,6 +311,9 @@ static const char *memfind(const char *buf, ssize_t len, const char *subbuf, ssi
 
 void splitH264(
     const char *ptr, size_t len, size_t prefix, const std::function<void(const char *, size_t, size_t)> &cb) {
+    if (len <= prefix) {
+        return;
+    }
     auto start = ptr + prefix;
     auto end = ptr + len;
     size_t next_prefix;
@@ -555,6 +558,9 @@ Track::Ptr H264Track::clone() const {
 }
 
 bool H264Track::inputFrame_l(const Frame::Ptr &frame) {
+    if (frame->size() <= frame->prefixSize()) {
+        return false;
+    }
     int type = H264_TYPE(frame->data()[frame->prefixSize()]);
     if (type == H264Frame::NAL_AUD) {
         // AUD帧丢弃
