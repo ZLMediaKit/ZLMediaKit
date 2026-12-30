@@ -240,7 +240,8 @@ def media_server(server, hook, threads):
         overrides = {
             'general': {'listen_ip': '127.0.0.1'},
             'api': {'secret': secrets.token_hex(16), 'snapRoot': str(work / 'snap') + '/'},
-            'ffmpeg': {'bin': sys.executable, 'snap': '%s ' + str(work / 'ffmpeg.py') + ' %s %s', 'log': str(work / 'ffmpeg.log')},
+            # The paths may have spaces. The server is started in the directory of ffmpeg.py.
+            'ffmpeg': {'bin': sys.executable, 'snap': '"%s" ffmpeg.py "%s" "%s"', 'log': str(work / 'ffmpeg.log')},
             'hook': {'enable': '1', 'on_server_keepalive': hook.url('/a'), 'alive_interval': '100'},
             'http': {'sslport': '0', 'rootPath': str(work)},
             'rtmp': {'sslport': '0'},

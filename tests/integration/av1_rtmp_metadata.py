@@ -9,6 +9,7 @@ import argparse
 import configparser
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import socket
 import secrets
@@ -30,6 +31,9 @@ def reserve_ports():
 
 
 def start_server(server, cfg, work, start):
+    # The environment of the caller must not affect the test: the secret has priority over the one in cfg, and only loopback is used.
+    os.environ.pop('ZLM_API_SECRET', None)
+    os.environ['no_proxy'] = '127.0.0.1'
     for attempt in range(3):
         # Allocate after fixture generation and release immediately before spawn.
         # MediaServer cannot inherit these sockets, so retry the unavoidable bind race.

@@ -2,6 +2,7 @@
 """Offline startup regressions; no FFmpeg or MediaServer process required."""
 import configparser
 import io
+import os
 from pathlib import Path
 import socket
 import tempfile
@@ -65,6 +66,19 @@ class StartupTest(unittest.TestCase):
         failed.terminate.assert_called_once()
         failed.wait.assert_called_once()
         healthy.terminate.assert_not_called()
+
+    def test_environment_of_the_caller_is_not_used(self):
+        healthy = Mock()
+        healthy.poll.return_value = None
+
+        def start(command, name):
+            self.assertNotIn('ZLM_API_SECRET', os.environ)
+            self.assertTrue(integration.urllib.request.proxy_bypass('127.0.0.1:80'))
+            return healthy
+
+        with patch.dict(os.environ, {'ZLM_API_SECRET': 'secret of the caller', 'http_proxy': 'http://127.0.0.1:9', 'no_proxy': ''}), \
+                patch.object(integration.urllib.request, 'urlopen', return_value=io.BytesIO(b'{"code":0}')):
+            integration.start_server('MediaServer', self.cfg, self.work, start)
 
     def test_startup_failure_is_bounded(self):
         failed = Mock()
