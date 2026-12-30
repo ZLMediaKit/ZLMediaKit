@@ -447,10 +447,21 @@ std::string MultiMediaSourceMuxer::startRecord(const std::string &file_path, int
     muxer->addTrackCompleted();
 
     bool have_history = false;
+    RingType::RingReader::Ptr history_reader;
     if (back_time_ms > 0) {
         // 回溯录制
         std::list<Frame::Ptr> history;
-        _ring->flushGop([&](const Frame::Ptr &frame) { history.emplace_back(frame); });
+        auto on_history = [&](const Frame::Ptr &frame) { history.emplace_back(frame); };
+        if (forward_time_ms > 0) {
+            // 环形缓存中最新的帧可能还未派发，后向录制时会再次收到，所以从派发器的缓存中获取历史；该reader保留到后向录制开始，以免派发器被释放而漏帧
+            // The latest frames in the ring buffer may not be dispatched yet and will be received again by the forward recording, so get the history from
+            // the cache of the dispatcher; this reader is kept until the forward recording starts, otherwise the dispatcher may be released and frames lost
+            history_reader = getFrameReader();
+            history_reader->setReadCB(on_history);
+            history_reader->setReadCB(nullptr);
+        } else {
+            _ring->flushGop(on_history);
+        }
         if (!history.empty()) {
             auto now_dts = history.back()->dts();
 

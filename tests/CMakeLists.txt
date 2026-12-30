@@ -43,6 +43,7 @@ set(GATING_TESTS
   test_api_secret
   test_av1_rtmp
   test_dts_generator
+  test_event_record
   test_amf
   test_h26x_short_frame
   test_rtp_sei_dts
