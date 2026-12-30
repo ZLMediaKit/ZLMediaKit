@@ -182,6 +182,12 @@ void testSearchTwoBytes() {
     writeFramedRtp(buf, 12, kOverlapped);
     writeFramedRtp(buf, 44, kOverlapped);
     expect(!search(buf, 0, 44 + 14, kOverlapped).found, "a length less than the rtp header must be rejected");
+    // 第二个包的长度小于最短的rtcp，其ssrc的第二个字节同时是下一个包的rtp头
+    // The length of the second packet is less than the shortest rtcp packet, the second byte of its ssrc is the rtp header of the next packet as well
+    constexpr uint32_t kOverlappedHeader = 0x11803344;
+    reset(kOverlappedHeader, kOverlappedHeader, 0);
+    buf[32 + 1] = 7;
+    expect(!search(buf, 0, SIZE_MAX, kOverlappedHeader).found, "a length less than the shortest rtcp packet must be rejected");
     vector<char> large(3 * (2 + 11 * 1024), 0);
     for (int i = 0; i < 3; ++i) {
         writeFramedRtp(large, i * (2 + 11 * 1024), kSSRC, 11 * 1024);
@@ -189,6 +195,16 @@ void testSearchTwoBytes() {
     auto ret = search(large, 0, 1000);
     expect(!ret.found && ret.offset == 1000 - 15, "it must not wait for a packet greater than rtpMaxSize");
     expect(!search(large).found, "a packet greater than rtpMaxSize must be rejected");
+    // 首包正常而第二个包超长时，已知的ssrc也相同才能恢复；第二个包是其他ssrc或ssrc未知时，不足以确认
+    // If the first packet is normal and the second one is too large, it can only recover if both have the known ssrc; it is not enough to confirm it if the second
+    // one has another ssrc or the ssrc is unknown
+    reset(kSSRC, kSSRC, 0);
+    writeFramedRtp(buf, 32, kSSRC, 11 * 1024);
+    ret = search(buf);
+    expect(ret.found && ret.offset == 0, "it should recover from a normal packet followed by one greater than rtpMaxSize");
+    expect(!search(buf, 0, SIZE_MAX, 0).found, "it must not recover from a packet greater than rtpMaxSize if the ssrc is unknown");
+    writeFramedRtp(buf, 32, kSSRC + 1, 11 * 1024);
+    expect(!search(buf).found, "it must not recover from a packet greater than rtpMaxSize with another ssrc");
 }
 
 // 4字节的rtp头('$' + 通道号 + 2字节长度)：恢复点必须包含'$'和通道号
@@ -275,7 +291,9 @@ string makeRtp(uint16_t seq, bool ps_flag) {
 }
 
 string makeFrame(Framing framing, string rtp, bool first) {
-    if (framing == kEhomeFirst || framing == kEhomeEach) {
+    // 短于rtp头的是rtcp
+    // A packet shorter than the rtp header is rtcp
+    if ((framing == kEhomeFirst || framing == kEhomeEach) && rtp.size() >= 12) {
         rtp.insert(12, "\r");
     }
     string frame;
@@ -532,10 +550,10 @@ void testRecoverTruncated(Framing framing) {
     }
 }
 
-// 各rtp之间都夹杂rtcp或其他ssrc的rtp
-// There is an rtcp packet or an rtp packet with another ssrc between all rtp packets
-void testRecoverMixed(Framing framing, int payload_type, int rtp_count) {
-    auto name = "framing=" + to_string(framing) + " payload_type=" + to_string(payload_type) + " rtp_count=" + to_string(rtp_count);
+// 各rtp之间都夹杂rtcp或其他ssrc的rtp，rtcp最短为8字节(没有报告块的rr)
+// There is an rtcp packet or an rtp packet with another ssrc between all rtp packets, the shortest rtcp packet has 8 bytes (an rr without any report block)
+void testRecoverMixed(Framing framing, int payload_type, size_t size, int rtp_count) {
+    auto name = "framing=" + to_string(framing) + " payload_type=" + to_string(payload_type) + " size=" + to_string(size) + " rtp_count=" + to_string(rtp_count);
     auto session = make_shared<RecoverySession>();
     vector<string> expected;
     for (uint16_t seq = 0; seq < 20; ++seq) {
@@ -545,6 +563,7 @@ void testRecoverMixed(Framing framing, int payload_type, int rtp_count) {
             auto other = makeRtp(seq, false).substr(0, 28);
             other[1] = (char)payload_type;
             other[11] = 0;
+            other.resize(size);
             session->feed(makeFrame(framing, other, false));
         }
         if (seq == 5) {
@@ -556,6 +575,26 @@ void testRecoverMixed(Framing framing, int payload_type, int rtp_count) {
     // The damaged packet counts as received as well, its header is intact
     expected.insert(expected.begin() + 6, makeBadFrame(5).substr(2));
     expect(session->received == expected, name + ": all packets should be received, received: " + to_string(session->received.size()));
+}
+
+// 每隔一个或两个正常包就有一个超过rtpMaxSize的包时，正常包必须全部收到
+// If there is a packet greater than rtpMaxSize after each normal packet or after every two of them, all normal packets must be received
+void testRecoverTooLarge(Framing framing, int normal_count) {
+    auto name = "framing=" + to_string(framing) + " normal_count=" + to_string(normal_count);
+    auto session = make_shared<RecoverySession>();
+    vector<string> expected;
+    for (uint16_t seq = 0; seq < 20; ++seq) {
+        expected.emplace_back(makeRtp(seq, false));
+        session->feed(makeFrame(framing, expected.back(), seq == 0));
+        if (seq % normal_count == 0) {
+            session->feed(makeDamagedFrame(framing, 100 + seq, true));
+        }
+    }
+    // 最后需要后续的包才能确认恢复点
+    // The packets after the last one are needed to confirm the recovery point
+    session->feed(makeFrame(framing, makeRtp(20, false), false) + makeFrame(framing, makeRtp(21, false), false));
+    session->received.resize((std::min)(session->received.size(), expected.size()));
+    expect(session->received == expected, name + ": all normal packets should be received, received: " + to_string(session->received.size()));
 }
 
 // 第三个包的rtp头一到达，前两个包就必须交付，不能等到之后再收到数据
@@ -651,10 +690,11 @@ int main() {
             for (size_t residual : { 0, 5 }) {
                 testRecoverDelivery(framing, residual);
             }
-            for (int payload_type : { 97, 200 }) {
-                for (int rtp_count : { 1, 2 }) {
-                    testRecoverMixed(framing, payload_type, rtp_count);
-                }
+            for (int rtp_count : { 1, 2 }) {
+                testRecoverMixed(framing, 97, 28, rtp_count);
+                testRecoverMixed(framing, 200, 28, rtp_count);
+                testRecoverMixed(framing, 201, 8, rtp_count);
+                testRecoverTooLarge(framing, rtp_count);
             }
             for (bool known_ssrc : { false, true }) {
                 for (size_t stuffing = 0; stuffing < 8; ++stuffing) {

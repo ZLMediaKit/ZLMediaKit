@@ -171,6 +171,9 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
     static constexpr size_t kLengthSize = 2;
     static constexpr size_t kInterleavedSize = 2;
     static constexpr size_t kHeaderSize = RtpPacket::kRtpHeaderSize;
+    // 最短的rtcp，即没有报告块的rr
+    // The shortest rtcp packet, which is an rr without any report block
+    static constexpr size_t kMinRtcpSize = 8;
     // 首个rtp之后必须以相同格式的包头相接的包数。只检查一个包不能确定包头格式：
     // 首个rtp的末尾被截断时，它的长度可能恰好落在后面某个包之前，看似另一种格式；而再下一个包的位置由后者自身的长度决定，与格式不符
     // The number of packets which must follow the first rtp with the same header format. The format can not be determined from a single one: if the end of the
@@ -201,7 +204,19 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
             bool same_ssrc = false;
             for (; following < kFollowingCount; ++following) {
                 size_t rtp_len = (uint8_t)data[cur] << 8 | (uint8_t)data[cur + 1];
-                if (rtp_len < kHeaderSize || rtp_len > 1024 * rtpMaxSize) {
+                bool too_large = rtp_len > 1024 * rtpMaxSize;
+                if (too_large && ssrc) {
+                    // 超长包如果ssrc也相同(循环后检查)，就是流中真实的包，收到后会因超长而重新搜索，因此不必再检查其后的包，否则会连首个rtp一起丢弃。
+                    // ssrc未知时，这两个ssrc都来自待检查的数据，不足以确认
+                    // If the packet that is too large has the same ssrc (checked after the loop), it is a real packet of the stream, and the search starts
+                    // again when it is received, so the packets after it are not checked, otherwise the first rtp would be discarded as well. If the ssrc is
+                    // unknown, both of them come from the data being checked, which is not enough to confirm it
+                    following = kFollowingCount;
+                    break;
+                }
+                // 首个必须是rtp，其后的可能是rtcp
+                // The first one must be rtp, the later ones may be rtcp
+                if (too_large || rtp_len < (following ? kMinRtcpSize : kHeaderSize)) {
                     break;
                 }
                 cur += kLengthSize + rtp_len + prefix_size;
