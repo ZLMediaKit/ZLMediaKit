@@ -311,13 +311,14 @@ void testG711Flush() {
     require(muxer.addTrack(track), "add G711 track failed");
     std::vector<RtpPacket::Ptr> packets;
     muxer.getRtpRing()->setDelegate(std::make_shared<CallbackRingDelegate>([&](RtpPacket::Ptr rtp, bool) { packets.emplace_back(std::move(rtp)); }));
-    // 每帧30毫秒，每包20毫秒，因此最后缓存10毫秒
-    // Each frame is 30ms long and each packet is 20ms long, so 10ms is cached at the end
+    // 每帧30毫秒，每包20毫秒，因此最后缓存10毫秒；时间戳不是20毫秒的整数倍，打包时向上取整
+    // Each frame is 30ms long and each packet is 20ms long, so 10ms is cached at the end; the timestamps are not multiples of 20ms, and are rounded up when
+    // packing
     std::string data;
     for (int i = 0; i < 3; ++i) {
         std::string payload(240, (char)i);
         data += payload;
-        auto frame = std::make_shared<FrameFromPtr>(CodecG711A, &payload[0], payload.size(), i * 30);
+        auto frame = std::make_shared<FrameFromPtr>(CodecG711A, &payload[0], payload.size(), i * 30 + 5);
         frame->setIndex(track->getIndex());
         require(muxer.inputFrame(frame), "input G711 frame failed");
     }
