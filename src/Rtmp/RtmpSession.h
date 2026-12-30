@@ -110,8 +110,8 @@ private:
     // 正在播放或推流的流，还没有开始时为最近请求的流
     // The stream being played or published, or the latest requested one if not started yet
     MediaInfo _media_info;
-    // 最近一次play请求的流，用于play2
-    // The stream of the latest play request, used by play2
+    // 正在播放的流，或者之后又请求播放的流，用于play2；与_media_info不同，不受推流影响
+    // The stream being played, or the one requested to be played after it, used by play2; unlike _media_info, it is not affected by publishing
     MediaInfo _play_info;
     std::weak_ptr<RtmpMediaSource> _play_src;
     AMFValue _push_metadata;

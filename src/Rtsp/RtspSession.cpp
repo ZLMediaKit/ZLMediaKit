@@ -229,6 +229,11 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
         //推流rtsp url必须最少两级(rtsp://host/app/stream_id)，不允许莫名其妙的推流url
         static constexpr auto err = "rtsp推流url非法,最少确保两级rtsp url";
         sendRtspResponse("403 Forbidden", {"Content-Type", "text/plain"}, err);
+        if (_push_src) {
+            // 只拒绝该请求，不能中断正在推的流
+            // Only refuse this request, the stream being published must not be interrupted
+            return;
+        }
         throw SockException(Err_shutdown, StrPrinter << err << ":" << full_url);
     }
 
@@ -239,6 +244,13 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
     auto onRes = [this, parser, full_url, media_info, cseq](const string &err, const ProtocolOption &option) {
         _cseq = cseq;
         updateMediaInfo(media_info);
+        if (_push_src) {
+            // 一个连接只能推一个流，不管鉴权结果如何，只拒绝该请求，不能中断正在推的流
+            // Only one stream can be published by a connection, only this request is refused regardless of the authentication result, and
+            // the stream being published must not be interrupted
+            sendRtspResponse("406 Not Acceptable", { "Content-Type", "text/plain" }, "Already publishing.");
+            return;
+        }
         if (!err.empty()) {
             sendRtspResponse("401 Unauthorized", { "Content-Type", "text/plain" }, err);
             shutdown(SockException(Err_shutdown, StrPrinter << "401 Unauthorized:" << err));
@@ -246,11 +258,9 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
         }
 
         auto src = MediaSource::find(RTSP_SCHEMA, media_info.vhost, media_info.app, media_info.stream);
-        // 一个连接只能推一个流
-        // Only one stream can be published by a connection
-        auto push_failed = _push_src || src;
+        auto push_failed = (bool)src;
 
-        while (src && !_push_src) {
+        while (src) {
             //尝试断连后继续推流
             auto rtsp_src = dynamic_pointer_cast<RtspMediaSourceImp>(src);
             if (!rtsp_src) {
@@ -362,9 +372,14 @@ void RtspSession::handleReq_RECORD(const Parser &parser){
 
 void RtspSession::emitOnPlay(){
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
-    auto cseq = _cseq;
+    // 鉴权在途时重复的请求会被忽略，所以鉴权结果回复给最后一个请求；realm事件返回的顺序可能与请求不同，所以取最大值
+    // Duplicate requests are ignored while waiting for the authentication, so the result is replied to the latest one; the realm events may
+    // return in a different order, so use the maximum
+    if (_on_play_cseq < _cseq) {
+        _on_play_cseq = _cseq;
+    }
     //url鉴权回调
-    auto onRes = [weak_self, cseq](const string &err) {
+    auto onRes = [weak_self](const string &err) {
         auto strong_self = weak_self.lock();
         if (!strong_self) {
             return;
@@ -375,7 +390,7 @@ void RtspSession::emitOnPlay(){
         }
         //鉴权结束，清除在途标志
         strong_self->_on_play_pending = false;
-        strong_self->_cseq = cseq;
+        strong_self->_cseq = strong_self->_on_play_cseq;
         if (!err.empty()) {
             //播放url鉴权失败
             strong_self->sendRtspResponse("401 Unauthorized", {"Content-Type", "text/plain"}, err);

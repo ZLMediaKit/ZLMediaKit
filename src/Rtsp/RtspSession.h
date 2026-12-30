@@ -211,6 +211,9 @@ private:
     // 是否on_play鉴权进行中  [AUTO-TRANSLATED:49c937cf]
     // Whether the on_play authentication is in progress
     bool _on_play_pending = false;
+    // on_play鉴权结果所回复的请求，即最后一个DESCRIBE的CSeq
+    // The request replied with the result of the on_play authentication, which is the CSeq of the latest DESCRIBE
+    int _on_play_cseq = 0;
     // 同一个连接只能播放或推流，否则推流请求会改变正在播放(鉴权)的流
     // A connection can only be used to play or publish, otherwise the publish request would change the stream being played
     // (authenticated)

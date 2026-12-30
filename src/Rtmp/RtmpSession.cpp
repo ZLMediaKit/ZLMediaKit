@@ -162,6 +162,16 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
         _now_stream_index = now_stream_index;
         _recv_req_id = recv_req_id;
         updateMediaInfo(media_info);
+        if (_push_src) {
+            // 一个连接只能推一个流，不管鉴权结果如何，只拒绝该请求，不能中断正在推的流
+            // Only one stream can be published by a connection, only this request is refused regardless of the authentication result, and
+            // the stream being published must not be interrupted
+            sendStatus({ "level", "error",
+                         "code", "NetStream.Publish.BadName",
+                         "description", "Already publishing.",
+                         "clientid", "0" });
+            return;
+        }
         if (!err.empty()) {
             sendStatus({ "level", "error",
                          "code", "NetStream.Publish.BadAuth",
@@ -172,11 +182,9 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
         }
 
         auto src = MediaSource::find(RTMP_SCHEMA, media_info.vhost, media_info.app, media_info.stream);
-        // 一个连接只能推一个流
-        // Only one stream can be published by a connection
-        auto push_failed = _push_src || src;
+        auto push_failed = (bool)src;
 
-        while (src && !_push_src) {
+        while (src) {
             //尝试断连后继续推流
             auto rtmp_src = dynamic_pointer_cast<RtmpMediaSourceImp>(src);
             if (!rtmp_src) {
@@ -320,6 +328,7 @@ void RtmpSession::sendPlayResponse(const string &err, const MediaInfo &media_inf
     });
 
     src->pause(false);
+    _play_info = media_info;
     if (!_push_src) {
         // 播放另一个流时切换过去；如果同时在推流，那么仍然是推流的流
         // Switch to the stream if another one is played; if it is also publishing, the published stream is still used
@@ -425,9 +434,9 @@ void RtmpSession::doPlay(const MediaInfo &media_info){
 }
 
 void RtmpSession::onCmd_play2(AMFDecoder &dec) {
-    // 重新播放最近请求播放的流，同时在推流时_media_info是推流的流；还没有请求过播放时，与之前一样使用_media_info
-    // Play the latest stream requested to be played again, _media_info is the published stream if it is also publishing; _media_info is
-    // still used if no stream was requested to be played
+    // 重新播放正在播放的流，同时在推流时_media_info是推流的流；还没有请求过播放时，与之前一样使用_media_info
+    // Play the stream being played again, _media_info is the published stream if it is also publishing; _media_info is still used if no
+    // stream was requested to be played
     doPlay(_play_info.full_url.empty() ? _media_info : _play_info);
 }
 
