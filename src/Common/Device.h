@@ -174,6 +174,10 @@ public:
     bool addTrack(const Track::Ptr & track) override;
     void addTrackCompleted() override;
 
+    // 设置监听者，并立即切换到它的归属线程
+    // Set the listener, and switch to its owner thread at once
+    void setMediaListener(const std::weak_ptr<MediaSourceEvent> &listener);
+
 private:
     MediaOriginType getOriginType(MediaSource &sender) const override;
 

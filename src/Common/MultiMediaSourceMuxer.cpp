@@ -51,7 +51,9 @@ public:
     FramePacedSender(uint32_t paced_sender_ms, OnFrame cb)
         : _paced_sender_ms(paced_sender_ms), _cb(std::move(cb)) {}
 
-    void resetTimer(const EventPoller::Ptr &poller) {
+    // 持锁后才获取定时器所在线程，这样多个线程同时重置时，以最后一次获取的为准
+    // The thread of the timer is got after locking, so the last one that is got takes effect if several threads reset it at the same time
+    void resetTimer(const std::function<EventPoller::Ptr()> &get_poller) {
         std::lock_guard<std::recursive_mutex> lck(_mtx);
         std::weak_ptr<FramePacedSender> weak_self = shared_from_this();
         _timer = std::make_shared<Timer>(_paced_sender_ms / 1000.0f, [weak_self]() {
@@ -60,14 +62,14 @@ public:
                 return true;
             }
             return false;
-        }, poller);
+        }, get_poller());
     }
 
     bool inputFrame(const Frame::Ptr &frame) override {
         std::lock_guard<std::recursive_mutex> lck(_mtx);
         if (!_timer) {
             setCurrentStamp(frame->dts());
-            resetTimer(EventPoller::getCurrentPoller());
+            resetTimer([]() { return EventPoller::getCurrentPoller(); });
         }
         auto &last_dts = _last_dts[frame->getIndex()];
         if (last_dts > frame->dts()) {
@@ -670,25 +672,38 @@ MultiMediaSourceMuxer::RingType::RingReader::Ptr MultiMediaSourceMuxer::getFrame
 }
 
 EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
-    auto listener = getDelegate();
-    if (!listener) {
-        return _poller;
-    }
-    try {
-        auto ret = listener->getOwnerPoller(sender);
-        if (ret != _poller) {
-            WarnL << "OwnerPoller changed " << _poller->getThreadName() << " -> " << ret->getThreadName() << " : " << shortUrl();
-            _poller = ret;
-            if (_paced_sender) {
-                _paced_sender->resetTimer(_poller);
-            }
+    EventPoller::Ptr poller;
+    if (auto listener = getDelegate()) {
+        try {
+            poller = listener->getOwnerPoller(sender);
+        } catch (MediaSourceEvent::NotImplemented &) {
+            // listener未重载getOwnerPoller  [AUTO-TRANSLATED:0ebf2e53]
+            // Listener did not reload getOwnerPoller
         }
-        return ret;
-    } catch (MediaSourceEvent::NotImplemented &) {
-        // listener未重载getOwnerPoller  [AUTO-TRANSLATED:0ebf2e53]
-        // Listener did not reload getOwnerPoller
-        return _poller;
     }
+    EventPoller::Ptr old;
+    std::shared_ptr<FramePacedSender> paced_sender;
+    {
+        std::lock_guard<std::mutex> lck(_mtx_listener);
+        if (!poller || poller == _poller) {
+            return _poller;
+        }
+        old = std::move(_poller);
+        _poller = poller;
+        paced_sender = _paced_sender;
+    }
+    WarnL << "OwnerPoller changed " << old->getThreadName() << " -> " << poller->getThreadName() << " : " << shortUrl();
+    if (paced_sender) {
+        // 多个线程可能先后变更归属线程，因此重置时再读取一次，而不是使用本次的结果
+        // The owner thread may be changed by several threads one after the other, so read it again when resetting, instead of using this result
+        paced_sender->resetTimer([this]() { return lastOwnerPoller(); });
+    }
+    return poller;
+}
+
+EventPoller::Ptr MultiMediaSourceMuxer::lastOwnerPoller() const {
+    std::lock_guard<std::mutex> lck(_mtx_listener);
+    return _poller;
 }
 
 bool MultiMediaSourceMuxer::close(MediaSource &sender) {
@@ -744,11 +759,15 @@ void MultiMediaSourceMuxer::onAllTrackReady() {
 
     if (_option.paced_sender_ms) {
         std::weak_ptr<MultiMediaSourceMuxer> weak_self = shared_from_this();
-        _paced_sender = std::make_shared<FramePacedSender>(_option.paced_sender_ms, [weak_self](const Frame::Ptr &frame) {
+        auto paced_sender = std::make_shared<FramePacedSender>(_option.paced_sender_ms, [weak_self](const Frame::Ptr &frame) {
             if (auto strong_self = weak_self.lock()) {
                 strong_self->onTrackFrame_l(frame);
             }
         });
+        // 其他线程可能正在变更归属线程；旧的在解锁后才释放
+        // Another thread may be changing the owner thread; the old one is released after unlocking
+        std::lock_guard<std::mutex> lck(_mtx_listener);
+        _paced_sender.swap(paced_sender);
     }
 
     setMediaListener(getDelegate());

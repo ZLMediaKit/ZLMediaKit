@@ -787,7 +787,7 @@ string MediaSourceEvent::getOriginUrl(MediaSource &sender) const {
 }
 
 MediaOriginType MediaSourceEventInterceptor::getOriginType(MediaSource &sender) const {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getOriginType(sender);
     }
@@ -795,7 +795,7 @@ MediaOriginType MediaSourceEventInterceptor::getOriginType(MediaSource &sender) 
 }
 
 string MediaSourceEventInterceptor::getOriginUrl(MediaSource &sender) const {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getOriginUrl(sender);
     }
@@ -807,7 +807,7 @@ string MediaSourceEventInterceptor::getOriginUrl(MediaSource &sender) const {
 }
 
 std::shared_ptr<SockInfo> MediaSourceEventInterceptor::getOriginSock(MediaSource &sender) const {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getOriginSock(sender);
     }
@@ -815,7 +815,7 @@ std::shared_ptr<SockInfo> MediaSourceEventInterceptor::getOriginSock(MediaSource
 }
 
 bool MediaSourceEventInterceptor::seekTo(MediaSource &sender, uint32_t stamp) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::seekTo(sender, stamp);
     }
@@ -823,7 +823,7 @@ bool MediaSourceEventInterceptor::seekTo(MediaSource &sender, uint32_t stamp) {
 }
 
 bool MediaSourceEventInterceptor::pause(MediaSource &sender, bool pause) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::pause(sender, pause);
     }
@@ -831,7 +831,7 @@ bool MediaSourceEventInterceptor::pause(MediaSource &sender, bool pause) {
 }
 
 bool MediaSourceEventInterceptor::speed(MediaSource &sender, float speed) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::speed(sender, speed);
     }
@@ -839,7 +839,7 @@ bool MediaSourceEventInterceptor::speed(MediaSource &sender, float speed) {
 }
 
 bool MediaSourceEventInterceptor::close(MediaSource &sender) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::close(sender);
     }
@@ -847,7 +847,7 @@ bool MediaSourceEventInterceptor::close(MediaSource &sender) {
 }
 
 int MediaSourceEventInterceptor::totalReaderCount(MediaSource &sender) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::totalReaderCount(sender);
     }
@@ -855,7 +855,7 @@ int MediaSourceEventInterceptor::totalReaderCount(MediaSource &sender) {
 }
 
 void MediaSourceEventInterceptor::onReaderChanged(MediaSource &sender, int size) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::onReaderChanged(sender, size);
     }
@@ -863,7 +863,7 @@ void MediaSourceEventInterceptor::onReaderChanged(MediaSource &sender, int size)
 }
 
 void MediaSourceEventInterceptor::onRegist(MediaSource &sender, bool regist) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::onRegist(sender, regist);
     }
@@ -871,7 +871,7 @@ void MediaSourceEventInterceptor::onRegist(MediaSource &sender, bool regist) {
 }
 
 float MediaSourceEventInterceptor::getLossRate(MediaSource &sender, TrackType type) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getLossRate(sender, type);
     }
@@ -879,7 +879,7 @@ float MediaSourceEventInterceptor::getLossRate(MediaSource &sender, TrackType ty
 }
 
 toolkit::EventPoller::Ptr MediaSourceEventInterceptor::getOwnerPoller(MediaSource &sender) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getOwnerPoller(sender);
     }
@@ -887,7 +887,7 @@ toolkit::EventPoller::Ptr MediaSourceEventInterceptor::getOwnerPoller(MediaSourc
 }
 
 std::shared_ptr<MultiMediaSourceMuxer> MediaSourceEventInterceptor::getMuxer(MediaSource &sender) const {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getMuxer(sender);
     }
@@ -895,7 +895,7 @@ std::shared_ptr<MultiMediaSourceMuxer> MediaSourceEventInterceptor::getMuxer(Med
 }
 
 std::shared_ptr<RtpProcess> MediaSourceEventInterceptor::getRtpProcess(MediaSource &sender) const {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getRtpProcess(sender);
     }
@@ -906,10 +906,15 @@ void MediaSourceEventInterceptor::setDelegate(const std::weak_ptr<MediaSourceEve
     if (listener.lock().get() == this) {
         throw std::invalid_argument("can not set self as a delegate");
     }
-    _listener = listener;
+    // 旧的监听者在解锁后才释放
+    // The old listener is released after unlocking
+    auto old = listener;
+    std::lock_guard<std::mutex> lck(_mtx_listener);
+    _listener.swap(old);
 }
 
 std::shared_ptr<MediaSourceEvent> MediaSourceEventInterceptor::getDelegate() const {
+    std::lock_guard<std::mutex> lck(_mtx_listener);
     return _listener.lock();
 }
 

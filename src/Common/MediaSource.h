@@ -14,6 +14,7 @@
 #include <string>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <functional>
 #include "Util/mini.h"
 #include "Network/Socket.h"
@@ -362,7 +363,15 @@ public:
     std::shared_ptr<MultiMediaSourceMuxer> getMuxer(MediaSource &sender) const override;
     std::shared_ptr<RtpProcess> getRtpProcess(MediaSource &sender) const override;
 
+protected:
+    // 断连续推时，监听者在新推流端的线程替换，此时其他线程可能正在读取，例如为了切换到归属线程；持锁时只能复制或替换，不能调用外部代码
+    // When a publisher continues publishing, the listener is replaced in its thread, while other threads may be reading it, e.g. to switch to
+    // the owner thread; only copy or replace when it is locked, and never call external code
+    mutable std::mutex _mtx_listener;
+
 private:
+    // 只能通过getDelegate()读取
+    // It can only be read by getDelegate()
     std::weak_ptr<MediaSourceEvent> _listener;
 };
 
