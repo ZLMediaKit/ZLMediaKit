@@ -34,6 +34,9 @@
 #include "Util/NoticeCenter.h"
 #include "Util/logger.h"
 #include "Util/onceToken.h"
+#ifdef ENABLE_WEBRTC
+#include "../webrtc/WebRtcTransport.h"
+#endif // ENABLE_WEBRTC
 
 using namespace std;
 using namespace toolkit;
@@ -544,6 +547,35 @@ void testStopAfterContinue(const string &schema) {
     waitFor([&]() { return sourceCount(stream) == 0; }, "the stream is still kept after the new publisher stops");
 }
 
+// 新推流端的线程在取得所有权时、设置监听者后各查询一次是否已关流，在第几次查询刚结束时关流
+// Whether the stream is closed is queried in the thread of the new publisher when getting the ownership, and after setting the listener. It is closed
+// right after the specified query
+struct CloseAfterQuery : public MediaSourceEventInterceptor {
+    shared_ptr<MultiMediaSourceMuxer> getMuxer(MediaSource &sender) const override {
+        auto muxer = MediaSourceEventInterceptor::getMuxer(sender);
+        auto src = sender.shared_from_this();
+        return shared_ptr<MultiMediaSourceMuxer>(muxer.get(), [this, muxer, src](MultiMediaSourceMuxer *) {
+            if (s_other_poller->isCurrentThread() && ++_count == _times) {
+                _ok = src->close(true);
+                // 等待之前的推流端的线程执行完关流
+                // Wait for the closing to be finished in the thread of the previous publisher
+                s_poller->sync([]() {});
+            }
+        });
+    }
+    int _times = 0;
+    mutable atomic<int> _count { 0 };
+    mutable atomic<bool> _ok { false };
+};
+
+shared_ptr<CloseAfterQuery> closeAfterQuery(const MediaSource::Ptr &src, int times) {
+    auto listener = make_shared<CloseAfterQuery>();
+    listener->_times = times;
+    listener->setDelegate(src->getMuxer());
+    src->MediaSource::setListener(listener);
+    return listener;
+}
+
 // 新的推流端取得所有权后、设置监听者前刚好关流，且之前的推流端还没有释放：关流通知的是之前的推流端，因此新的推流端不能继续推到已关闭的源
 // The stream is closed right after a new publisher gets the ownership and right before it sets the listener, and the previous publisher is
 // not released yet: the previous publisher is the one told to close, so the new one must not go on publishing to the closed source
@@ -551,27 +583,6 @@ void testStopAfterContinue(const string &schema) {
 // If times is 2, it is closed right after the check that follows setting the listener. The new publisher is told to disconnect then, so it does not
 // continue publishing either
 void testCloseBeforeListening(const string &schema, int times) {
-    // 新推流端的线程在取得所有权时、设置监听者后各查询一次是否已关流，在第几次查询刚结束时关流
-    // Whether the stream is closed is queried in the thread of the new publisher when getting the ownership, and after setting the listener. It is
-    // closed right after the specified query
-    struct CloseAfterQuery : public MediaSourceEventInterceptor {
-        shared_ptr<MultiMediaSourceMuxer> getMuxer(MediaSource &sender) const override {
-            auto muxer = MediaSourceEventInterceptor::getMuxer(sender);
-            auto src = sender.shared_from_this();
-            return shared_ptr<MultiMediaSourceMuxer>(muxer.get(), [this, muxer, src](MultiMediaSourceMuxer *) {
-                if (s_other_poller->isCurrentThread() && ++_count == _times) {
-                    _ok = src->close(true);
-                    // 等待之前的推流端的线程执行完关流
-                    // Wait for the closing to be finished in the thread of the previous publisher
-                    s_poller->sync([]() {});
-                }
-            });
-        }
-        int _times = 0;
-        mutable atomic<int> _count { 0 };
-        mutable atomic<bool> _ok { false };
-    };
-
     auto stream = "before_listening_" + schema + to_string(times);
     Publisher first(schema, stream);
     auto src = findSource(schema, stream);
@@ -581,10 +592,7 @@ void testCloseBeforeListening(const string &schema, int times) {
     first.disconnect();
     waitFor([&]() { return src->getOwnership() != nullptr; }, "the publisher is not disconnected");
 
-    auto listener = make_shared<CloseAfterQuery>();
-    listener->_times = times;
-    listener->setDelegate(src->getMuxer());
-    src->MediaSource::setListener(listener);
+    auto listener = closeAfterQuery(src, times);
     Publisher second;
     second.publish(schema, stream, 1);
     waitFor([&]() { return second.replied(); }, "no reply of publishing again");
@@ -592,6 +600,97 @@ void testCloseBeforeListening(const string &schema, int times) {
     waitFor([&]() { return second.refused() || (times == 2 && second.closed()); }, "the publisher keeps publishing to the closed source");
     waitUnregistered(stream);
     Publisher third(schema, stream);
+}
+
+#ifdef ENABLE_WEBRTC
+// 在s_other_poller通过WebRTC推流，返回它的标识；被拒绝时返回空
+// Publish with WebRTC in s_other_poller, and return its identifier, which is empty if it is refused
+string publishRtc(const string &stream) {
+    struct Args : public WebRtcArgs {
+        toolkit::variant operator[](const string &key) const override { return key == "url" ? _url : string(); }
+        string _url;
+    };
+    auto args = make_shared<Args>();
+    args->_url = "rtc://127.0.0.1/live/" + stream;
+    bool replied = false;
+    string id;
+    s_other_poller->sync([&]() {
+        auto sender = make_shared<RtspSession>(Socket::createSocket(s_other_poller));
+        WebRtcPluginManager::Instance().negotiateSdp(*sender, "push", *args, [&](const WebRtcInterface &rtc) {
+            replied = true;
+            if (!dynamic_cast<const WebRtcException *>(&rtc)) {
+                id = rtc.getIdentifier();
+            }
+        });
+    });
+    expect(replied, "no reply of publishing with WebRTC");
+    return id;
+}
+
+// WebRTC推流端可以接管RTSP推流端断开后保留的源；接管后不再需要之前的保留，因此它停止推流后立即注销
+// A WebRTC publisher can take over the source that is kept after a RTSP publisher is disconnected. The source does not need to be kept for the
+// previous one any more, so it is unregistered as soon as the new one stops
+void testRtcContinue() {
+    string stream = "rtc_continue";
+    Publisher first(RTSP_SCHEMA, stream);
+    first.drop(stream);
+    auto id = publishRtc(stream);
+    expect(!id.empty() && sourceCount(stream) == schemas().size(), "it can not continue publishing");
+    expect(findSource(RTSP_SCHEMA, stream)->getOwnerPoller() == s_other_poller, "the stream is not taken over");
+    s_other_poller->sync([&]() { WebRtcTransportManager::Instance().getItem(id)->safeShutdown(SockException(Err_shutdown, "stop")); });
+    waitFor([&]() { return sourceCount(stream) == 0; }, "the stream is still kept after the new publisher stops");
+}
+
+// 与testCloseBeforeListening相同，新的推流端是WebRTC；无论是否回复拒绝，它都必须立即释放
+// The same as testCloseBeforeListening, but the new publisher uses WebRTC. It must be released at once, no matter whether it is refused
+void testRtcCloseBeforeListening(int times) {
+    auto stream = "rtc_before_listening" + to_string(times);
+    Publisher first(RTSP_SCHEMA, stream);
+    first.drop(stream);
+    auto src = findSource(RTSP_SCHEMA, stream);
+    auto muxer = src->getMuxer();
+    auto listener = closeAfterQuery(src, times);
+    auto id = publishRtc(stream);
+    expect(listener->_ok, "close failed");
+    expect(id.empty() == (times == 1), "unexpected reply of publishing with WebRTC");
+    waitFor([&]() { return !muxer->getDelegate(); }, "the publisher of the closed source is not released");
+    waitUnregistered(stream);
+    Publisher third(RTSP_SCHEMA, stream);
+}
+#endif // ENABLE_WEBRTC
+
+// 推流端断开时，必须先登记保留再释放所有权。否则新的推流端可能在两者之间接管，此时还没有保留可以取消，它停止推流后源仍会保留
+// When a publisher is disconnected, the source must be kept before its ownership is released. Otherwise a new publisher may take it over in between,
+// when there is nothing to cancel yet, and the source is still kept after the new one stops
+void testRetainBeforeRelease(const string &schema) {
+    // 在推流端的线程查询复用器时，一旦可以取得所有权就立即接管，相当于最早接管的新推流端
+    // Takes over the source as soon as its ownership is available when the muxer is queried in the thread of the publisher, like the earliest possible
+    // new publisher
+    struct TakeOverListener : public MediaSourceEventInterceptor {
+        shared_ptr<MultiMediaSourceMuxer> getMuxer(MediaSource &sender) const override {
+            auto muxer = MediaSourceEventInterceptor::getMuxer(sender);
+            if (s_poller->isCurrentThread() && !_ownership) {
+                _ownership = sender.getOwnership();
+                _continued = _ownership && muxer->continuePublish();
+            }
+            return muxer;
+        }
+        mutable shared_ptr<void> _ownership;
+        mutable bool _continued = false;
+    };
+    auto stream = "retain_before_release_" + schema;
+    Publisher first(schema, stream);
+    auto src = findSource(schema, stream);
+    auto listener = make_shared<TakeOverListener>();
+    listener->setDelegate(src->getMuxer());
+    s_poller->sync([&]() { src->MediaSource::setListener(listener); });
+    first.drop(stream);
+    // 断开时没有接管的，在此接管
+    // Take it over here if it was not while disconnecting
+    s_poller->sync([&]() { src->getMuxer(); });
+    expect(listener->_continued, "it can not continue publishing");
+    src = nullptr;
+    waitFor([&]() { return sourceCount(stream) == 0; }, "the stream is still kept after the new publisher stops");
 }
 
 // 推流端异常断开的过程中关流(例如在流量统计事件中)，也不能再断连续推
@@ -1104,6 +1203,11 @@ int main() {
     mINI::Instance()[General::kFlowThreshold] = 0;
     mINI::Instance()[Hls::kDeleteDelaySec] = 0;
     mINI::Instance()[General::kStreamNoneReaderDelayMS] = 10;
+#ifdef ENABLE_WEBRTC
+    // 远大于用例的等待时间，确保WebRTC推流端不是因为超时而释放
+    // Much longer than the waiting time of the cases, so that the WebRTC publisher is not released because of the timeout
+    mINI::Instance()[Rtc::kTimeOutSec] = 3600;
+#endif // ENABLE_WEBRTC
     EventPollerPool::setPoolSize(2);
     s_poller = EventPollerPool::Instance().getPoller();
     startServer();
@@ -1144,11 +1248,17 @@ int main() {
         run(schema + " stop after continuing", [&]() { testStopAfterContinue(schema); });
         run(schema + " close before listening", [&]() { testCloseBeforeListening(schema, 1); });
         run(schema + " close after listening", [&]() { testCloseBeforeListening(schema, 2); });
+        run(schema + " retain before release", [&]() { testRetainBeforeRelease(schema); });
         run(schema + " close when disconnecting", [&]() { testCloseWhenDisconnecting(schema); });
         run(schema + " close in old thread", [&]() { testCloseInOldThread(schema); });
         run(schema + " expire", [&]() { testExpire(schema, false); });
         run(schema + " close and expire", [&]() { testExpire(schema, true); });
     }
+#ifdef ENABLE_WEBRTC
+    run("rtc stop after continuing", []() { testRtcContinue(); });
+    run("rtc close before listening", []() { testRtcCloseBeforeListening(1); });
+    run("rtc close after listening", []() { testRtcCloseBeforeListening(2); });
+#endif // ENABLE_WEBRTC
 
     run("close after the owner thread is changed", testCloseAfterOwnerChanged);
     run("close from other thread", testCloseFromOtherThread);
