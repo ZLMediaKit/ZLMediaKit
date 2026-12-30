@@ -142,6 +142,19 @@ public:
         return _attach.get<T>();
     }
 
+    /*
+     * 安全获取附加数据指针，未设置、已被移空或类型不匹配时返回nullptr
+     * Safely get a pointer to the attached data, returning nullptr when unset, moved-from, or mismatched
+     */
+    template <class T>
+    T *findAttach() {
+        // 注意：固定版本ZLToolKit中Any::empty()实现为!bool()恒为true，必须用operator bool()检查负载非空；
+        // 且Any被std::move后仍保留_type标签，仅判断is<T>()会导致get<T>()抛出std::invalid_argument。
+        // Note: In the pinned ZLToolKit version, Any::empty() returns !bool() (always true), so check operator bool()
+        // for a non-null payload; moved-from Any keeps _type, so is<T>() alone can still throw std::invalid_argument.
+        return (static_cast<bool>(_attach) && _attach.is<T>()) ? &_attach.get<T>() : nullptr;
+    }
+
 private:
     std::string cookieExpireTime() const;
 

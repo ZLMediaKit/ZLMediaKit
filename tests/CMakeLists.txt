@@ -46,6 +46,7 @@ set(GATING_TESTS
   test_amf
   test_h26x_short_frame
   test_rtp_sei_dts
+  test_hls_cookie_auth_bounds
   test_hls_cookie_data
   test_hls_master_playlist
   test_mp4_open_missing_file

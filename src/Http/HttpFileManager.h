@@ -19,6 +19,9 @@
 
 namespace mediakit {
 
+class HttpServerCookie;
+class MediaInfo;
+
 class HttpResponseInvokerImp{
 public:
     typedef std::function<void(int code, const StrCaseMap &headerOut, const HttpBody::Ptr &body)> HttpResponseInvokerLambda0;
@@ -97,6 +100,25 @@ public:
      * Check whether the request path is inside the cookie scope by path component instead of a raw string prefix.
      */
     static bool isCookiePathMatch(const std::string &path, const std::string &cookie_path);
+
+    /**
+     * 判断cookie是否携带有效的HLS会话附加数据(_hls_data非空)
+     * Check whether the cookie carries valid HLS session attachment data (non-null _hls_data).
+     */
+    static bool hasValidHlsData(const std::shared_ptr<HttpServerCookie> &cookie);
+
+    /**
+     * 判断缓存的cookie是否可复用于当前请求；HLS/DASH播放列表请求必须绑定有效的_hls_data且匹配同一流与协议
+     * Check whether a cached cookie can be reused for the current request; HLS/DASH playlist requests require valid _hls_data bound to the same stream and schema.
+     */
+    static bool canReuseCookie(const std::shared_ptr<HttpServerCookie> &cookie, const std::string &path, const MediaInfo &media_info);
+
+    /**
+     * 按授权作用域生成cookie管理器内部UID键；普通HTTP使用原始uid，HLS/DASH按协议与媒体四元组隔离
+     * Build the internal cookie-manager UID key scoped by authorization domain; regular HTTP uses the raw uid,
+     * while HLS/DASH scopes by schema and MediaTuple so concurrent sessions do not evict one another.
+     */
+    static std::string makeScopedCookieUid(const std::string &uid, const MediaInfo &media_info);
 
 private:
     HttpFileManager() = delete;

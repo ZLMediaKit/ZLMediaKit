@@ -54,10 +54,22 @@ struct HttpCookieAttachment {
     string _err_msg;
     // hls文件根目录
     string _hls_root_path;
+    // hls/dash鉴权绑定的协议类型与流四元组，防止跨类型或跨流复用cookie
+    // Schema and stream tuple bound during HLS/DASH authentication to prevent cross-type or cross-stream cookie reuse
+    string _hls_schema;
+    MediaTuple _hls_tuple;
     // hls直播时的其他一些信息，主要用于播放器个数计数以及流量计数  [AUTO-TRANSLATED:790de53a]
     // Other information during hls live broadcast, mainly used for player count and traffic count
     HlsCookieData::Ptr _hls_data;
 };
+
+static HttpCookieAttachment *getCookieAttach(const HttpServerCookie::Ptr &cookie) {
+    return cookie ? cookie->findAttach<HttpCookieAttachment>() : nullptr;
+}
+
+static bool isHlsPlaylistSchema(const MediaInfo &media_info) {
+    return media_info.schema == HLS_SCHEMA || media_info.schema == HLS_FMP4_SCHEMA;
+}
 
 string HttpFileManager::normalizeCookiePath(string path) {
     // 授权目录统一以'/'结尾，避免"/pub"之类前缀误命中"/pub_secret"
@@ -82,6 +94,50 @@ bool HttpFileManager::isCookiePathMatch(const string &path, const string &cookie
     }
     return path.compare(0, cookie_path.size(), cookie_path) == 0 &&
            (cookie_path.back() == '/' || path[cookie_path.size()] == '/');
+}
+
+bool HttpFileManager::hasValidHlsData(const std::shared_ptr<HttpServerCookie> &cookie) {
+    auto *attach = getCookieAttach(cookie);
+    return attach && static_cast<bool>(attach->_hls_data);
+}
+
+bool HttpFileManager::canReuseCookie(const std::shared_ptr<HttpServerCookie> &cookie, const string &path, const MediaInfo &media_info) {
+    auto *attach = getCookieAttach(cookie);
+    if (!attach) {
+        return false;
+    }
+    if (!isCookiePathMatch(path, attach->_path)) {
+        return false;
+    }
+    if (isHlsPlaylistSchema(media_info)) {
+        // HLS/DASH播放列表请求仅允许复用由emitHlsPlayed签发且绑定同一协议与媒体流的cookie，
+        // 禁止将普通HTTP文件cookie(attach->_hls_data为空)或父级/其他流的HLS cookie复用于播放列表请求。
+        // HLS/DASH playlist requests may only reuse cookies issued by emitHlsPlayed for the same schema and stream;
+        // regular HTTP file cookies (null attach->_hls_data) and parent or cross-stream HLS cookies must not be reused.
+        if (!attach->_hls_data) {
+            return false;
+        }
+        return attach->_hls_schema == media_info.schema && equalMediaTuple(attach->_hls_tuple, media_info);
+    }
+    return true;
+}
+
+string HttpFileManager::makeScopedCookieUid(const string &uid, const MediaInfo &media_info) {
+    if (uid.empty() || !isHlsPlaylistSchema(media_info)) {
+        return uid;
+    }
+    // 使用HTTP请求行参数中不可能出现的空格作为域隔离前缀，并以长度前缀编码协议与流四元组，
+    // 防止静态HTTP与各路HLS/DASH会话在HttpCookieManager中共享同一UID桶而互相驱逐。
+    // Prefix with a space (impossible in HTTP request-target query params) and length-prefix schema + MediaTuple
+    // so static HTTP and distinct HLS/DASH streams occupy isolated UID buckets without evicting one another.
+    stringstream ss;
+    ss << "hls "
+       << media_info.schema.size() << ":" << media_info.schema << ";"
+       << media_info.vhost.size() << ":" << media_info.vhost << ";"
+       << media_info.app.size() << ":" << media_info.app << ";"
+       << media_info.stream.size() << ":" << media_info.stream << ";"
+       << uid;
+    return ss.str();
 }
 
 const string &HttpFileManager::getContentType(const char *name) {
@@ -346,8 +402,198 @@ static bool emitHlsPlayed(const Parser &parser, const MediaInfo &media_info, con
     return flag;
 }
 
+static string getFilePath(const Parser &parser, const MediaInfo &media_info, Session *sender, const string &customRootPath = "");
+
 static std::string getUidFromParams(const string &params) {
     return params;
+}
+
+static bool isHlsSegmentPath(const string &path) {
+    return end_with(path, ".ts") || end_with(path, ".m4s") || end_with(path, "/init.mp4")
+        || end_with(path, ".fmp4") || end_with(path, ".aac") || end_with(path, ".key");
+}
+
+static string resolveHlsFilePath(const Parser &parser, const MediaInfo &media_info, const string &hls_root_path) {
+    if (hls_root_path.empty()) {
+        return "";
+    }
+    try {
+        return getFilePath(parser, media_info, nullptr, hls_root_path);
+    } catch (const std::exception &) {
+        return "";
+    }
+}
+
+static bool shouldPreferHlsCookieForPath(
+    const Parser &parser, const MediaInfo &media_info, const string &file_path, const string &path,
+    const HttpServerCookie::Ptr &hls_cookie, const HttpServerCookie::Ptr &static_cookie) {
+    auto *hls_attach = getCookieAttach(hls_cookie);
+    if (!hls_attach || !hls_attach->_hls_data || !hls_attach->_err_msg.empty()) {
+        return false;
+    }
+    if (!HttpFileManager::isCookiePathMatch(path, hls_attach->_path)) {
+        return false;
+    }
+    auto hls_file_path = resolveHlsFilePath(parser, media_info, hls_attach->_hls_root_path);
+    if (!hls_file_path.empty() && hls_file_path != file_path) {
+        // 外部hls_save_path生效时，按目标文件实际所属根目录区分HLS分片与静态HTTP文件
+        // When an external hls_save_path is active, disambiguate HLS segments from static files by root existence.
+        if (File::fileExist(hls_file_path)) {
+            return true;
+        }
+        if (File::fileExist(file_path)) {
+            return false;
+        }
+    }
+    bool static_reusable = static_cookie && HttpFileManager::canReuseCookie(static_cookie, path, media_info);
+    if (!static_reusable) {
+        return !static_cookie || isHlsSegmentPath(path);
+    }
+    return isHlsSegmentPath(path);
+}
+
+static HttpServerCookie::Ptr findHlsCookieByUid(const string &uid, const string &path, const MediaInfo &media_info) {
+    if (uid.empty() || media_info.app.empty() || media_info.stream.empty()) {
+        return nullptr;
+    }
+    const bool prefer_ts = end_with(path, ".ts");
+    const char *schemas[2] = { prefer_ts ? HLS_SCHEMA : HLS_FMP4_SCHEMA, prefer_ts ? HLS_FMP4_SCHEMA : HLS_SCHEMA };
+
+    MediaInfo candidate = media_info;
+    // 从最深目录前缀向父目录逐级查找匹配的活跃HLS/DASH会话，确保嵌套子流优先于父流且严格遵守路径分量边界
+    // Walk directory prefixes from deepest to shallowest so nested streams take precedence over parent streams
+    // while preserving path-component boundaries.
+    for (size_t pos = media_info.stream.rfind('/'); pos != string::npos;
+         pos = (pos > 0) ? media_info.stream.rfind('/', pos - 1) : string::npos) {
+        if (pos == 0) {
+            break;
+        }
+        candidate.stream = media_info.stream.substr(0, pos);
+        for (size_t i = 0; i < 2; ++i) {
+            candidate.schema = schemas[i];
+            auto scoped_uid = HttpFileManager::makeScopedCookieUid(uid, candidate);
+            auto hls_cookie = HttpCookieManager::Instance().getCookieByUid(kCookieName, scoped_uid);
+            auto *attach = getCookieAttach(hls_cookie);
+            if (!attach || !attach->_hls_data || !attach->_err_msg.empty()) {
+                continue;
+            }
+            if (!HttpFileManager::isCookiePathMatch(path, attach->_path)) {
+                continue;
+            }
+            return hls_cookie;
+        }
+    }
+    return nullptr;
+}
+
+static HttpServerCookie::Ptr getCookieFromHeader(
+    const Parser &parser, const string &path, const MediaInfo &media_info, const string &file_path, bool is_hls, bool is_dir) {
+    const auto &headers = parser.getHeader();
+    auto it = headers.find("Cookie");
+    if (it == headers.end() || it->second.empty()) {
+        return nullptr;
+    }
+
+    // 同一浏览器在不同Path下可能同时携带多个同名ZLM_HTTP_COOKIE，逐个解析以精确匹配当前请求作用域
+    // A browser may send multiple ZLM_HTTP_COOKIE pairs from overlapping Path scopes; inspect all of them
+    // so the cookie matching the current request scope is selected regardless of header ordering.
+    vector<HttpServerCookie::Ptr> candidates;
+    const string &cookie_header = it->second;
+    size_t start = 0;
+    while (start < cookie_header.size()) {
+        size_t semi = cookie_header.find(';', start);
+        size_t len = (semi == string::npos) ? (cookie_header.size() - start) : (semi - start);
+        string item = trim(cookie_header.substr(start, len));
+        size_t eq = item.find('=');
+        if (eq != string::npos) {
+            string name = trim(item.substr(0, eq));
+            string value = trim(item.substr(eq + 1));
+            if (name == kCookieName && !value.empty()) {
+                auto c = HttpCookieManager::Instance().getCookie(kCookieName, value);
+                if (c) {
+                    candidates.emplace_back(std::move(c));
+                }
+            }
+        }
+        if (semi == string::npos) {
+            break;
+        }
+        start = semi + 1;
+    }
+
+    if (candidates.empty()) {
+        return nullptr;
+    }
+
+    if (is_hls) {
+        HttpServerCookie::Ptr negative_match;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (!HttpFileManager::canReuseCookie(candidates[i], path, media_info)) {
+                continue;
+            }
+            auto *attach = getCookieAttach(candidates[i]);
+            if (attach && attach->_err_msg.empty()) {
+                return candidates[i];
+            }
+            if (!negative_match) {
+                negative_match = candidates[i];
+            }
+        }
+        // 请求头携带的均是普通HTTP文件cookie或其他流的HLS cookie，忽略而不删除，交由?uid=或emitHlsPlayed处理
+        // None of the Cookie header entries match this HLS/DASH stream/schema; ignore without deleting them.
+        return negative_match;
+    }
+
+    if (candidates.size() == 1) {
+        return candidates[0];
+    }
+
+    // 非播放列表请求携带多个同名Cookie时，按目录匹配度、协议倾向及外置HLS根路径归属择优
+    // For non-playlist requests carrying multiple ZLM_HTTP_COOKIE values, pick the best matching reusable
+    // cookie by path specificity, segment schema affinity, and static vs. external HLS root ownership.
+    const string preferred_schema = end_with(path, ".ts") ? HLS_SCHEMA : HLS_FMP4_SCHEMA;
+    HttpServerCookie::Ptr best_static;
+    size_t best_static_path_len = 0;
+    HttpServerCookie::Ptr best_hls;
+    size_t best_hls_path_len = 0;
+    bool best_hls_schema_match = false;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        auto &c = candidates[i];
+        if (!HttpFileManager::canReuseCookie(c, path, media_info)) {
+            continue;
+        }
+        auto *attach = getCookieAttach(c);
+        if (!attach) {
+            continue;
+        }
+        if (attach->_hls_data) {
+            if (attach->_err_msg.empty() && !is_dir) {
+                bool schema_match = (attach->_hls_schema == preferred_schema);
+                if (!best_hls || attach->_path.size() > best_hls_path_len
+                    || (attach->_path.size() == best_hls_path_len && schema_match && !best_hls_schema_match)) {
+                    best_hls = c;
+                    best_hls_path_len = attach->_path.size();
+                    best_hls_schema_match = schema_match;
+                }
+            }
+        } else {
+            if (!best_static || attach->_path.size() > best_static_path_len) {
+                best_static = c;
+                best_static_path_len = attach->_path.size();
+            }
+        }
+    }
+
+    if (best_hls && shouldPreferHlsCookieForPath(parser, media_info, file_path, path, best_hls, best_static)) {
+        return best_hls;
+    }
+    if (best_static) {
+        return best_static;
+    }
+    if (best_hls) {
+        return best_hls;
+    }
+    return candidates[0];
 }
 
 /**
@@ -372,29 +618,66 @@ static void canAccessPath(Session &sender, const Parser &parser, const MediaInfo
     // Get the user's unique id
     auto uid = getUidFromParams(parser.params());
     auto path = parser.url();
+    bool is_hls = isHlsPlaylistSchema(media_info);
+    auto cookie_uid = is_hls ? HttpFileManager::makeScopedCookieUid(uid, media_info) : uid;
 
     // 先根据http头中的cookie字段获取cookie  [AUTO-TRANSLATED:155cf682]
     // First get the cookie according to the cookie field in the http header
-    HttpServerCookie::Ptr cookie = HttpCookieManager::Instance().getCookie(kCookieName, parser.getHeader());
+    HttpServerCookie::Ptr cookie = getCookieFromHeader(parser, path, media_info, file_path, is_hls, is_dir);
     // 是否需要更新cookie  [AUTO-TRANSLATED:b95121d5]
     // Whether to update the cookie
     bool update_cookie = false;
     if (!cookie && !uid.empty()) {
-        // 客户端请求中无cookie,再根据该用户的用户id获取cookie  [AUTO-TRANSLATED:42cb8ade]
-        // There is no cookie in the client request, then get the cookie according to the user id of the user
-        cookie = HttpCookieManager::Instance().getCookieByUid(kCookieName, uid);
+        // 客户端请求中无可用cookie,再根据该用户的用户id获取cookie  [AUTO-TRANSLATED:42cb8ade]
+        // No usable cookie in the client request header, look up the cookie by user id
+        if (is_hls) {
+            cookie = HttpCookieManager::Instance().getCookieByUid(kCookieName, cookie_uid);
+        } else {
+            auto static_cookie = HttpCookieManager::Instance().getCookieByUid(kCookieName, uid);
+            auto hls_cookie = is_dir ? nullptr : findHlsCookieByUid(uid, path, media_info);
+            if (shouldPreferHlsCookieForPath(parser, media_info, file_path, path, hls_cookie, static_cookie)) {
+                cookie = hls_cookie;
+            } else {
+                cookie = static_cookie;
+            }
+        }
         update_cookie = true;
+    } else if (cookie && !is_hls && !is_dir && !uid.empty()) {
+        // 非播放列表请求头返回非HLS静态cookie且URL带有uid时：
+        // 若该静态头cookie可复用（含负向401拒绝缓存），仅当作用域HLS/DASH会话拥有独立外置hls_save_path
+        // 且目标文件实际存在于该外置路径时才切换，避免按文件后缀误覆盖HTTP根目录静态鉴权结果；
+        // 若静态头cookie不可复用，则按常规优先级判断是否切换为作用域HLS/DASH会话。
+        // When a non-playlist request carries a non-HLS static Cookie header alongside ?uid=:
+        // if that static cookie is reusable for this path (including a cached 401 denial), only switch to a
+        // scoped HLS/DASH session when it points to a distinct external hls_save_path where the file exists,
+        // so filename suffix heuristics never override HTTP-root static auth results; otherwise use normal preference.
+        auto *header_attach = getCookieAttach(cookie);
+        if (!header_attach || !header_attach->_hls_data) {
+            auto hls_cookie = findHlsCookieByUid(uid, path, media_info);
+            if (HttpFileManager::canReuseCookie(cookie, path, media_info)) {
+                auto *hls_attach = getCookieAttach(hls_cookie);
+                auto hls_file_path = hls_attach ? resolveHlsFilePath(parser, media_info, hls_attach->_hls_root_path) : string();
+                if (!hls_file_path.empty() && hls_file_path != file_path
+                    && File::fileExist(hls_file_path) && !File::is_dir(hls_file_path)) {
+                    cookie = hls_cookie;
+                    update_cookie = true;
+                }
+            } else if (shouldPreferHlsCookieForPath(parser, media_info, file_path, path, hls_cookie, cookie)) {
+                cookie = hls_cookie;
+                update_cookie = true;
+            }
+        }
     }
 
     if (cookie) {
-        auto& attach = cookie->getAttach<HttpCookieAttachment>();
-        if (HttpFileManager::isCookiePathMatch(path, attach._path)) {
-            // 上次cookie是限定本目录  [AUTO-TRANSLATED:a5c40abf]
-            // The last cookie is limited to this directory
-            if (attach._err_msg.empty()) {
+        auto *attach = getCookieAttach(cookie);
+        if (HttpFileManager::canReuseCookie(cookie, path, media_info)) {
+            // 上次cookie是限定本目录且类型匹配
+            // The cached cookie matches both the directory scope and request type
+            if (attach->_err_msg.empty()) {
                 // 上次鉴权成功  [AUTO-TRANSLATED:1a23f781]
                 // Last authentication succeeded
-                if (attach._hls_data) {
+                if (attach->_hls_data) {
                     // 如果播放的是hls，那么刷新hls的cookie(获取ts文件也会刷新)  [AUTO-TRANSLATED:02acac59]
                     // If the playback is hls, then refresh the hls cookie (getting the ts file will also refresh)
                     cookie->updateTime();
@@ -405,25 +688,29 @@ static void canAccessPath(Session &sender, const Parser &parser, const MediaInfo
             }
             // 上次鉴权失败，但是如果url参数发生变更，那么也重新鉴权下  [AUTO-TRANSLATED:df9bd345]
             // Last authentication failed, but if the url parameter changes, then re-authenticate
-            if (parser.params().empty() || getUidFromParams(parser.params()) == cookie->getUid()) {
+            if (parser.params().empty() || cookie_uid == cookie->getUid()) {
                 // url参数未变，或者本来就没有url参数，那么判断本次请求为重复请求，无访问权限  [AUTO-TRANSLATED:f46b4fca]
                 // The url parameter has not changed, or there is no url parameter at all, then determine that the current request is a duplicate request and has no access permission
-                callback(attach._err_msg, update_cookie ? cookie : nullptr);
+                callback(attach->_err_msg, update_cookie ? cookie : nullptr);
                 return;
             }
+            // url参数已变更，旧的失败cookie失效，重新鉴权
+            // URL parameters changed, invalidate the cached failure cookie and re-authenticate
+            HttpCookieManager::Instance().delCookie(cookie);
+        } else if (!attach || !is_hls || (attach->_hls_data && attach->_hls_schema == media_info.schema && equalMediaTuple(attach->_hls_tuple, media_info))) {
+            // 附加数据缺失或同类型cookie目录不匹配，使旧cookie失效并重新鉴权；
+            // 若是HLS请求遇到普通HTTP cookie或其他流的HLS cookie，保留不误删。
+            // Invalidate cookies with missing attachments or same-type scope mismatches;
+            // keep cross-type or other-stream cookies intact.
+            HttpCookieManager::Instance().delCookie(cookie);
         }
-        // 如果url参数变了或者不是限定本目录，那么旧cookie失效，重新鉴权  [AUTO-TRANSLATED:acf6d49e]
-        // If the url parameter changes or is not limited to this directory, then the old cookie expires and re-authentication is required
-        HttpCookieManager::Instance().delCookie(cookie);
     }
-
-    bool is_hls = media_info.schema == HLS_SCHEMA || media_info.schema == HLS_FMP4_SCHEMA;
 
     weak_ptr<Session> weak_session = static_pointer_cast<Session>(sender.shared_from_this());
 
     // 该用户从来未获取过cookie，这个时候我们广播是否允许该用户访问该http目录  [AUTO-TRANSLATED:8f4b3dd2]
     // This user has never obtained a cookie, at this time we broadcast whether to allow this user to access this http directory
-    HttpSession::HttpAccessPathInvoker accessPathInvoker = [callback, uid, path, is_dir, is_hls, media_info, weak_session]
+    HttpSession::HttpAccessPathInvoker accessPathInvoker = [callback, cookie_uid, path, is_dir, is_hls, media_info, weak_session]
             (const string &err_msg, const string &cookie_path_in, int life_second) {
         auto strong_session = weak_session.lock();
         if (!strong_session) {
@@ -454,11 +741,13 @@ static void canAccessPath(Session &sender, const Parser &parser, const MediaInfo
             if (is_hls) {
                 // hls相关信息  [AUTO-TRANSLATED:37893a71]
                 // hls related information
+                attach->_hls_schema = media_info.schema;
+                attach->_hls_tuple = media_info;
                 attach->_hls_data = std::make_shared<HlsCookieData>(media_info, strong_session);
             }
             toolkit::Any any;
             any.set(std::move(attach));
-            callback(err_msg, HttpCookieManager::Instance().addCookie(kCookieName, uid, life_second, std::move(any)));
+            callback(err_msg, HttpCookieManager::Instance().addCookie(kCookieName, cookie_uid, life_second, std::move(any)));
         } else {
             callback(err_msg, nullptr);
         }
@@ -504,8 +793,6 @@ static string pathCat(const string &a, const string &b){
     }
     return a + '/' + b;
 }
-
-static string getFilePath(const Parser &parser,const MediaInfo &media_info, Session *sender, const string &customRootPath = "");
 
 /**
  * 访问文件
@@ -558,8 +845,8 @@ static void accessFile(Session &sender, const Parser &parser, const MediaInfo &m
             // 文件鉴权失败  [AUTO-TRANSLATED:0feb8885]
             // File authentication failed
             StrCaseMap headerOut;
-            if (cookie) {
-                headerOut["Set-Cookie"] = cookie->getCookie(cookie->getAttach<HttpCookieAttachment>()._path);
+            if (auto *attach = getCookieAttach(cookie)) {
+                headerOut["Set-Cookie"] = cookie->getCookie(attach->_path);
             }
             cb(401, "text/html", headerOut, std::make_shared<HttpStringBody>(err_msg));
             return;
@@ -567,14 +854,15 @@ static void accessFile(Session &sender, const Parser &parser, const MediaInfo &m
 
         auto response_file = [is_hls](const HttpServerCookie::Ptr &cookie, const HttpFileManager::invoker &cb, const string &file_path, const Parser &parser, const string &file_content = "") {
             StrCaseMap httpHeader;
-            if (cookie) {
-                httpHeader["Set-Cookie"] = cookie->getCookie(cookie->getAttach<HttpCookieAttachment>()._path);
+            if (auto *attach = getCookieAttach(cookie)) {
+                httpHeader["Set-Cookie"] = cookie->getCookie(attach->_path);
             }
             HttpSession::HttpResponseInvoker invoker = [&](int code, const StrCaseMap &headerOut, const HttpBody::Ptr &body) {
-                if (cookie && body) {
-                    auto& attach = cookie->getAttach<HttpCookieAttachment>();
-                    if (attach._hls_data) {
-                        attach._hls_data->addByteUsage(body->remainSize());
+                if (body) {
+                    if (auto *attach = getCookieAttach(cookie)) {
+                        if (attach->_hls_data) {
+                            attach->_hls_data->addByteUsage(body->remainSize());
+                        }
                     }
                 }
                 cb(code, HttpFileManager::getContentType(file_path.data()), headerOut, body);
@@ -592,11 +880,10 @@ static void accessFile(Session &sender, const Parser &parser, const MediaInfo &m
             invoker.responseFile(parser.getHeader(), httpHeader, file_content.empty() ? file_path : file_content, !is_hls && !is_forbid_cache, file_content.empty());
         };
 
-        if (cookie) {
-            auto &attach = cookie->getAttach<HttpCookieAttachment>();
-            if (!attach._hls_root_path.empty()) {
+        if (auto *attach = getCookieAttach(cookie)) {
+            if (!attach->_hls_root_path.empty()) {
                 // 强制替换为真实hls路径
-                const_cast<std::string &>(file_path) = getFilePath(parser, media_info, nullptr, attach._hls_root_path);
+                const_cast<std::string &>(file_path) = getFilePath(parser, media_info, nullptr, attach->_hls_root_path);
             }
         }
         if (!is_hls || !cookie) {
@@ -609,15 +896,22 @@ static void accessFile(Session &sender, const Parser &parser, const MediaInfo &m
             return;
         }
 
-        auto &attach = cookie->getAttach<HttpCookieAttachment>();
-        auto src = attach._hls_data->getMediaSource();
+        auto *attach = getCookieAttach(cookie);
+        if (!attach || !attach->_hls_data) {
+            // 防御性校验：HLS/DASH播放列表请求必须具备有效的_hls_data，拒绝空指针解引用或回退读盘绕过鉴权
+            // Defensive check: HLS/DASH playlist requests require valid _hls_data; prevent null dereference or disk fallback bypass
+            WarnL << "Reject m3u8/mpd access with invalid HLS cookie:" << file_path;
+            cb(401, "text/html", StrCaseMap(), std::make_shared<HttpStringBody>("Invalid HLS cookie"));
+            return;
+        }
+        auto src = attach->_hls_data->getMediaSource();
         if (src) {
             // 直接从内存获取m3u8/mpd索引文件(而不是从文件系统)  [AUTO-TRANSLATED:c772e342]
             // Get the m3u8/mpd index file directly from memory (instead of from the file system)
             response_file(cookie, cb, file_path, parser, is_dash ? src->getMpdFile() : src->getIndexFile());
             return;
         }
-        if (attach._find_src && attach._find_src_ticker.elapsedTime() < kFindSrcIntervalSecond * 1000) {
+        if (attach->_find_src && attach->_find_src_ticker.elapsedTime() < kFindSrcIntervalSecond * 1000) {
             // 最近已经查找过MediaSource了，为了防止频繁查找导致占用全局互斥锁的问题，我们尝试直接从磁盘返回hls索引文件  [AUTO-TRANSLATED:a33d5e4d]
             // MediaSource has been searched recently, in order to prevent frequent searches from occupying the global mutex, we try to return the hls index file directly from the disk
             response_file(cookie, cb, file_path, parser);
@@ -627,6 +921,12 @@ static void accessFile(Session &sender, const Parser &parser, const MediaInfo &m
         // hls流可能未注册，MediaSource::findAsync可以触发not_found事件，然后再按需推拉流  [AUTO-TRANSLATED:f4acd717]
         // The hls stream may not be registered, MediaSource::findAsync can trigger the not_found event, and then push and pull the stream on demand
         MediaSource::findAsync(media_info, strongSession, [response_file, cookie, cb, file_path, parser, is_dash](const MediaSource::Ptr &src) {
+            auto *attach = getCookieAttach(cookie);
+            if (!attach || !attach->_hls_data) {
+                WarnL << "Reject m3u8/mpd access with invalid HLS cookie:" << file_path;
+                cb(401, "text/html", StrCaseMap(), std::make_shared<HttpStringBody>("Invalid HLS cookie"));
+                return;
+            }
             auto hls = dynamic_pointer_cast<HlsMediaSource>(src);
             if (!hls) {
                 // 流不在线  [AUTO-TRANSLATED:5a6a5695]
@@ -635,22 +935,21 @@ static void accessFile(Session &sender, const Parser &parser, const MediaInfo &m
                 return;
             }
 
-            auto &attach = cookie->getAttach<HttpCookieAttachment>();
-            attach._hls_data->setMediaSource(hls);
+            attach->_hls_data->setMediaSource(hls);
             // 添加HlsMediaSource的观看人数(HLS是按需生成的，这样可以触发HLS文件的生成)  [AUTO-TRANSLATED:bd98e100]
             // Add the number of viewers of HlsMediaSource (HLS is generated on demand, so this can trigger the generation of HLS files)
-            attach._hls_data->addByteUsage(0);
+            attach->_hls_data->addByteUsage(0);
             // 标记找到MediaSource  [AUTO-TRANSLATED:1e298005]
             // Mark that MediaSource has been found
-            attach._find_src = true;
+            attach->_find_src = true;
 
             // 重置查找MediaSource计时  [AUTO-TRANSLATED:d1e47e07]
             // Reset the MediaSource search timer
-            attach._find_src_ticker.resetTime();
+            attach->_find_src_ticker.resetTime();
 
             auto muxer = hls->getMuxer();
             if (muxer) {
-                attach._hls_root_path = muxer->getOption().hls_save_path;
+                attach->_hls_root_path = muxer->getOption().hls_save_path;
             }
             auto on_index_file = [response_file, file_path, cookie, cb, parser](const string &file) {
                 response_file(cookie, cb, file_path, parser, file);
@@ -766,8 +1065,8 @@ void HttpFileManager::onAccessPath(Session &sender, Parser &parser, const HttpFi
                 strMenu = err_msg;
             }
             StrCaseMap headerOut;
-            if (cookie) {
-                headerOut["Set-Cookie"] = cookie->getCookie(cookie->getAttach<HttpCookieAttachment>()._path);
+            if (auto *attach = getCookieAttach(cookie)) {
+                headerOut["Set-Cookie"] = cookie->getCookie(attach->_path);
             }
             cb(err_msg.empty() ? 200 : 401, "text/html", headerOut, std::make_shared<HttpStringBody>(strMenu));
         });
