@@ -38,8 +38,9 @@ class Stream : public MediaSourceEvent, public std::enable_shared_from_this<Stre
 public:
     using Ptr = std::shared_ptr<Stream>;
 
-    void create() {
+    void create(const string &save_path) {
         ProtocolOption option;
+        option.mp4_save_path = save_path;
         option.enable_rtsp = option.enable_rtmp = option.enable_ts = option.enable_fmp4 = false;
         option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = false;
         option.add_mute_audio = false;
@@ -100,11 +101,12 @@ string readFile(const string &path) {
 
 // 有其他读取者时，环形缓存中的帧可能还未派发；否则开始录制时才创建派发器
 // If there is another reader, the frames in the ring buffer may not be dispatched yet, otherwise the dispatcher is created when starting to record
-void testRecord(const string &path, bool have_reader, int forward_ms, int first, int last) {
+void testRecord(const string &save_path, bool have_reader, int forward_ms, int first, int last) {
+    string path;
     auto stream = std::make_shared<Stream>();
     MultiMediaSourceMuxer::RingType::RingReader::Ptr reader;
     stream->poller->sync([&]() {
-        stream->create();
+        stream->create(save_path);
         if (have_reader) {
             reader = stream->muxer->getFrameReader();
         }
@@ -115,7 +117,7 @@ void testRecord(const string &path, bool have_reader, int forward_ms, int first,
         // 观看人数变化时也输入一帧
         // Also input a frame when the number of readers is changed
         stream->on_reader_changed = [&]() { stream->input(1); };
-        stream->muxer->startRecord(path, 10 * 1000, forward_ms);
+        path = stream->muxer->startRecord("test.mp4", 10 * 1000, forward_ms);
         stream->on_reader_changed = nullptr;
         stream->input(5);
     });
@@ -150,11 +152,11 @@ int main() {
     try {
         // 缓存中有未派发的帧，包括一个关键帧
         // There are frames in the cache that are not dispatched yet, including a keyframe
-        testRecord(path + "1.mp4", true, 1000, 0, 29);
-        testRecord(path + "2.mp4", false, 1000, 7, 34);
+        testRecord(path + "1", true, 1000, 0, 29);
+        testRecord(path + "2", false, 1000, 7, 34);
         // 只回溯时，应包含未派发的帧
         // The frames that are not dispatched yet should be included if there is only the history
-        testRecord(path + "3.mp4", true, 0, 7, 8);
+        testRecord(path + "3", true, 0, 7, 8);
     } catch (const std::exception &ex) {
         cerr << "test_event_record failed: " << ex.what() << endl;
         ret = 1;
