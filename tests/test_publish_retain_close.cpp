@@ -636,7 +636,13 @@ public:
         if (_throw_exception) {
             throw runtime_error("test exception");
         }
-        return MediaSourceEvent::getOwnerPoller(sender);
+        lock_guard<mutex> lck(_mtx);
+        return _owner ? _owner : MediaSourceEvent::getOwnerPoller(sender);
+    }
+
+    void setOwnerPoller(EventPoller::Ptr poller) {
+        lock_guard<mutex> lck(_mtx);
+        _owner = std::move(poller);
     }
 
     bool close(MediaSource &sender) override {
@@ -663,8 +669,32 @@ private:
     atomic<bool> _throw_exception { false };
     size_t _source_count = 0;
     mutex _mtx;
+    EventPoller::Ptr _owner;
     vector<EventPoller::Ptr> _pollers;
 };
+
+// 监听者的归属线程可能自行变更，例如国标推流的连接换到另一个线程，关流时必须查询最新的
+// The owner thread of a listener may change by itself, e.g. the connection of a GB28181 stream moves to another thread, so the latest one must be
+// queried when closing
+void testCloseAfterOwnerChanged() {
+    string stream = "close_after_owner_changed";
+    auto listener = make_shared<CloseListener>();
+    listener->setOwnerPoller(s_poller);
+    DevChannel::Ptr device;
+    onceToken token(nullptr, [&]() { s_other_poller->sync([&]() { device = nullptr; }); });
+    s_poller->sync([&]() {
+        device = createDevice(stream);
+        device->setMediaListener(listener);
+        inputAudios(device);
+        auto src = findSource(RTMP_SCHEMA, stream);
+        expect(src->getOwnerPoller() == s_poller, "unexpected owner thread");
+        listener->setOwnerPoller(s_other_poller);
+        src->close(true);
+    });
+    waitFor([&]() { return !listener->pollers().empty(); }, "the listener is not told to close");
+    auto pollers = listener->pollers();
+    expect(pollers.size() == 1 && pollers[0] == s_other_poller, "the listener is not told to close once in the latest owner thread");
+}
 
 // 归属线程繁忙时在其他线程关流：返回前注销所有协议，可以立即创建同名的流；监听者(例如拉流代理会在此时停止播放器)只在归属线程通知一次
 // Close a stream from another thread while its owner thread is busy: all protocols are unregistered before returning, so a stream with the
@@ -1081,6 +1111,7 @@ int main() {
         run(schema + " close and expire", [&]() { testExpire(schema, true); });
     }
 
+    run("close after the owner thread is changed", testCloseAfterOwnerChanged);
     run("close from other thread", testCloseFromOtherThread);
     run("close with exception", []() { testCloseWithException(true); });
     run("close with exception from other thread", []() { testCloseWithException(false); });
