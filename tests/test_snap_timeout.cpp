@@ -299,6 +299,9 @@ static DWORD hookResumeThread(HANDLE thread, HANDLE process) {
 static void runTests() {
     const string dir = exeDir() + "test_snap_timeout_tmp/";
     const string cmd = "cmd /c \"echo reason& exit 3\"";
+    // 日志文件名每次运行都相同，所以先删除上次可能残留的文件
+    // The names of the log files are the same in each run, so delete the ones that may be left by the last run
+    File::delete_file(dir);
 
     // 日志开头在子进程的输出之前，否则截图失败的原因会被丢弃
     // The header of the log is before the output of the child process, otherwise the reason of a failed snapshot is dropped
@@ -322,6 +325,17 @@ static void runTests() {
     process.run(cmd, log_file + "/ffmpeg.log");
     process.wait(true);
     EXPECT(process.exit_code() == 3);
+
+    // 启动失败时抛出异常
+    // An exception is thrown if the child process can not be started
+    string err;
+    try {
+        process.run(dir + "none.exe", dir + "ffmpeg.log");
+    } catch (std::exception &ex) {
+        err = ex.what();
+    }
+    EXPECT(err.find("none.exe") != string::npos);
+    EXPECT(!process.wait(true) && process.exit_code() == -1);
 
     // 子进程无法恢复运行时不能一直挂起
     // The child process must not stay suspended if it can not be resumed

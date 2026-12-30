@@ -143,6 +143,12 @@ void Process::run(const string &cmd, string log_file) {
     auto fp = File::create_file(log_file, "ab");
     if (!fp) {
         fprintf(stderr, "open log file %s failed:%d(%s)\r\n", log_file.data(), get_uv_error(), get_uv_errmsg());
+        // 不记录日志，但仍然启动子进程
+        // Do not write a log, but still start the child process
+        fp = File::create_file("NUL", "ab");
+        if (!fp) {
+            throw std::runtime_error(StrPrinter << "open log file failed, cmd: " << cmd << ",err:" << get_uv_errmsg());
+        }
     } else {
         auto log_fd = (HANDLE)(_get_osfhandle(_fileno(fp)));
         // dup to stdout and stderr.
@@ -160,28 +166,26 @@ void Process::run(const string &cmd, string log_file) {
     if (CreateProcess(NULL, lpDir, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
         _pid = pi.dwProcessId;
         _handle = pi.hProcess;
-        if (fp) {
-            fprintf(fp, "\r\n\r\n#### pid=%d,cmd=%s #####\r\n\r\n", _pid, cmd.data());
-        }
+        fprintf(fp, "\r\n\r\n#### pid=%d,cmd=%s #####\r\n\r\n", _pid, cmd.data());
         InfoL << "start child process " << _pid << ", log file:" << log_file;
-        if (fp) {
-            fflush(fp);
-        }
+        fflush(fp);
         if (ResumeThread(pi.hThread) == (DWORD)-1) {
             // 不能让它一直挂起，所以结束它，与异常退出的进程一样处理
             // It must not stay suspended, so terminate it. Then it is handled like a process that exits with an error
             WarnL << "resume child process fail: " << get_uv_errmsg();
             TerminateProcess(pi.hProcess, 1);
         }
-        // 下面两行关闭句柄，解除本进程和新进程的关系，不然有可能 不小心调用TerminateProcess函数关掉子进程  [AUTO-TRANSLATED:d50fada2]
-        // The following two lines close the handle and break the relationship between the current process and the new process. Otherwise, the TerminateProcess function may accidentally close the child process.
+        // 线程句柄不再使用；进程句柄用于等待和结束子进程，在kill中关闭
+        // The handle of the thread is not used any more. The one of the process is used to wait for it and to terminate it, and is closed in kill
         CloseHandle(pi.hThread);
     } else {
-        WarnL << "start child process fail: " << get_uv_errmsg();
-    }
-    if (fp) {
+        // 与其他系统一样抛异常，调用者才能立即得知启动失败及其原因
+        // Throw as on the other systems, so that the caller knows at once that it is not started and why
+        string err = StrPrinter << "start child process failed, cmd: " << cmd << ",err:" << get_uv_errmsg();
         fclose(fp);
+        throw std::runtime_error(err);
     }
+    fclose(fp);
 #else
 
 #if (defined(__linux) || defined(__linux__))
