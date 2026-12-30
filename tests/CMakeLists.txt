@@ -40,7 +40,9 @@ find_package(PCAP QUIET)
 # candidates: test_vp9_rtp currently fails and will be added once fixed; test_rtcp_nack is built
 # only with WebRTC enabled and is not verified yet.
 set(GATING_TESTS
+  test_api_secret
   test_av1_rtmp
+  test_dts_generator
   test_amf
   test_h26x_short_frame
   test_rtp_sei_dts
@@ -49,6 +51,7 @@ set(GATING_TESTS
   test_mp4_open_missing_file
   test_mp4_record_split
   test_http_cookie_path_bounds
+  test_http_string_body
   test_mp4_multi_audio_track
   test_media_source_tracks
   test_mp4_vod_path_limit
@@ -56,17 +59,23 @@ set(GATING_TESTS
   test_rtcp_xr_bounds
   test_player_proxy_multi_track
   test_publish_retain_close
+  test_process_exit_code
   test_rtcp_sdes_bounds
   test_rtmp_audio_bounds
   test_rtp_encoder_safety
   test_rtmp_play_stream_index
   test_mp4_send_rtp_tail
+  test_rtp_server_start_failure
   test_rtp_session_bounds
   test_rtp_reassembly_bounds
+  test_mp4_vod_concurrent
+  test_rtsp_play_track
   test_session_media_info
   test_srt_caller_port
   test_srt_crypto_bounds
+  test_srt_packet_bounds
   test_sortor
+  test_sdp_parser
   test_stun_attribute_bounds
   test_ice_agent_response
   test_webrtc_regression
@@ -91,7 +100,15 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
 
   if(NOT TARGET ZLMediaKit::SRT)
     # SRT 未开启时跳过依赖 srt 头的用例
-    if("${TEST_EXE_NAME}" MATCHES "test_srt_caller_port|test_srt_crypto_bounds")
+    if("${TEST_EXE_NAME}" MATCHES "test_srt_caller_port|test_srt_crypto_bounds|test_srt_packet_bounds")
+      continue()
+    endif()
+  endif()
+
+  if(WIN32)
+    # 该用例依赖/bin/sh与信号
+    # This test depends on /bin/sh and signals
+    if("${TEST_EXE_NAME}" MATCHES "test_process_exit_code")
       continue()
     endif()
   endif()
@@ -122,6 +139,10 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
     set_tests_properties(${TEST_EXE_NAME} PROPERTIES TIMEOUT 120)
   endif()
 endforeach()
+
+if(TARGET test_process_exit_code)
+  target_sources(test_process_exit_code PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../server/Process.cpp)
+endif()
 
 if(TARGET test_rtp_pcap)
   target_include_directories(test_rtp_pcap SYSTEM PRIVATE ${PCAP_INCLUDE_DIRS})

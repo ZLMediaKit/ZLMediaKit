@@ -127,7 +127,7 @@ public:
 
 private:
     size_t _offset = 0;
-    mutable std::string _str;
+    std::shared_ptr<std::string> _str;
 };
 
 /**
