@@ -163,9 +163,9 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
         _recv_req_id = recv_req_id;
         updateMediaInfo(media_info);
         if (_push_src) {
-            // 一个连接只能推一个流，不管鉴权结果如何，只拒绝该请求，不能中断正在推的流
-            // Only one stream can be published by a connection, only this request is refused regardless of the authentication result, and
-            // the stream being published must not be interrupted
+            // 一个连接只能推一个流(可能在等待鉴权期间开始推流)，不管鉴权结果如何，只拒绝该请求，不能中断正在推的流
+            // Only one stream can be published by a connection (it may be started while waiting for the authentication), only this request is
+            // refused regardless of the authentication result, and the stream being published must not be interrupted
             sendStatus({ "level", "error",
                          "code", "NetStream.Publish.BadName",
                          "description", "Already publishing.",
@@ -228,6 +228,13 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
 
         setSocketFlags();
     };
+
+    if (_push_src) {
+        // 正在推流，该请求必定被拒绝，不需要鉴权
+        // This request is always refused when publishing, so the authentication is not needed
+        on_res("", ProtocolOption());
+        return;
+    }
 
     if(media_info.app.empty() || media_info.stream.empty()){
         //不允许莫名其妙的推流url
@@ -434,9 +441,9 @@ void RtmpSession::doPlay(const MediaInfo &media_info){
 }
 
 void RtmpSession::onCmd_play2(AMFDecoder &dec) {
-    // 重新播放正在播放的流，同时在推流时_media_info是推流的流；还没有请求过播放时，与之前一样使用_media_info
-    // Play the stream being played again, _media_info is the published stream if it is also publishing; _media_info is still used if no
-    // stream was requested to be played
+    // 重新播放正在播放的流，或者之后又请求播放的流；还没有请求过播放时，与之前一样使用_media_info
+    // Play the stream being played again, or the one requested to be played after it; _media_info is still used if no stream was requested to
+    // be played
     doPlay(_play_info.full_url.empty() ? _media_info : _play_info);
 }
 

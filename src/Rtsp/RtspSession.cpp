@@ -245,9 +245,9 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
         _cseq = cseq;
         updateMediaInfo(media_info);
         if (_push_src) {
-            // 一个连接只能推一个流，不管鉴权结果如何，只拒绝该请求，不能中断正在推的流
-            // Only one stream can be published by a connection, only this request is refused regardless of the authentication result, and
-            // the stream being published must not be interrupted
+            // 一个连接只能推一个流(可能在等待鉴权期间开始推流)，不管鉴权结果如何，只拒绝该请求，不能中断正在推的流
+            // Only one stream can be published by a connection (it may be started while waiting for the authentication), only this request is
+            // refused regardless of the authentication result, and the stream being published must not be interrupted
             sendRtspResponse("406 Not Acceptable", { "Content-Type", "text/plain" }, "Already publishing.");
             return;
         }
@@ -316,6 +316,13 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
         sendRtspResponse("200 OK");
     };
 
+    if (_push_src) {
+        // 正在推流，该请求必定被拒绝，不需要鉴权
+        // This request is always refused when publishing, so the authentication is not needed
+        onRes("", ProtocolOption());
+        return;
+    }
+
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
     Broadcast::PublishAuthInvoker invoker = [weak_self, onRes](const string &err, const ProtocolOption &option) {
         auto strong_self = weak_self.lock();
@@ -372,12 +379,6 @@ void RtspSession::handleReq_RECORD(const Parser &parser){
 
 void RtspSession::emitOnPlay(){
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
-    // 鉴权在途时重复的请求会被忽略，所以鉴权结果回复给最后一个请求；realm事件返回的顺序可能与请求不同，所以取最大值
-    // Duplicate requests are ignored while waiting for the authentication, so the result is replied to the latest one; the realm events may
-    // return in a different order, so use the maximum
-    if (_on_play_cseq < _cseq) {
-        _on_play_cseq = _cseq;
-    }
     //url鉴权回调
     auto onRes = [weak_self](const string &err) {
         auto strong_self = weak_self.lock();
@@ -443,6 +444,10 @@ void RtspSession::handleReq_Describe(const Parser &parser) {
     auto authorization = parser["Authorization"];
     weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
     auto cseq = _cseq;
+    // on_play鉴权在途时重复的请求会被忽略，所以其结果回复给最后收到的请求；realm事件返回的顺序可能与请求不同，所以在此记录
+    // Duplicate requests are ignored while waiting for the on_play authentication, so its result is replied to the latest received one; the
+    // realm events may return in a different order, so save it here
+    _on_play_cseq = cseq;
     //rtsp专属鉴权是否开启事件回调
     onGetRealm invoker = [weak_self, authorization, cseq](const string &realm) {
         auto strong_self = weak_self.lock();
