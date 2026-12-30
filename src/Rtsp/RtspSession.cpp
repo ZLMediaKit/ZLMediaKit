@@ -258,7 +258,7 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
                 break;
             }
             rtsp_src->setListener(static_pointer_cast<RtspSession>(shared_from_this()));
-            if (rtsp_src->getMuxer()->isClosed()) {
+            if (!rtsp_src->getMuxer()->continuePublish()) {
                 //设置监听者前刚好被关流，关流时无法通知本对象断开，因此不能继续推流
                 //It was closed right before the listener is set, so this object could not be told to disconnect, and can not continue publishing
                 break;

@@ -453,6 +453,22 @@ void testCloseBeforeTelling(const string &schema) {
     waitFor([&]() { return first.closed(); }, "the publisher is not disconnected");
 }
 
+// 新的推流端接管后，不再需要之前断开时的保留，因此它停止推流后立即注销
+// After a new publisher takes over, the source does not need to be kept for the previous one, so it is unregistered as soon as the new one stops
+void testStopAfterContinue(const string &schema) {
+    auto stream = "stop_after_continue_" + schema;
+    Publisher first(schema, stream);
+    first.drop(stream);
+    s_retain_ms = 0;
+    onceToken token(nullptr, []() { s_retain_ms = kLongRetainMS; });
+    Publisher second;
+    second.publish(schema, stream, 1);
+    waitFor([&]() { return second.replied(); }, "no reply of publishing again");
+    expect(!second.refused() && sourceCount(stream) == schemas().size(), "it can not continue publishing");
+    second.disconnect();
+    waitFor([&]() { return sourceCount(stream) == 0; }, "the stream is still kept after the new publisher stops");
+}
+
 // 新的推流端取得所有权后、设置监听者前刚好关流，且之前的推流端还没有释放：关流通知的是之前的推流端，因此新的推流端不能继续推到已关闭的源
 // The stream is closed right after a new publisher gets the ownership and right before it sets the listener, and the previous publisher is
 // not released yet: the previous publisher is the one told to close, so the new one must not go on publishing to the closed source
@@ -708,6 +724,7 @@ int main() {
         run(schema + " paced sender when taking over", [&]() { testTakeOverPacedSender(schema); });
         run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });
         run(schema + " close before telling", [&]() { testCloseBeforeTelling(schema); });
+        run(schema + " stop after continuing", [&]() { testStopAfterContinue(schema); });
         run(schema + " close before listening", [&]() { testCloseBeforeListening(schema, 1); });
         run(schema + " close after listening", [&]() { testCloseBeforeListening(schema, 2); });
         run(schema + " close when disconnecting", [&]() { testCloseWhenDisconnecting(schema); });

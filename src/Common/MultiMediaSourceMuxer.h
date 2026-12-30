@@ -206,6 +206,16 @@ public:
      */
     void retainSource(const toolkit::EventPoller::Ptr &poller, uint32_t ms);
 
+    /**
+     * 新的推流端取得媒体源的所有权并设置监听者后调用，不再需要之前的推流端断开时的保留
+     * @return 是否可以继续推流；设置监听者前刚好被关流时返回false，关流时无法通知新的推流端断开，因此不能继续推流
+     * Called after a new publisher has got the ownership of the source and set the listener. The source does not need to be kept for the previous
+     * publisher any more
+     * @return Whether it can continue publishing. It is false if the stream was closed right before the listener is set, because the new publisher
+     * could not be told to disconnect then
+     */
+    bool continuePublish();
+
     std::string shortUrl() const;
 #if defined(ENABLE_RTPPROXY)
     void forEachRtpSender(const std::function<void(const std::string &ssrc, const RtpSender &sender)> &cb) const;

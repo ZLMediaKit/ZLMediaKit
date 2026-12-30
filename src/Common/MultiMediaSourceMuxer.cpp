@@ -737,6 +737,16 @@ void MultiMediaSourceMuxer::retainSource(const EventPoller::Ptr &poller, uint32_
     }
 }
 
+bool MultiMediaSourceMuxer::continuePublish() {
+    if (_closed) {
+        // 保留任务由关流取消
+        // The task is cancelled by the closing
+        return false;
+    }
+    setRetainTask(nullptr);
+    return true;
+}
+
 void MultiMediaSourceMuxer::setRetainTask(std::shared_ptr<EventPoller::DelayTask> task) {
     std::weak_ptr<EventPoller::DelayTask> old = task;
     {
