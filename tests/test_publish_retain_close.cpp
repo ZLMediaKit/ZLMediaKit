@@ -953,8 +953,9 @@ void testFailWhenRetained() {
 }
 
 #ifdef ENABLE_WEBRTC
-// 在s_other_poller通过WebRTC推流，返回它的标识；被拒绝时返回空
-// Publish with WebRTC in s_other_poller, and return its identifier, which is empty if it is refused
+// 在s_other_poller通过WebRTC推流，返回它的标识；被拒绝或协商失败时返回空。每次推流必须刚好回复一次
+// Publish with WebRTC in s_other_poller, and return its identifier, which is empty if it is refused or the negotiation fails. It must be replied exactly
+// once
 string publishRtc(const string &stream, bool invalid_offer = false) {
     struct Args : public WebRtcArgs {
         toolkit::variant operator[](const string &key) const override { return key == "url" ? _url : string(); }
@@ -962,26 +963,45 @@ string publishRtc(const string &stream, bool invalid_offer = false) {
     };
     auto args = make_shared<Args>();
     args->_url = "rtc://127.0.0.1/live/" + stream;
-    bool replied = false;
-    string id;
+    auto replied = make_shared<atomic<int>>(0);
+    auto id = make_shared<string>();
     s_other_poller->sync([&]() {
         auto sender = make_shared<RtspSession>(Socket::createSocket(s_other_poller));
-        WebRtcPluginManager::Instance().negotiateSdp(*sender, "push", *args, [&](const WebRtcInterface &rtc) {
-            replied = true;
+        WebRtcPluginManager::Instance().negotiateSdp(*sender, "push", *args, [replied, id, invalid_offer](const WebRtcInterface &rtc) {
             if (!dynamic_cast<const WebRtcException *>(&rtc)) {
-                id = rtc.getIdentifier();
+                *id = rtc.getIdentifier();
             }
             if (invalid_offer) {
                 try {
                     const_cast<WebRtcInterface &>(rtc).getAnswerSdp("invalid");
                 } catch (exception &) {
-                    id.clear();
+                    id->clear();
                 }
             }
+            ++*replied;
         });
     });
-    expect(replied, "no reply of publishing with WebRTC");
-    return id;
+    waitFor([&]() { return *replied > 0; }, "no reply of publishing with WebRTC");
+    s_other_poller->sync([]() {});
+    expect(*replied == 1, "publishing with WebRTC is replied more than once");
+    return *id;
+}
+
+// 创建流时抛异常，也必须回复WebRTC推流端，之后可以重新推流
+// If an exception is thrown while the stream is being created, a WebRTC publisher must also be replied, and the stream can be published again after that
+void testRtcException() {
+    auto stream = string("rtc_exception_") + (s_async_reply ? "async" : "sync");
+    int tag;
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastCreateMuxer, [stream](BroadcastCreateMuxerArgs) {
+        if (sender.getMediaTuple().stream == stream) {
+            throw runtime_error("test exception");
+        }
+    });
+    {
+        onceToken token(nullptr, [&]() { delListener(&tag); });
+        expect(publishRtc(stream).empty(), "it is not refused after the exception");
+    }
+    Publisher second(RTSP_SCHEMA, stream);
 }
 
 // WebRTC推流端可以接管RTSP推流端断开后保留的源；它协商失败或停止推流后，之前的保留仍然有效，关流则立即注销
@@ -2245,6 +2265,9 @@ int main() {
             run(schema + " exception when publishing" + suffix, [&]() { testExceptionWhenPublishing(schema); });
         }
         run("fail when retained" + suffix, testFailWhenRetained);
+#ifdef ENABLE_WEBRTC
+        run("rtc exception" + suffix, testRtcException);
+#endif // ENABLE_WEBRTC
     }
     s_async_reply = false;
 #ifdef ENABLE_WEBRTC

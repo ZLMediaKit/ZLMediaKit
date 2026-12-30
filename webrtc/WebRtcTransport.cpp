@@ -2107,20 +2107,29 @@ void push_plugin(SocketHelper& sender, const std::string &type, const WebRtcArgs
             return;
         }
 
-        if (!push_src) {
-            push_src = std::make_shared<RtspMediaSourceImp>(info);
-            push_src_ownership = push_src->getOwnership();
-            push_src->setProtocolOption(option);
-        }
-        auto rtc = Type::create(EventPollerPool::Instance().getPoller(), push_src, push_src_ownership, info, option,
-            WebRtcTransport::Role::PEER, WebRtcTransport::SignalingProtocols::WHEP_WHIP);
-        push_src->setListener(rtc);
-        if (push_src->getMuxer()->isClosed()) {
-            // 设置监听者前刚好被关流，关流时无法通知rtc断开，因此不能继续推流，必须主动释放rtc，否则它会等到握手超时
-            // It was closed right before the listener is set, so rtc could not be told to disconnect, and can not continue publishing. rtc must be
-            // released here, otherwise it waits until the handshake timeout
-            cb(WebRtcException(SockException(Err_other, "already publishing")));
-            rtc->safeShutdown(SockException(Err_shutdown, "the stream is closed"));
+        typename Type::Ptr rtc;
+        try {
+            if (!push_src) {
+                push_src = std::make_shared<RtspMediaSourceImp>(info);
+                push_src_ownership = push_src->getOwnership();
+                push_src->setProtocolOption(option);
+            }
+            rtc = Type::create(EventPollerPool::Instance().getPoller(), push_src, push_src_ownership, info, option,
+                WebRtcTransport::Role::PEER, WebRtcTransport::SignalingProtocols::WHEP_WHIP);
+            push_src->setListener(rtc);
+            if (push_src->getMuxer()->isClosed()) {
+                // 设置监听者前刚好被关流，关流时无法通知rtc断开，因此不能继续推流
+                // It was closed right before the listener is set, so rtc could not be told to disconnect, and can not continue publishing
+                throw std::runtime_error("already publishing");
+            }
+        } catch (std::exception &ex) {
+            // 鉴权异步返回时，事件循环只会打印异常，因此必须在此回复；rtc也必须主动释放，否则它会等到握手超时
+            // If the authentication result is returned asynchronously, the event loop only logs the exception, so it must be replied here. rtc must be
+            // released here, too, otherwise it waits until the handshake timeout
+            if (rtc) {
+                rtc->safeShutdown(SockException(Err_shutdown, ex.what()));
+            }
+            cb(WebRtcException(SockException(Err_other, ex.what())));
             return;
         }
         cb(*rtc);
