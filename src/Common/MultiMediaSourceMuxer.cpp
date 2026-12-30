@@ -821,9 +821,12 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
     std::shared_ptr<FramePacedSender> paced_sender;
     std::shared_ptr<std::shared_ptr<void>> retained;
     while (true) {
+        // 每次使用新的变量，这样之前的监听者的弱引用不会在持锁时释放
+        // A new variable is used each time, so the weak reference of the previous listener is not released when it is locked
+        std::weak_ptr<MediaSourceEvent> current;
         {
             std::lock_guard<std::mutex> lck(_mtx_listener);
-            listener = _listener;
+            current = _listener;
         }
         poller = getOwnerPoller(sender);
         std::unique_lock<std::mutex> lck(_mtx_listener);
@@ -835,7 +838,7 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
             unregistSources();
             return true;
         }
-        if (poller != _poller || _listener.owner_before(listener) || listener.owner_before(_listener)) {
+        if (poller != _poller || _listener.owner_before(current) || current.owner_before(_listener)) {
             // 查询期间被另一个推流端接管，由它的线程关流
             // Another publisher has taken over during the query, so close it in the thread of that publisher
             continue;
@@ -844,6 +847,7 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
         // The owner thread and the listener to be told are fixed from now on. If a publisher has just got the ownership and not set the listener yet,
         // it finds that the stream is closed after setting it, and does not continue publishing
         _closed = true;
+        listener = current;
         paced_sender = _paced_sender;
         retained = _retained.lock();
         break;

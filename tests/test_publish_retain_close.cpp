@@ -1253,6 +1253,54 @@ void testCloseWhenChanging(bool replace, const EventPoller::Ptr &owner) {
     expect(sourceCount(stream) == 0, "the stream is still registered after being closed");
 }
 
+// 关流查询归属线程期间，监听者被替换，关流持有它最后的弱引用。释放弱引用时可能执行外部代码(例如析构自定义的删除器)，此时其他线程也必须可以查询归属线程
+// The listener is replaced while the closing is querying the owner thread, and the closing holds the last weak reference of it. External code may be
+// executed when the weak reference is released, e.g. to destroy a custom deleter, and other threads must be able to query the owner thread now
+void testCloseReleasesListener() {
+    struct Guard {
+        ~Guard() { _on_destroy(); }
+        function<void()> _on_destroy;
+    };
+    string stream = "close_releases_listener";
+    auto second = createListener(s_poller);
+    shared_ptr<Device> device;
+    onceToken token(nullptr, [&]() { s_poller->sync([&]() { device = nullptr; }); });
+    s_poller->sync([&]() {
+        device = createDevice(stream);
+        device->setMediaListener(second);
+        inputAudios(device);
+    });
+    thread query;
+    atomic<bool> queried { false };
+    bool blocked = true;
+    auto guard = make_shared<Guard>();
+    guard->_on_destroy = [&]() {
+        query = thread([&]() {
+            device->getOwnerPoller(MediaSource::NullMediaSource());
+            queried = true;
+        });
+        for (int i = 0; i < 300 && !queried; ++i) {
+            this_thread::sleep_for(chrono::milliseconds(10));
+        }
+        blocked = !queried;
+    };
+    auto first = shared_ptr<CloseListener>(new CloseListener, [guard](CloseListener *ptr) { delete ptr; });
+    guard = nullptr;
+    first->setOwnerPoller(s_poller);
+    device->setDelegate(first);
+    first->_on_query = [&]() {
+        device->setDelegate(second);
+        first = nullptr;
+    };
+    bool closed = device->close(MediaSource::NullMediaSource());
+    if (query.joinable()) {
+        query.join();
+    }
+    expect(closed && !first, "close failed");
+    expect(!blocked, "the owner thread can not be queried when the replaced listener is released");
+    waitTold(second, s_poller);
+}
+
 // 两个线程同时关流，在注销事件里又关流，都只执行一次
 // The stream is closed by two threads at the same time, and closed again in the unregistration events. The closing is only executed once
 void testCloseTogether() {
@@ -2002,6 +2050,7 @@ int main() {
     run("close when the listener is replaced by one in the same thread", []() { testCloseWhenChanging(true, s_poller); });
     run("close when the listener is replaced by one in another thread", []() { testCloseWhenChanging(true, s_other_poller); });
     run("close when the owner thread is changed again", []() { testCloseWhenChanging(false, s_other_poller); });
+    run("close when the replaced listener is released", testCloseReleasesListener);
     run("close by two threads", testCloseTogether);
     run("close again from other thread", []() { testCloseAgain(false); });
     run("close again while closing in the owner thread", []() { testCloseAgain(true); });
