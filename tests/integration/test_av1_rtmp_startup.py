@@ -7,7 +7,7 @@ from pathlib import Path
 import socket
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import av1_rtmp_metadata as integration
 
@@ -18,7 +18,7 @@ class StartupTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name)
         self.cfg = configparser.ConfigParser()
-        self.cfg.read_dict({'rtmp': {'port': '0'}, 'http': {'port': '0'}, 'api': {'secret': 'test-secret'}})
+        self.cfg.read_dict({'rtmp': {'port': '0'}, 'http': {'port': '0'}, 'rtsp': {'port': '0'}, 'api': {'secret': 'test-secret'}})
 
     def test_ports_are_distinct_and_reserved(self):
         with integration.reserve_ports() as ports:
@@ -33,25 +33,23 @@ class StartupTest(unittest.TestCase):
         failed.poll.return_value = 1
         healthy.poll.return_value = None
         attempts = []
-        self.cfg.read_dict({'rtsp': {'port': '554'}})
+        self.cfg['rtsp']['port'] = '554'
+        reserve = MagicMock()
+        reserve.return_value.__enter__.side_effect = [(1, 2, 3), (4, 5, 6)]
 
         def start(command, name):
             config = configparser.ConfigParser()
             config.read(command[command.index('-c') + 1])
             ports = [int(config[section]['port']) for section in ('rtmp', 'http', 'rtsp')]
-            self.assertEqual(len(set(ports)), 3)
-            # The reservations must have been released before spawning the server. They are taken by another
-            # process then, so the next attempt must use other ports.
-            for port in ports:
-                contender = socket.socket()
-                self.addCleanup(contender.close)
-                contender.bind(('127.0.0.1', port))
             attempts.append((name, ports))
+            # The reservations must have been released before spawning the server.
+            self.assertEqual(reserve.return_value.__exit__.call_count, len(attempts))
             return failed if len(attempts) == 1 else healthy
 
-        with patch.object(integration.urllib.request, 'urlopen', return_value=io.BytesIO(b'{"code":0}')):
+        with patch.object(integration, 'reserve_ports', reserve), \
+                patch.object(integration.urllib.request, 'urlopen', return_value=io.BytesIO(b'{"code":0}')):
             rtmp, http, api = integration.start_server('MediaServer', self.cfg, self.work, start)
-        self.assertEqual(len(attempts), 2)
+        self.assertEqual([ports for _, ports in attempts], [[1, 2, 3], [4, 5, 6]])
         self.assertEqual([rtmp, http, int(self.cfg['rtsp']['port'])], attempts[-1][1])
         self.assertIn(':%d/' % http, api)
         failed.wait.assert_called_once()
@@ -65,7 +63,7 @@ class StartupTest(unittest.TestCase):
         with patch.object(integration.urllib.request, 'urlopen', side_effect=responses), \
                 patch.object(integration.time, 'sleep'):
             integration.start_server('MediaServer', self.cfg, self.work, start)
-        self.assertFalse(self.cfg.has_section('rtsp'))
+        self.assertEqual(self.cfg['rtsp']['port'], '0')
         self.assertEqual(start.call_count, 2)
         failed.terminate.assert_called_once()
         failed.wait.assert_called_once()

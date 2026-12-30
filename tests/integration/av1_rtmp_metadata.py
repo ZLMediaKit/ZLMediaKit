@@ -41,7 +41,7 @@ def start_server(server, cfg, work, start):
             cfg['rtmp']['port'] = str(rtmp_port)
             cfg['http']['port'] = str(http_port)
             # RTSP is only used by some of the tests, 0 means that it is disabled.
-            if cfg.get('rtsp', 'port', fallback='0') != '0':
+            if cfg['rtsp']['port'] != '0':
                 cfg['rtsp']['port'] = str(rtsp_port)
             config_path = work / 'config.ini'
             with config_path.open('w') as out:
