@@ -408,6 +408,42 @@ void testCloseWhenTakingOver(const string &schema) {
     Publisher second(schema, stream);
 }
 
+// 推流端收到断开通知时就可能重新推流，因此通知之前必须已经标记关流并注销，否则它会接管这个正在关闭的源
+// The publisher may publish again as soon as it is told to disconnect, so the stream must be marked as closed and unregistered before that,
+// otherwise the publisher takes over the source that is being closed
+void testCloseBeforeTelling(const string &schema) {
+    struct CloseListener : public MediaSourceEventInterceptor {
+        bool close(MediaSource &sender) override {
+            _told = true;
+            _closed = sender.getMuxer()->isClosed();
+            return MediaSourceEventInterceptor::close(sender);
+        }
+
+        bool _told = false;
+        bool _closed = false;
+    };
+    auto stream = "close_before_telling_" + schema;
+    Publisher first(schema, stream);
+    auto src = findSource(schema, stream);
+    auto muxer = src->getMuxer();
+    auto listener = make_shared<CloseListener>();
+    listener->setDelegate(muxer->getDelegate());
+    bool registered = true;
+    NoticeCenter::Instance().addListener(listener.get(), Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (!bRegist && &sender == src.get()) {
+            registered = listener->_told;
+        }
+    });
+    onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(listener.get(), Broadcast::kBroadcastMediaChanged); });
+    s_poller->sync([&]() {
+        muxer->setDelegate(listener);
+        src->close(true);
+    });
+    expect(listener->_told && listener->_closed, "the publisher is told to disconnect before the stream is marked as closed");
+    expect(!registered, "the publisher is told to disconnect before the stream is unregistered");
+    waitFor([&]() { return first.closed(); }, "the publisher is not disconnected");
+}
+
 // 新的推流端取得所有权后、设置监听者前刚好关流，且之前的推流端还没有释放：关流通知的是之前的推流端，因此新的推流端不能继续推到已关闭的源
 // The stream is closed right after a new publisher gets the ownership and right before it sets the listener, and the previous publisher is
 // not released yet: the previous publisher is the one told to close, so the new one must not go on publishing to the closed source
@@ -646,6 +682,7 @@ int main() {
         run(schema + " listener when taking over", [&]() { testTakeOverListener(schema); });
         run(schema + " paced sender when taking over", [&]() { testTakeOverPacedSender(schema); });
         run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });
+        run(schema + " close before telling", [&]() { testCloseBeforeTelling(schema); });
         run(schema + " close before listening", [&]() { testCloseBeforeListening(schema); });
         run(schema + " close when disconnecting", [&]() { testCloseWhenDisconnecting(schema); });
         run(schema + " expire", [&]() { testExpire(schema, false); });
