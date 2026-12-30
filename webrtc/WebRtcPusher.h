@@ -11,6 +11,7 @@
 #ifndef ZLMEDIAKIT_WEBRTCPUSHER_H
 #define ZLMEDIAKIT_WEBRTCPUSHER_H
 
+#include <deque>
 #include "WebRtcTransport.h"
 #include "Rtsp/RtspDemuxer.h"
 #include "Rtsp/RtspMediaSource.h"
@@ -60,9 +61,27 @@ protected:
     // Get packet loss rate
     float getLossRate(MediaSource &sender,TrackType type) override;
 
-private:
+protected:
     WebRtcPusher(const toolkit::EventPoller::Ptr &poller, const RtspMediaSource::Ptr &src,
                  const std::shared_ptr<void> &ownership, const MediaInfo &info, const ProtocolOption &option);
+
+private:
+    enum class SimAuthState : uint8_t {
+        kPending = 0,
+        kAuthorized,
+        kDenied
+    };
+    static constexpr size_t kMaxPendingSimRtpPackets = 32;
+
+    void finalizeSimulcastPublish(
+        const std::string &rid, const std::string &sim_stream, const std::string &err, const ProtocolOption &option);
+    void detachSimulcastSourcesLocked(
+        std::unordered_map<std::string/*rid*/, RtspMediaSource::Ptr> &sim_sources,
+        std::unordered_map<std::string/*rid*/, std::shared_ptr<void> > &sim_ownerships,
+        std::unordered_map<std::string/*rid*/, std::deque<RtpPacket::Ptr> > &sim_pending);
+    void removeSimulcastSource(
+        const std::string &rid, const RtspMediaSource::Ptr &expected_src, bool mark_denied);
+    void clearSimulcastSources();
 
 private:
     bool _simulcast = false;
@@ -81,8 +100,12 @@ private:
     // 推流的rtsp源,支持simulcast  [AUTO-TRANSLATED:44be9120]
     // Rtsp source of the stream, supports simulcast
     std::recursive_mutex _mtx;
+    bool _shutdown = false;
+    bool _shutdown_notified = false;
     std::unordered_map<std::string/*rid*/, RtspMediaSource::Ptr> _push_src_sim;
     std::unordered_map<std::string/*rid*/, std::shared_ptr<void> > _push_src_sim_ownership;
+    std::unordered_map<std::string/*rid*/, SimAuthState> _push_src_sim_auth;
+    std::unordered_map<std::string/*rid*/, std::deque<RtpPacket::Ptr> > _push_src_sim_pending;
 };
 
 class WebRtcPlayerClient : public WebRtcTransportImp {

@@ -573,7 +573,53 @@ RtpExt::operator bool() const {
     return _ext != nullptr;
 }
 
-void RtpExtContext::addExtMap(const RtcMedia &m) {
+constexpr size_t RtpExtContext::kMaxRidSize;
+constexpr size_t RtpExtContext::kMaxSimulcastRids;
+constexpr size_t RtpExtContext::kMaxSsrcRidMapSize;
+
+bool RtpExtContext::isValidRid(const string &rid) {
+    if (rid.empty() || rid.size() > kMaxRidSize) {
+        return false;
+    }
+    for (size_t i = 0; i < rid.size(); ++i) {
+        const char ch = rid[i];
+        const bool ok = (ch >= 'a' && ch <= 'z')
+                        || (ch >= 'A' && ch <= 'Z')
+                        || (ch >= '0' && ch <= '9')
+                        || ch == '-' || ch == '_';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void RtpExtContext::addExtMap(const RtcMedia &m, bool is_remote_sdp) {
+    _has_media_config = true;
+    const bool can_recv_media = is_remote_sdp
+        ? (m.direction == RtpDirection::sendonly || m.direction == RtpDirection::sendrecv)
+        : (m.direction == RtpDirection::recvonly || m.direction == RtpDirection::sendrecv);
+    if (can_recv_media) {
+        size_t added_for_media = 0;
+        for (size_t i = 0; i < m.rtp_rids.size() && added_for_media < kMaxSimulcastRids; ++i) {
+            const auto &rid = m.rtp_rids[i];
+            if (isValidRid(rid) && _allowed_rids.size() < kMaxSsrcRidMapSize) {
+                _allowed_rids.insert(rid);
+                ++added_for_media;
+            }
+        }
+        // Only authorize standalone RIDs that the remote peer declared as "send":
+        // in local Answer (PEER) those are reversed into standalone_rids_recv;
+        // in remote Answer (CLIENT) those remain in standalone_rids_send.
+        const auto &inbound_standalone = is_remote_sdp ? m.standalone_rids_send : m.standalone_rids_recv;
+        for (size_t i = 0; i < inbound_standalone.size() && added_for_media < kMaxSimulcastRids; ++i) {
+            const auto &rid = inbound_standalone[i];
+            if (isValidRid(rid) && _allowed_rids.size() < kMaxSsrcRidMapSize) {
+                _allowed_rids.insert(rid);
+                ++added_for_media;
+            }
+        }
+    }
     for (auto &ext : m.extmap) {
         auto ext_type = RtpExt::getExtType(ext.ext);
         _rtp_ext_id_to_type.emplace(ext.id, ext_type);
@@ -597,8 +643,43 @@ int RtpExtContext::getExtId(RtpExtType type) const {
     return it == _rtp_ext_type_to_id.end() ? -1 : it->second;
 }
 
+bool RtpExtContext::hasInvalidRid() const {
+    return _has_invalid_rid;
+}
+
+bool RtpExtContext::isRidAllowed(const string &rid) const {
+    if (!isValidRid(rid)) {
+        return false;
+    }
+    if (_has_media_config) {
+        return _allowed_rids.find(rid) != _allowed_rids.end();
+    }
+    return true;
+}
+
+size_t RtpExtContext::getSsrcRidMapSize() const {
+    return _ssrc_to_rid.size();
+}
+
+const std::set<std::string> &RtpExtContext::getAllowedRids() const {
+    return _allowed_rids;
+}
+
 void RtpExtContext::setRid(uint32_t ssrc, const string &rid) {
-    _ssrc_to_rid[ssrc] = rid;
+    if (ssrc == 0 || !isRidAllowed(rid)) {
+        WarnL << "Reject setting invalid or unnegotiated rid: " << rid << " for ssrc: " << ssrc;
+        return;
+    }
+    auto it = _ssrc_to_rid.find(ssrc);
+    if (it != _ssrc_to_rid.end()) {
+        it->second = rid;
+        return;
+    }
+    if (_ssrc_to_rid.size() >= kMaxSsrcRidMapSize) {
+        WarnL << "Reject setting rid due to _ssrc_to_rid capacity limit: " << _ssrc_to_rid.size();
+        return;
+    }
+    _ssrc_to_rid.emplace(ssrc, rid);
 }
 
 const std::string &RtpExtContext::getRid() const {
@@ -633,9 +714,19 @@ void RtpExtContext::changeRtpExt(const RtpExtContext &to) {
     }
 }
 
-void RtpExtContext::parseRtpExt(const RtpHeader *header, size_t len) {
-    string rid, repaired_rid;
+void RtpExtContext::parseRtpExt(const RtpHeader *header, size_t len, bool commit_ssrc_map) {
+    _rid.clear();
+    _has_invalid_rid = false;
     _rtp_ext_map.clear();
+    if (!header) {
+        return;
+    }
+
+    bool has_rid_ext = false;
+    bool has_repaired_rid_ext = false;
+    string rid;
+    string repaired_rid;
+
     _rtp_ext_map = RtpExt::getExtValue(header, len);
     for (auto &pr : _rtp_ext_map) {
         auto it = _rtp_ext_id_to_type.find(pr.first);
@@ -647,29 +738,61 @@ void RtpExtContext::parseRtpExt(const RtpHeader *header, size_t len) {
         }
         pr.second.setType(it->second);
         switch (it->second) {
-            case RtpExtType::sdes_rtp_stream_id: rid = pr.second.getRtpStreamId(); break;
-            case RtpExtType::sdes_repaired_rtp_stream_id: repaired_rid = pr.second.getRepairedRtpStreamId(); break;
+            case RtpExtType::sdes_rtp_stream_id: {
+                has_rid_ext = true;
+                if (pr.second.size() > 0) {
+                    rid = pr.second.getRtpStreamId();
+                }
+                break;
+            }
+            case RtpExtType::sdes_repaired_rtp_stream_id: {
+                has_repaired_rid_ext = true;
+                if (pr.second.size() > 0) {
+                    repaired_rid = pr.second.getRepairedRtpStreamId();
+                }
+                break;
+            }
             default: break;
         }
     }
 
-    if (rid.empty()) {
-        rid = repaired_rid;
+    if (has_rid_ext && !isRidAllowed(rid)) {
+        _has_invalid_rid = true;
+        return;
     }
+    if (has_repaired_rid_ext && !isRidAllowed(repaired_rid)) {
+        _has_invalid_rid = true;
+        return;
+    }
+    if (has_rid_ext && has_repaired_rid_ext && rid != repaired_rid) {
+        _has_invalid_rid = true;
+        return;
+    }
+
+    string chosen_rid = has_rid_ext ? rid : repaired_rid;
     auto ssrc = ntohl(header->ssrc);
-    if (rid.empty()) {
-        // 获取rid  [AUTO-TRANSLATED:8ae4dffa]
-        // Get rid
-        rid = _ssrc_to_rid[ssrc];
-    } else {
-        // 设置rid  [AUTO-TRANSLATED:5e34819b]
-        // Set rid
+    if (chosen_rid.empty()) {
+        // 获取rid（不默认插入空项）
         auto it = _ssrc_to_rid.find(ssrc);
-        if (it == _ssrc_to_rid.end() || it->second != rid) {
-            _ssrc_to_rid[ssrc] = rid;
+        if (it != _ssrc_to_rid.end()) {
+            _rid = it->second;
+        }
+        return;
+    }
+
+    auto it = _ssrc_to_rid.find(ssrc);
+    if (it == _ssrc_to_rid.end() && _ssrc_to_rid.size() >= kMaxSsrcRidMapSize) {
+        _has_invalid_rid = true;
+        return;
+    }
+    if (commit_ssrc_map) {
+        if (it != _ssrc_to_rid.end()) {
+            it->second = chosen_rid;
+        } else {
+            _ssrc_to_rid.emplace(ssrc, chosen_rid);
         }
     }
-    _rid = std::move(rid);
+    _rid = std::move(chosen_rid);
 }
 
 RtpExtBuilder::RtpExtBuilder(bool two_byte_ext)
