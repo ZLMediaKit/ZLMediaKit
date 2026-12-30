@@ -83,10 +83,10 @@ void RtspSession::onError(const SockException &err) {
 
     //如果是主动关闭的，那么不延迟注销
     if (_push_src && _continue_push_ms  && err.getErrCode() != Err_shutdown) {
-        //延时注销流
-        _push_src->getMuxer()->retainSource(getPoller(), _continue_push_ms);
         //取消所有权
         _push_src_ownership = nullptr;
+        //延时注销流，期间关流则立即注销
+        _push_src->getMuxer()->retainSource(getPoller(), _continue_push_ms);
         _push_src = nullptr;
     }
 }
@@ -241,19 +241,6 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
             return;
         }
 
-        // 必须在接管保留中的源之前检查。接管后不再保留，如果那时才拒绝，这个源会随即注销，正在观看的播放器也会断开
-        // It must be checked before taking over a source that is kept. The source is not kept any more after that, so if this were refused then, the
-        // source would be unregistered at once, and its viewers would be disconnected
-        SdpParser sdpParser(parser.content());
-        auto sdp_track = sdpParser.getAvailableTrack();
-        if (sdp_track.empty()) {
-            // sdp无效
-            static constexpr auto err = "sdp中无有效track";
-            sendRtspResponse("403 Forbidden", { "Content-Type", "text/plain" }, err);
-            shutdown(SockException(Err_shutdown, StrPrinter << err << ":" << full_url));
-            return;
-        }
-
         assert(!_push_src);
         auto src = MediaSource::find(RTSP_SCHEMA, _media_info.vhost, _media_info.app, _media_info.stream);
         auto push_failed = (bool)src;
@@ -271,7 +258,7 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
                 break;
             }
             rtsp_src->setListener(static_pointer_cast<RtspSession>(shared_from_this()));
-            if (!rtsp_src->getMuxer()->continuePublish()) {
+            if (rtsp_src->getMuxer()->isClosed()) {
                 //设置监听者前刚好被关流，关流时无法通知本对象断开，因此不能继续推流
                 //It was closed right before the listener is set, so this object could not be told to disconnect, and can not continue publishing
                 break;
@@ -284,15 +271,21 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
 
         if (push_failed) {
             sendRtspResponse("406 Not Acceptable", { "Content-Type", "text/plain" }, "Already publishing.");
-            // 鉴权异步返回时在事件循环中执行，抛异常不会断开连接
-            // This is executed in the event loop if the authentication result is returned asynchronously, where an exception does not close the connection
-            shutdown(SockException(Err_shutdown, StrPrinter << "ANNOUNCE: Already publishing:" << _media_info.shortUrl()));
-            return;
+            string err = StrPrinter << "ANNOUNCE: Already publishing:" << _media_info.shortUrl() << endl;
+            throw SockException(Err_shutdown, err);
         }
 
+        SdpParser sdpParser(parser.content());
         _sessionid = makeRandStr(12);
-        _sdp_track = std::move(sdp_track);
+        _sdp_track = sdpParser.getAvailableTrack();
         _duration = sdpParser.getTrack(TrackTitle)->_duration;
+        if (_sdp_track.empty()) {
+            // sdp无效
+            static constexpr auto err = "sdp中无有效track";
+            sendRtspResponse("403 Forbidden", { "Content-Type", "text/plain" }, err);
+            shutdown(SockException(Err_shutdown, StrPrinter << err << ":" << full_url));
+            return;
+        }
         _rtcp_context.clear();
         for (auto &track : _sdp_track) {
             _rtcp_context.emplace_back(std::make_shared<RtcpContextForRecv>());
@@ -322,7 +315,15 @@ void RtspSession::handleReq_ANNOUNCE(const Parser &parser) {
             if (!strong_self) {
                 return;
             }
-            onRes(err, option);
+            try {
+                onRes(err, option);
+            } catch (std::exception &ex) {
+                // 鉴权异步返回时，事件循环只会打印异常而不会断开连接。继续抛出，这样同步返回时不再处理后续的请求
+                // If the authentication result is returned asynchronously, the event loop only logs the exception and does not close the connection.
+                // Throw it again, so that the following requests are not handled if it is returned synchronously
+                strong_self->shutdown(SockException(Err_shutdown, ex.what()));
+                throw;
+            }
         });
     };
 

@@ -39,10 +39,10 @@ void RtmpSession::onError(const SockException& err) {
 
     //如果是主动关闭的，那么不延迟注销
     if (_push_src && _continue_push_ms && err.getErrCode() != Err_shutdown) {
-        //延时注销流
-        _push_src->getMuxer()->retainSource(getPoller(), _continue_push_ms);
         //取消所有权
         _push_src_ownership = nullptr;
+        //延时注销流，期间关流则立即注销
+        _push_src->getMuxer()->retainSource(getPoller(), _continue_push_ms);
         _push_src = nullptr;
     }
 }
@@ -170,7 +170,7 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
                 break;
             }
             rtmp_src->setListener(static_pointer_cast<RtmpSession>(shared_from_this()));
-            if (!rtmp_src->getMuxer()->continuePublish()) {
+            if (rtmp_src->getMuxer()->isClosed()) {
                 //设置监听者前刚好被关流，关流时无法通知本对象断开，因此不能继续推流
                 //It was closed right before the listener is set, so this object could not be told to disconnect, and can not continue publishing
                 break;

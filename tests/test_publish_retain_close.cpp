@@ -309,19 +309,29 @@ private:
     shared_ptr<void> _reader;
 };
 
-// 只发送ANNOUNCE请求的RTSP客户端，被拒绝后不会主动断开
-// A RTSP client that only sends the ANNOUNCE request, and does not disconnect by itself after being refused
+// 发送ANNOUNCE请求的RTSP客户端，成功后可以再发送一个请求；失败后不会主动断开
+// A RTSP client that sends the ANNOUNCE request, and can send another request after it succeeds. It does not disconnect by itself after a failure
 class Announcer {
 public:
-    Announcer(const string &stream, const string &sdp) {
+    // repeat为true时，在同一次发送中重复一次请求，不等待回复
+    // If repeat is true, the request is repeated in the same sending, without waiting for the reply
+    Announcer(const string &stream, const string &sdp, const string &next_method = "", bool repeat = false) {
         auto port = s_servers[0][RTSP_SCHEMA]->getPort();
-        auto request = "ANNOUNCE rtsp://127.0.0.1:" + to_string(port) + "/live/" + stream + " RTSP/1.0\r\nCSeq: 1\r\nContent-Type: application/sdp\r\n"
-            + "Content-Length: " + to_string(sdp.size()) + "\r\n\r\n" + sdp;
+        auto url = " rtsp://127.0.0.1:" + to_string(port) + "/live/" + stream + " RTSP/1.0\r\n";
+        auto request = "ANNOUNCE" + url + "CSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: " + to_string(sdp.size()) + "\r\n\r\n" + sdp;
+        if (repeat) {
+            request += request;
+        }
+        auto next_request = next_method.empty() ? "" : next_method + url + "CSeq: 2\r\n\r\n";
         s_poller->sync([&]() {
             _sock = Socket::createSocket(s_poller);
-            _sock->setOnRead([this](const Buffer::Ptr &buf, struct sockaddr *, int) {
+            _sock->setOnRead([this, next_request](const Buffer::Ptr &buf, struct sockaddr *, int) {
                 lock_guard<mutex> lck(_mtx);
                 _reply.append(buf->data(), buf->size());
+                if (!next_request.empty() && !_sent_next && _reply.find("RTSP/1.0 200") == 0) {
+                    _sent_next = true;
+                    _sock->send(next_request);
+                }
             });
             _sock->setOnErr([this](const SockException &) { _closed = true; });
             _sock->connect("127.0.0.1", port, [this, request](const SockException &ex) {
@@ -336,24 +346,27 @@ public:
         s_poller->sync([&]() { _sock = nullptr; });
     }
 
-    // 等待服务器拒绝并断开。握手超时远大于等待时间，因此不会是超时才断开的
-    // Wait for being refused and disconnected by the server. The handshake timeout is much longer than the waiting time, so it is not disconnected because
-    // of the timeout
-    void waitRefused(const string &code) {
-        waitFor([&]() {
-            lock_guard<mutex> lck(_mtx);
-            return _reply.find("RTSP/1.0 " + code) == 0;
-        }, "the publisher is not refused with " + code);
-        waitFor([&]() { return _closed.load(); }, "the refused publisher is not disconnected");
+    // 等待服务器回复失败，为空则没有回复，并等待它断开。握手超时远大于等待时间，因此不会是超时才断开的
+    // Wait for the failure replied by the server, there is no reply if it is empty, and wait for being disconnected. The handshake timeout is much longer
+    // than the waiting time, so it is not disconnected because of the timeout
+    void waitFailed(const string &code) {
+        waitFor([&]() { return _closed.load(); }, "the failed publisher is not disconnected");
         s_poller->sync([]() {});
+        lock_guard<mutex> lck(_mtx);
+        expect(code.empty() ? _reply.empty() : _reply.find("RTSP/1.0 " + code) != string::npos, "unexpected reply of the failed publisher");
     }
 
 private:
+    bool _sent_next = false;
     atomic<bool> _closed { false };
     mutex _mtx;
     string _reply;
     Socket::Ptr _sock;
 };
+
+string deviceSdp() {
+    return dynamic_pointer_cast<RtspMediaSource>(findSource(RTSP_SCHEMA, "device"))->getSdp();
+}
 
 bool closeStream(const string &schema, const string &stream, bool force = true) {
     auto src = findSource(schema, stream);
@@ -605,20 +618,62 @@ void testCloseBeforeTelling(const string &schema) {
     waitFor([&]() { return first.closed(); }, "the publisher is not disconnected");
 }
 
-// 新的推流端接管后，不再需要之前断开时的保留，因此它停止推流后立即注销
-// After a new publisher takes over, the source does not need to be kept for the previous one, so it is unregistered as soon as the new one stops
+// 新的推流端接管后，之前断开时的保留仍然有效，因此它停止推流后可以再次继续推流；关流则立即注销
+// After a new publisher takes over, the source is still kept for the previous disconnection, so it can be published again after the new one stops. Closing
+// it unregisters it at once
 void testStopAfterContinue(const string &schema) {
     auto stream = "stop_after_continue_" + schema;
+    RegistEvents events;
     Publisher first(schema, stream);
+    Viewer viewer(schema, stream);
     first.drop(stream);
+    onceToken token(nullptr, []() { s_retain_ms = kLongRetainMS; });
+    // 后面的保留时间更短，或者不保留
+    // The later ones are kept for a shorter time, or not kept
+    for (auto ms : { 1, 0 }) {
+        s_retain_ms = ms;
+        Publisher publisher;
+        publisher.publish(schema, stream, 1);
+        waitFor([&]() { return publisher.replied(); }, "no reply of publishing again");
+        expect(!publisher.refused(), "it can not continue publishing");
+        publisher.drop(stream);
+    }
+    this_thread::sleep_for(chrono::milliseconds(100));
+    expect(events.equal(stream, 1, 0) && !viewer.detached(), "the source is not kept after the new publisher stops");
+    expect(closeStream(schema, stream), "close failed");
+    waitFor([&]() { return events.equal(stream, 1, 1) && viewer.detached(); }, "the stream is still kept after being closed");
+}
+
+// 后一次保留的时间更长时，也是全部到期后才注销
+// It is not unregistered until the time of all of them is up either if it is kept for a longer time later
+void testRetainLonger(const string &schema) {
+    auto stream = "retain_longer_" + schema;
     s_retain_ms = 0;
     onceToken token(nullptr, []() { s_retain_ms = kLongRetainMS; });
-    Publisher second;
-    second.publish(schema, stream, 1);
-    waitFor([&]() { return second.replied(); }, "no reply of publishing again");
-    expect(!second.refused() && sourceCount(stream) == schemas().size(), "it can not continue publishing");
-    second.disconnect();
-    waitFor([&]() { return sourceCount(stream) == 0; }, "the stream is still kept after the new publisher stops");
+    Publisher first(schema, stream);
+    s_poller->sync([&]() {
+        auto muxer = findSource(schema, stream)->getMuxer();
+        muxer->retainSource(s_poller, 1);
+        muxer->retainSource(s_poller, kShortRetainMS);
+    });
+    auto src = findSource(TS_SCHEMA, stream);
+    first.disconnect();
+    waitFor([&]() { return !src->getOriginSock(); }, "the publisher is not disconnected");
+    src = nullptr;
+    // 机器很慢时可能已经全部到期，因此不检查此时是否还保留；用下一次的保留检查
+    // The time of all of them may already be up on a slow machine, so it is checked with a longer one
+    waitFor([&]() { return sourceCount(stream) == 0; }, "the source is still kept after the time is up");
+    Publisher second(schema, stream);
+    s_poller->sync([&]() {
+        auto muxer = findSource(schema, stream)->getMuxer();
+        muxer->retainSource(s_poller, 1);
+        muxer->retainSource(s_poller, kLongRetainMS);
+    });
+    second.drop(stream);
+    this_thread::sleep_for(chrono::milliseconds(100));
+    expect(sourceCount(stream) == schemas().size(), "the source is not kept until the last one of the time is up");
+    expect(closeStream(schema, stream), "close failed");
+    waitUnregistered(stream);
 }
 
 // 新的推流端接管时，关流的时机
@@ -719,35 +774,62 @@ void testCloseBeforeListening(const string &schema, CloseTime time) {
 // 流正在推送时，另一个推流端被拒绝后必须立即断开，无论鉴权结果是同步还是异步返回
 // When a stream is being published, another publisher is refused and must be disconnected at once, no matter whether the authentication result is returned
 // synchronously or asynchronously
-void testRefuse(bool async_reply) {
-    auto stream = string("refuse_") + (async_reply ? "async" : "sync");
+void testRefuse() {
+    auto stream = string("refuse_") + (s_async_reply ? "async" : "sync");
     Publisher first(RTSP_SCHEMA, stream);
-    s_async_reply = async_reply;
-    onceToken token(nullptr, []() { s_async_reply = false; });
-    Announcer second(stream, dynamic_pointer_cast<RtspMediaSource>(findSource(RTSP_SCHEMA, "device"))->getSdp());
-    second.waitRefused("406");
+    Announcer(stream, deviceSdp()).waitFailed("406");
     expect(!first.closed() && sourceCount(stream) == schemas().size(), "the first publisher is affected");
 }
 
-// 保留期间，sdp无效的推流端被拒绝，不能影响保留，之后仍可以继续推流
-// While the source is kept, a publisher with an invalid sdp is refused. The source is still kept, and can be published again after that
-void testRefuseWhenRetained() {
-    string stream = "refuse_retained";
+// 创建流时抛异常(例如用户回调)，推流端也必须立即断开并释放，之后可以重新推流。鉴权结果同步返回时，不再处理同时收到的后续请求
+// If an exception is thrown while the stream is being created, e.g. by a user callback, the publisher must also be disconnected and released at once. The
+// stream can be published again after that. If the authentication result is returned synchronously, the following request that is received together is not
+// handled any more
+void testExceptionWhenPublishing() {
+    auto stream = string("exception_when_publishing_") + (s_async_reply ? "async" : "sync");
+    int handled = 0;
+    int tag;
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaPublish, [&](BroadcastMediaPublishArgs) {
+        handled += args.stream == stream ? 1 : 0;
+    });
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastCreateMuxer, [stream](BroadcastCreateMuxerArgs) {
+        if (sender.getMediaTuple().stream == stream) {
+            throw runtime_error("test exception");
+        }
+    });
+    {
+        onceToken token(nullptr, [&]() { delListener(&tag); });
+        Announcer(stream, deviceSdp(), "", !s_async_reply).waitFailed("");
+    }
+    expect(handled == 1, "the following request is handled after the exception");
+    Publisher second(RTSP_SCHEMA, stream);
+}
+
+// 接管保留的源后协商失败的推流端必须立即断开，但不能影响保留，观众不会断开，之后仍可以继续推流
+// If the negotiation fails after a publisher has taken over the kept source, the publisher must be disconnected at once. The source is still kept, its
+// viewers are not disconnected, and it can be published again after that
+void testFailWhenRetained() {
+    auto stream = string("fail_when_retained_") + (s_async_reply ? "async" : "sync");
     RegistEvents events;
     Publisher first(RTSP_SCHEMA, stream);
     Viewer viewer(RTSP_SCHEMA, stream);
     first.drop(stream);
-    Announcer(stream, "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n").waitRefused("403");
+    // 没有有效的track
+    // There is no valid track
+    Announcer(stream, "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n").waitFailed("403");
+    // 会话无效
+    // The session is invalid
+    Announcer(stream, deviceSdp(), "RECORD").waitFailed("454");
     Publisher second;
     second.publish(RTSP_SCHEMA, stream);
     waitFor([&]() { return second.replied(); }, "no reply of publishing again");
-    expect(!second.refused() && events.equal(stream, 1, 0) && !viewer.detached(), "the source is not kept after refusing another publisher");
+    expect(!second.refused() && events.equal(stream, 1, 0) && !viewer.detached(), "the source is not kept after the failure of another publisher");
 }
 
 #ifdef ENABLE_WEBRTC
 // 在s_other_poller通过WebRTC推流，返回它的标识；被拒绝时返回空
 // Publish with WebRTC in s_other_poller, and return its identifier, which is empty if it is refused
-string publishRtc(const string &stream) {
+string publishRtc(const string &stream, bool invalid_offer = false) {
     struct Args : public WebRtcArgs {
         toolkit::variant operator[](const string &key) const override { return key == "url" ? _url : string(); }
         string _url;
@@ -763,24 +845,41 @@ string publishRtc(const string &stream) {
             if (!dynamic_cast<const WebRtcException *>(&rtc)) {
                 id = rtc.getIdentifier();
             }
+            if (invalid_offer) {
+                try {
+                    const_cast<WebRtcInterface &>(rtc).getAnswerSdp("invalid");
+                } catch (exception &) {
+                    id.clear();
+                }
+            }
         });
     });
     expect(replied, "no reply of publishing with WebRTC");
     return id;
 }
 
-// WebRTC推流端可以接管RTSP推流端断开后保留的源；接管后不再需要之前的保留，因此它停止推流后立即注销
-// A WebRTC publisher can take over the source that is kept after a RTSP publisher is disconnected. The source does not need to be kept for the
-// previous one any more, so it is unregistered as soon as the new one stops
+// WebRTC推流端可以接管RTSP推流端断开后保留的源；它协商失败或停止推流后，之前的保留仍然有效，关流则立即注销
+// A WebRTC publisher can take over the source that is kept after a RTSP publisher is disconnected. The source is still kept for the previous one after the
+// negotiation fails or the new one stops, and closing it unregisters it at once
 void testRtcContinue() {
     string stream = "rtc_continue";
+    RegistEvents events;
     Publisher first(RTSP_SCHEMA, stream);
+    Viewer viewer(RTSP_SCHEMA, stream);
     first.drop(stream);
+    auto src = findSource(TS_SCHEMA, stream);
+    auto released = [&]() { return !src->getMuxer()->getDelegate(); };
+    expect(publishRtc(stream, true).empty(), "the invalid offer is accepted");
+    waitFor(released, "the publisher with the invalid offer is not released");
     auto id = publishRtc(stream);
-    expect(!id.empty() && sourceCount(stream) == schemas().size(), "it can not continue publishing");
+    expect(!id.empty(), "it can not continue publishing");
     expect(findSource(RTSP_SCHEMA, stream)->getOwnerPoller() == s_other_poller, "the stream is not taken over");
     s_other_poller->sync([&]() { WebRtcTransportManager::Instance().getItem(id)->safeShutdown(SockException(Err_shutdown, "stop")); });
-    waitFor([&]() { return sourceCount(stream) == 0; }, "the stream is still kept after the new publisher stops");
+    waitFor(released, "the publisher is not released after it stops");
+    expect(events.equal(stream, 1, 0) && !viewer.detached(), "the source is not kept after the new publisher stops");
+    src = nullptr;
+    expect(closeStream(RTSP_SCHEMA, stream), "close failed");
+    waitFor([&]() { return events.equal(stream, 1, 1) && viewer.detached(); }, "the stream is still kept after being closed");
 }
 
 // 与testCloseBeforeListening相同，新的推流端是WebRTC；无论是否回复拒绝，它都必须立即释放
@@ -799,40 +898,6 @@ void testRtcCloseBeforeListening(CloseTime time) {
     Publisher third(RTSP_SCHEMA, stream);
 }
 #endif // ENABLE_WEBRTC
-
-// 推流端断开时，必须先登记保留再释放所有权。否则新的推流端可能在两者之间接管，此时还没有保留可以取消，它停止推流后源仍会保留
-// When a publisher is disconnected, the source must be kept before its ownership is released. Otherwise a new publisher may take it over in between,
-// when there is nothing to cancel yet, and the source is still kept after the new one stops
-void testRetainBeforeRelease(const string &schema) {
-    // 在推流端的线程查询复用器时，一旦可以取得所有权就立即接管，相当于最早接管的新推流端
-    // Takes over the source as soon as its ownership is available when the muxer is queried in the thread of the publisher, like the earliest possible
-    // new publisher
-    struct TakeOverListener : public MediaSourceEventInterceptor {
-        shared_ptr<MultiMediaSourceMuxer> getMuxer(MediaSource &sender) const override {
-            auto muxer = MediaSourceEventInterceptor::getMuxer(sender);
-            if (s_poller->isCurrentThread() && !_ownership) {
-                _ownership = sender.getOwnership();
-                _continued = _ownership && muxer->continuePublish();
-            }
-            return muxer;
-        }
-        mutable shared_ptr<void> _ownership;
-        mutable bool _continued = false;
-    };
-    auto stream = "retain_before_release_" + schema;
-    Publisher first(schema, stream);
-    auto src = findSource(schema, stream);
-    auto listener = make_shared<TakeOverListener>();
-    listener->setDelegate(src->getMuxer());
-    s_poller->sync([&]() { src->MediaSource::setListener(listener); });
-    first.drop(stream);
-    // 断开时没有接管的，在此接管
-    // Take it over here if it was not while disconnecting
-    s_poller->sync([&]() { src->getMuxer(); });
-    expect(listener->_continued, "it can not continue publishing");
-    src = nullptr;
-    waitFor([&]() { return sourceCount(stream) == 0; }, "the stream is still kept after the new publisher stops");
-}
 
 // 推流端异常断开的过程中关流(例如在流量统计事件中)，也不能再断连续推
 // It can not continue publishing either if the stream is closed while the publisher is being disconnected (e.g. in the flow report event)
@@ -1006,10 +1071,10 @@ void waitTold(const shared_ptr<CloseListener> &listener, const EventPoller::Ptr 
 }
 
 // 关流时就固定归属线程。清空期间才设置的监听者不能再变更它，否则平滑发送会切换到新的线程使用正在清空的对象；该监听者也不会被通知，由
-// continuePublish告知它不能继续推流
+// isClosed告知它不能继续推流
 // The owner thread is fixed when the stream is closed. A listener that is set while the objects are being cleared can not change it any more, otherwise
 // the paced sender switches to the new thread and uses the objects that are being cleared. This listener is not told to close either, and
-// continuePublish tells it not to continue publishing
+// isClosed tells it not to continue publishing
 void testCloseFixesOwner(bool owner_thread) {
     string stream = string("close_fixes_owner_") + (owner_thread ? "owner" : "other");
     auto first = createListener(s_poller);
@@ -1029,7 +1094,7 @@ void testCloseFixesOwner(bool owner_thread) {
         replaced = true;
         s_other_poller->sync([&]() {
             device->setMediaListener(second);
-            refused = !device->continuePublish();
+            refused = device->isClosed();
         });
         fixed = device->getOwnerPoller(MediaSource::NullMediaSource()) == s_poller;
         // 平滑发送还缓存着数据，如果切换了线程，很快就会在新的线程输出
@@ -1843,21 +1908,26 @@ int main() {
         run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });
         run(schema + " close before telling", [&]() { testCloseBeforeTelling(schema); });
         run(schema + " stop after continuing", [&]() { testStopAfterContinue(schema); });
+        run(schema + " retain longer", [&]() { testRetainLonger(schema); });
         run(schema + " close before listening", [&]() { testCloseBeforeListening(schema, CloseTime::kBeforeListening); });
         run(schema + " close before listening and clear later", [&]() { testCloseBeforeListening(schema, CloseTime::kClearLater); });
         run(schema + " close before checking", [&]() { testCloseBeforeListening(schema, CloseTime::kBeforeCheck); });
         run(schema + " close after checking", [&]() { testCloseBeforeListening(schema, CloseTime::kAfterCheck); });
-        run(schema + " retain before release", [&]() { testRetainBeforeRelease(schema); });
         run(schema + " close when disconnecting", [&]() { testCloseWhenDisconnecting(schema); });
         run(schema + " close in old thread", [&]() { testCloseInOldThread(schema); });
         run(schema + " expire", [&]() { testExpire(schema, false); });
         run(schema + " close and expire", [&]() { testExpire(schema, true); });
     }
-    run("refuse", []() { testRefuse(false); });
-    run("refuse asynchronously", []() { testRefuse(true); });
-    run("refuse when retained", testRefuseWhenRetained);
+    for (auto async_reply : { false, true }) {
+        s_async_reply = async_reply;
+        string suffix = async_reply ? " asynchronously" : "";
+        run("refuse" + suffix, testRefuse);
+        run("exception when publishing" + suffix, testExceptionWhenPublishing);
+        run("fail when retained" + suffix, testFailWhenRetained);
+    }
+    s_async_reply = false;
 #ifdef ENABLE_WEBRTC
-    run("rtc stop after continuing", []() { testRtcContinue(); });
+    run("rtc continue", testRtcContinue);
     run("rtc close before listening", []() { testRtcCloseBeforeListening(CloseTime::kBeforeListening); });
     run("rtc close before listening and clear later", []() { testRtcCloseBeforeListening(CloseTime::kClearLater); });
     run("rtc close before checking", []() { testRtcCloseBeforeListening(CloseTime::kBeforeCheck); });

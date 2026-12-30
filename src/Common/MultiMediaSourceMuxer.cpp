@@ -798,6 +798,7 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
     EventPoller::Ptr poller;
     std::weak_ptr<MediaSourceEvent> listener;
     std::shared_ptr<FramePacedSender> paced_sender;
+    std::shared_ptr<std::shared_ptr<void>> retained;
     while (true) {
         {
             std::lock_guard<std::mutex> lck(_mtx_listener);
@@ -823,6 +824,7 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
         // it finds that the stream is closed after setting it, and does not continue publishing
         _closed = true;
         paced_sender = _paced_sender;
+        retained = _retained.lock();
         break;
     }
     if (src) {
@@ -853,7 +855,7 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
         // to register them because they already exist
         unregistSources();
     }
-    poller->async([strong_self, strong_sender, listener, paced_sender]() {
+    poller->async([strong_self, strong_sender, listener, paced_sender, retained]() {
         if (paced_sender) {
             // 归属线程可能刚变更为当前线程，因此先等待之前的线程输出结束
             // The owner thread may have just been changed to the current one, so wait for the output in the previous thread to finish first
@@ -889,44 +891,29 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
 #endif // ENABLE_RTPPROXY
         // 推流端断开后保留的媒体源也要释放，否则观看它的播放器会一直等到保留到期
         // The source kept after the publisher is disconnected is also released, otherwise its viewers would wait until the time is up
-        strong_self->setRetainTask(nullptr);
+        if (retained) {
+            retained->reset();
+        }
     });
     return true;
 }
 
 void MultiMediaSourceMuxer::retainSource(const EventPoller::Ptr &poller, uint32_t ms) {
-    auto src = _track_listener.lock();
-    // 同时取消上一个推流端断开时的任务
-    // The task of the previous publisher is cancelled at the same time
-    setRetainTask(poller->doDelayTask(ms, [src]() { return 0; }));
-    if (_closed) {
-        // 登记任务之前已经关流
-        // The stream is closed before the task is recorded
-        setRetainTask(nullptr);
-    }
-}
-
-bool MultiMediaSourceMuxer::continuePublish() {
-    if (_closed) {
-        // 保留任务由关流取消
-        // The task is cancelled by the closing
-        return false;
-    }
-    setRetainTask(nullptr);
-    return true;
-}
-
-void MultiMediaSourceMuxer::setRetainTask(std::shared_ptr<EventPoller::DelayTask> task) {
-    std::weak_ptr<EventPoller::DelayTask> old = task;
+    std::shared_ptr<void> src = _track_listener.lock();
+    std::shared_ptr<std::shared_ptr<void>> retained;
     {
-        std::lock_guard<std::mutex> lck(_mtx_retain);
-        _retain_task.swap(old);
+        std::lock_guard<std::mutex> lck(_mtx_listener);
+        if (_closed) {
+            return;
+        }
+        // 多次断开时共用，全部到期后才释放
+        // It is shared if the publisher is disconnected several times, and released after the time of all of them is up
+        retained = _retained.lock();
+        if (!retained) {
+            _retained = retained = std::make_shared<std::shared_ptr<void>>(std::move(src));
+        }
     }
-    if (auto strong_old = old.lock()) {
-        // 可能会释放媒体源，因此不能持锁
-        // The source may be released here, so do not hold the lock
-        strong_old->cancel();
-    }
+    poller->doDelayTask(ms, [retained]() { return 0; });
 }
 
 std::shared_ptr<MultiMediaSourceMuxer> MultiMediaSourceMuxer::getMuxer(MediaSource &sender) const {

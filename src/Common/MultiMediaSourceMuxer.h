@@ -194,27 +194,15 @@ public:
     bool isClosed() const { return _closed; }
 
     /**
-     * 推流端断开后，保留媒体源一段时间以便断连续推；如果期间关流，则不再保留，其观众随之断开
-     * 必须在释放媒体源的所有权之前调用，否则可能已被其他推流端接管
+     * 推流端断开后，保留媒体源一段时间以便断连续推；期间关流则立即释放，其观众随之断开
      * @param poller 定时器所在线程
      * @param ms 保留时间
      * Keep the source for a while after the publisher is disconnected, so that it can continue publishing. If the stream is closed in the meantime,
-     * the source is not kept any more, and its viewers are disconnected
-     * It must be called before the ownership of the source is released, otherwise another publisher may have taken it over
+     * the source is released at once, and its viewers are disconnected
      * @param poller The thread of the timer
      * @param ms The time to keep it
      */
     void retainSource(const toolkit::EventPoller::Ptr &poller, uint32_t ms);
-
-    /**
-     * 新的推流端取得媒体源的所有权并设置监听者后调用，不再需要之前的推流端断开时的保留
-     * @return 是否可以继续推流；设置监听者前刚好被关流时返回false，关流时无法通知新的推流端断开，因此不能继续推流
-     * Called after a new publisher has got the ownership of the source and set the listener. The source does not need to be kept for the previous
-     * publisher any more
-     * @return Whether it can continue publishing. It is false if the stream was closed right before the listener is set, because the new publisher
-     * could not be told to disconnect then
-     */
-    bool continuePublish();
 
     std::string shortUrl() const;
 #if defined(ENABLE_RTPPROXY)
@@ -266,17 +254,16 @@ private:
     void unregistSources();
     void createGopCacheIfNeed();
     std::shared_ptr<MediaSinkInterface> makeRecorder(Recorder::type type);
-    void setRetainTask(std::shared_ptr<toolkit::EventPoller::DelayTask> task);
 
 private:
     bool _is_enable = false;
     bool _create_in_poller = false;
     bool _video_key_pos = false;
     std::atomic<bool> _closed { false };
-    // 保留媒体源的定时任务，推流端断开和关流可能在不同线程
-    // The delayed task that keeps the source; the publisher may be disconnected and the stream may be closed in different threads
-    std::mutex _mtx_retain;
-    std::weak_ptr<toolkit::EventPoller::DelayTask> _retain_task;
+    // 推流端断开后保留的媒体源，由定时任务持有，关流时清空；使用_mtx_listener保护
+    // The source that is kept after the publisher is disconnected, which is held by the delayed tasks and cleared when the stream is closed. It is
+    // protected by _mtx_listener
+    std::weak_ptr<std::shared_ptr<void>> _retained;
     float _dur_sec;
     std::function<void(const Frame::Ptr &frame)> _on_frame;
     std::shared_ptr<class FramePacedSender> _paced_sender;

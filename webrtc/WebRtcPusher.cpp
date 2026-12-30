@@ -134,12 +134,12 @@ void WebRtcPusher::onDestory() {
     }
 
     if (_push_src && _continue_push_ms) {
-        // 延时注销流
-        // Delay to log out the stream
-        _push_src->getMuxer()->retainSource(getPoller(), _continue_push_ms);
         // 取消所有权  [AUTO-TRANSLATED:4895d8fa]
         // Cancel ownership
         _push_src_ownership = nullptr;
+        // 延时注销流，期间关流则立即注销
+        // Delay to log out the stream, which is done at once if the stream is closed in the meantime
+        _push_src->getMuxer()->retainSource(getPoller(), _continue_push_ms);
         _push_src = nullptr;
     }
     WebRtcTransportImp::onDestory();
