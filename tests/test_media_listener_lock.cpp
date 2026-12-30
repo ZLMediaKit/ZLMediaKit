@@ -382,15 +382,23 @@ void testPacedSenderCreatedAgain() {
     auto device = createDevice("created_again", 100000, false);
     vector<shared_ptr<OwnerListener>> listeners { make_shared<OwnerListener>(s_pollers[0]), make_shared<OwnerListener>(s_pollers[1]) };
     atomic<bool> stop { false };
-    vector<thread> threads;
-    for (int n = 0; n < 2; ++n) {
-        threads.emplace_back([&]() {
-            for (size_t i = 0; !stop; ++i) {
-                device->setDelegate(listeners[i % 2]);
-                device->getOwnerPoller(MediaSource::NullMediaSource());
-            }
-        });
-    }
+    int overwritten = 0;
+    thread replace([&]() {
+        for (size_t i = 0; !stop; ++i) {
+            auto &listener = listeners[i % 2];
+            device->setDelegate(listener);
+            device->getOwnerPoller(MediaSource::NullMediaSource());
+            overwritten += device->getDelegate() != listener;
+        }
+    });
+    thread query([&]() {
+        for (size_t i = 0; !stop; ++i) {
+            // 归属线程频繁变化，以便频繁重置定时器
+            // The owner thread changes frequently, so that the timer is reset frequently
+            listeners[i % 2]->setPoller(s_pollers[i % 3]);
+            device->getOwnerPoller(MediaSource::NullMediaSource());
+        }
+    });
     for (int i = 0; i < 100000; ++i) {
         device->resetTracks();
         device->MultiMediaSourceMuxer::addTrack(Factory::getTrackByCodecId(CodecG711A, 8000, 1, 16));
@@ -398,9 +406,9 @@ void testPacedSenderCreatedAgain() {
         device->MultiMediaSourceMuxer::inputFrame(createAudio(i * 20));
     }
     stop = true;
-    for (auto &thread : threads) {
-        thread.join();
-    }
+    replace.join();
+    query.join();
+    expect(!overwritten, "the new listener is overwritten by the previous one");
 }
 
 // 设置监听者后，立即在它的归属线程输入数据；之后监听者变更归属线程，有人查询后也要跟随；监听者没有归属线程时，沿用之前的

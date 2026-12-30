@@ -284,7 +284,10 @@ MultiMediaSourceMuxer::MultiMediaSourceMuxer(const MediaTuple& tuple, float dur_
 
 void MultiMediaSourceMuxer::setMediaListener(const std::weak_ptr<MediaSourceEvent> &listener) {
     setDelegate(listener);
+    interceptEvents();
+}
 
+void MultiMediaSourceMuxer::interceptEvents() {
     auto self = shared_from_this();
     // 拦截事件  [AUTO-TRANSLATED:100ca068]
     // Intercept events
@@ -308,8 +311,8 @@ void MultiMediaSourceMuxer::setMediaListener(const std::weak_ptr<MediaSourceEven
     }
 
     try {
-        // 立即切换到新监听者的归属线程，不必等到有人查询
-        // Switch to the owner thread of the new listener at once, instead of when anyone queries it
+        // 立即切换到监听者的归属线程，不必等到有人查询
+        // Switch to the owner thread of the listener at once, instead of when anyone queries it
         getOwnerPoller(MediaSource::NullMediaSource());
     } catch (std::exception &) {
         // 监听者暂时没有归属线程，例如没有socket的RtpProcess，继续使用之前的
@@ -799,7 +802,9 @@ void MultiMediaSourceMuxer::onAllTrackReady() {
         _paced_sender.swap(paced_sender);
     }
 
-    setMediaListener(getDelegate());
+    // 监听者不变，不要重新设置，否则可能覆盖其他线程刚设置的
+    // The listener is not changed, so do not set it again, otherwise the one just set by another thread may be overwritten
+    interceptEvents();
 
     if (_rtmp) {
         _rtmp->addTrackCompleted();

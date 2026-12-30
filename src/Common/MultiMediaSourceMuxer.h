@@ -236,6 +236,7 @@ protected:
     toolkit::EventPoller::Ptr lastOwnerPoller() const;
 
 private:
+    void interceptEvents();
     void createGopCacheIfNeed();
     std::shared_ptr<MediaSinkInterface> makeRecorder(Recorder::type type);
 
