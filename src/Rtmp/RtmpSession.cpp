@@ -223,7 +223,15 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
             if (!strong_self) {
                 return;
             }
-            on_res(err, option);
+            try {
+                on_res(err, option);
+            } catch (std::exception &ex) {
+                //鉴权异步返回时，事件循环只会打印异常而不会断开连接。继续抛出，这样同步返回时不再处理后续的请求
+                //If the authentication result is returned asynchronously, the event loop only logs the exception and does not close the connection.
+                //Throw it again, so that the following requests are not handled if it is returned synchronously
+                strong_self->shutdown(SockException(Err_shutdown, ex.what()));
+                throw;
+            }
         });
     };
     auto flag = NOTICE_EMIT(BroadcastMediaPublishArgs, Broadcast::kBroadcastMediaPublish, MediaOriginType::rtmp_push, _media_info, invoker, *this);

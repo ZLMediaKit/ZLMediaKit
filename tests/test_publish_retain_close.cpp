@@ -28,6 +28,7 @@
 #include "Extension/Factory.h"
 #include "Network/TcpServer.h"
 #include "Pusher/PusherBase.h"
+#include "Rtmp/RtmpPusher.h"
 #include "Rtmp/RtmpSession.h"
 #include "Rtsp/RtspSession.h"
 #include "Thread/semaphore.h"
@@ -204,6 +205,28 @@ private:
     map<string, int> _none_reader;
 };
 
+// 不等待回复，在同一次发送中重复一次publish命令
+// Repeats the publish command in the same sending, without waiting for the reply
+class RepeatPusher : public RtmpPusherImp {
+public:
+    using RtmpPusherImp::RtmpPusherImp;
+
+protected:
+    void onSendRawData(Buffer::Ptr buffer) override {
+        string data(buffer->data(), buffer->size());
+        // 命令的头和内容分两次发送
+        // The header and the content of a command are sent separately
+        if (data.find(string("\x02\x00\x07publish", 10)) == 0) {
+            data += _header + data;
+        }
+        _header = data;
+        RtmpPusherImp::onSendRawData(make_shared<BufferString>(std::move(data)));
+    }
+
+private:
+    string _header;
+};
+
 class Publisher {
 public:
     Publisher() = default;
@@ -212,11 +235,12 @@ public:
         waitFor([&]() { return sourceCount(stream) == schemas().size(); }, "not all protocols are registered after publishing");
     }
 
-    void publish(const string &schema, const string &stream, int server = 0) {
+    void publish(const string &schema, const string &stream, int server = 0, bool repeat = false) {
         auto port = s_servers[server][schema]->getPort();
         s_poller->sync([&]() {
             auto url = schema + "://127.0.0.1:" + to_string(port) + "/live/" + stream;
-            _pusher = PusherBase::createPusher(s_poller, findSource(schema, "device"), url);
+            auto src = findSource(schema, "device");
+            _pusher = repeat ? make_shared<RepeatPusher>(s_poller, dynamic_pointer_cast<RtmpMediaSource>(src)) : PusherBase::createPusher(s_poller, src, url);
             // 远大于用例的等待时间，确保推流端不会自行超时断开
             // Much longer than the waiting time of the cases, so that the publisher does not disconnect by itself because of the timeout
             (*_pusher)[Client::kTimeoutMS] = 3600 * 1000;
@@ -881,9 +905,9 @@ void testRefuse() {
 // If an exception is thrown while the stream is being created, e.g. by a user callback, the publisher must also be disconnected and released at once. The
 // stream can be published again after that. If the authentication result is returned synchronously, the following request that is received together is not
 // handled any more
-void testExceptionWhenPublishing() {
-    auto stream = string("exception_when_publishing_") + (s_async_reply ? "async" : "sync");
-    int handled = 0;
+void testExceptionWhenPublishing(const string &schema) {
+    auto stream = schema + "_exception_when_publishing_" + (s_async_reply ? "async" : "sync");
+    atomic<int> handled { 0 };
     int tag;
     NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaPublish, [&](BroadcastMediaPublishArgs) {
         handled += args.stream == stream ? 1 : 0;
@@ -895,10 +919,16 @@ void testExceptionWhenPublishing() {
     });
     {
         onceToken token(nullptr, [&]() { delListener(&tag); });
-        Announcer(stream, deviceSdp(), "", !s_async_reply).waitFailed("");
+        if (schema == RTSP_SCHEMA) {
+            Announcer(stream, deviceSdp(), "", !s_async_reply).waitFailed("");
+        } else {
+            Publisher first;
+            first.publish(schema, stream, 0, !s_async_reply);
+            waitFor([&]() { return first.refused(); }, "the failed publisher is not disconnected");
+        }
     }
     expect(handled == 1, "the following request is handled after the exception");
-    Publisher second(RTSP_SCHEMA, stream);
+    Publisher second(schema, stream);
 }
 
 // 接管保留的源后协商失败的推流端必须立即断开，但不能影响保留，观众不会断开，之后仍可以继续推流
@@ -2211,7 +2241,9 @@ int main() {
         s_async_reply = async_reply;
         string suffix = async_reply ? " asynchronously" : "";
         run("refuse" + suffix, testRefuse);
-        run("exception when publishing" + suffix, testExceptionWhenPublishing);
+        for (string schema : { RTMP_SCHEMA, RTSP_SCHEMA }) {
+            run(schema + " exception when publishing" + suffix, [&]() { testExceptionWhenPublishing(schema); });
+        }
         run("fail when retained" + suffix, testFailWhenRetained);
     }
     s_async_reply = false;
