@@ -113,6 +113,7 @@ void testReplaceListener() {
         EventPoller::Ptr getOwnerPoller(MediaSource &sender) override {
             return &sender == &MediaSource::NullMediaSource() ? MediaSourceEvent::getOwnerPoller(sender) : _pollers[_count++ % 2];
         }
+        MediaOriginType getOriginType(MediaSource &) const override { return _alive == 1 ? MediaOriginType::device_chn : MediaOriginType::unknown; }
         atomic<int> _alive { 1 };
         atomic<uint32_t> _count { 0 };
         weak_ptr<Listener> _self;
@@ -133,6 +134,7 @@ void testReplaceListener() {
     listener->_self = listener;
     device->setDelegate(listener);
     auto src = make_shared<RtmpMediaSource>(MediaTuple(DEFAULT_VHOST, "live", "replace_listener"));
+    src->setListener(listener);
     // 查询两次，确保不再使用创建时的归属线程，它不是独立的引用计数
     // Query it twice, so that the owner thread at the time of creation is not used any more, whose reference count is not separate
     device->getOwnerPoller(*src);
@@ -154,6 +156,13 @@ void testReplaceListener() {
     for (MediaSource *sender : { (MediaSource *)src.get(), (MediaSource *)src.get(), &MediaSource::NullMediaSource(), (MediaSource *)nullptr }) {
         threads.emplace_back(read, sender);
     }
+    threads.emplace_back([&]() {
+        while (!stop) {
+            auto listener = static_pointer_cast<Listener>(src->getListener().lock());
+            failed += listener && (listener->_alive != 1 || listener.owner_before(listener->_self) || listener->_self.owner_before(listener));
+            src->getOriginType();
+        }
+    });
     for (int i = 0; i < 500000; ++i) {
         auto next = allocate_shared<Listener>(PoisonAllocator<Listener>(), pollers);
         next->_self = next;
@@ -163,6 +172,7 @@ void testReplaceListener() {
             listener = nullptr;
         }
         device->setDelegate(next);
+        src->setListener(next);
         listener = next;
         this_thread::yield();
     }

@@ -559,6 +559,10 @@ private:
     // 触发媒体事件  [AUTO-TRANSLATED:0c2f9ae6]
     // Trigger media events
     void emitEvent(bool regist);
+    // 获取监听者的强引用；监听者可能同时被其他线程替换，只能通过此函数或getListener()读取
+    // Get a strong reference of the listener. It may be replaced by another thread at the same time, so only read it by this function or
+    // getListener()
+    std::shared_ptr<MediaSourceEvent> lockListener() const;
 
 protected:
     toolkit::BytesSpeed _speed[TrackMax];
@@ -569,6 +573,7 @@ private:
     time_t _create_stamp;
     toolkit::Ticker _ticker;
     std::string _schema;
+    mutable std::mutex _mtx_listener;
     std::weak_ptr<MediaSourceEvent> _listener;
     // 对象个数统计  [AUTO-TRANSLATED:f4a012d0]
     // Object count statistics

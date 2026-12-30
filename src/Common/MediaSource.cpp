@@ -132,7 +132,7 @@ uint64_t MediaSource::getAliveSecond() const {
 }
 
 vector<Track::Ptr> MediaSource::getTracks(bool ready) const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return vector<Track::Ptr>();
     }
@@ -146,15 +146,25 @@ vector<Track::Ptr> MediaSource::getTracks(bool ready) const {
 }
 
 void MediaSource::setListener(const std::weak_ptr<MediaSourceEvent> &listener){
-    _listener = listener;
+    // 旧的监听者在解锁后才释放
+    // The old listener is released after unlocking
+    auto old = listener;
+    std::lock_guard<std::mutex> lck(_mtx_listener);
+    _listener.swap(old);
 }
 
 std::weak_ptr<MediaSourceEvent> MediaSource::getListener() const {
+    std::lock_guard<std::mutex> lck(_mtx_listener);
     return _listener;
 }
 
+std::shared_ptr<MediaSourceEvent> MediaSource::lockListener() const {
+    std::lock_guard<std::mutex> lck(_mtx_listener);
+    return _listener.lock();
+}
+
 int MediaSource::totalReaderCount(){
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if(!listener){
         return readerCount();
     }
@@ -162,7 +172,7 @@ int MediaSource::totalReaderCount(){
 }
 
 MediaOriginType MediaSource::getOriginType() const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return MediaOriginType::unknown;
     }
@@ -170,7 +180,7 @@ MediaOriginType MediaSource::getOriginType() const {
 }
 
 string MediaSource::getOriginUrl() const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return getUrl();
     }
@@ -182,7 +192,7 @@ string MediaSource::getOriginUrl() const {
 }
 
 std::shared_ptr<SockInfo> MediaSource::getOriginSock() const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return nullptr;
     }
@@ -190,7 +200,7 @@ std::shared_ptr<SockInfo> MediaSource::getOriginSock() const {
 }
 
 bool MediaSource::seekTo(uint32_t stamp) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if(!listener){
         return false;
     }
@@ -198,7 +208,7 @@ bool MediaSource::seekTo(uint32_t stamp) {
 }
 
 bool MediaSource::pause(bool pause) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return false;
     }
@@ -206,7 +216,7 @@ bool MediaSource::pause(bool pause) {
 }
 
 bool MediaSource::speed(float speed) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return false;
     }
@@ -214,7 +224,7 @@ bool MediaSource::speed(float speed) {
 }
 
 bool MediaSource::close(bool force) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return false;
     }
@@ -227,7 +237,7 @@ bool MediaSource::close(bool force) {
 }
 
 float MediaSource::getLossRate(mediakit::TrackType type) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return -1;
     }
@@ -236,7 +246,7 @@ float MediaSource::getLossRate(mediakit::TrackType type) {
 
 toolkit::EventPoller::Ptr MediaSource::getOwnerPoller() {
     toolkit::EventPoller::Ptr ret;
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (listener) {
         return listener->getOwnerPoller(*this);
     }
@@ -244,7 +254,7 @@ toolkit::EventPoller::Ptr MediaSource::getOwnerPoller() {
 }
 
 std::shared_ptr<MultiMediaSourceMuxer> MediaSource::getMuxer() const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (listener) {
         return listener->getMuxer(const_cast<MediaSource &>(*this));
     }
@@ -252,7 +262,7 @@ std::shared_ptr<MultiMediaSourceMuxer> MediaSource::getMuxer() const {
 }
 
 std::shared_ptr<RtpProcess> MediaSource::getRtpProcess() const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     return listener ? listener->getRtpProcess(const_cast<MediaSource&>(*this)) : nullptr;
 }
 
@@ -264,7 +274,7 @@ void MediaSource::onReaderChanged(int size) {
             if (!strong_self) {
                 return;
             }
-            auto listener = strong_self->_listener.lock();
+            auto listener = strong_self->lockListener();
             if (listener) {
                 listener->onReaderChanged(*strong_self, size);
             }
@@ -282,7 +292,7 @@ void MediaSource::onReaderChanged(int size) {
 }
 
 bool MediaSource::setupRecord(Recorder::type type, bool start, const string &custom_path, size_t max_second){
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         WarnL << "未设置MediaSource的事件监听者，setupRecord失败:" << getUrl();
         return false;
@@ -291,7 +301,7 @@ bool MediaSource::setupRecord(Recorder::type type, bool start, const string &cus
 }
 
 bool MediaSource::isRecording(Recorder::type type){
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if(!listener){
         return false;
     }
@@ -299,7 +309,7 @@ bool MediaSource::isRecording(Recorder::type type){
 }
 
 void MediaSource::startSendRtp(const MediaSourceEvent::SendRtpArgs &args, const std::function<void(uint16_t, const toolkit::SockException &)> cb) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         cb(0, SockException(Err_other, "尚未设置事件监听器"));
         return;
@@ -308,7 +318,7 @@ void MediaSource::startSendRtp(const MediaSourceEvent::SendRtpArgs &args, const 
 }
 
 bool MediaSource::stopSendRtp(const string &ssrc) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return false;
     }
@@ -554,7 +564,7 @@ MediaSource::Ptr MediaSource::find(const string &vhost, const string &app, const
 }
 
 void MediaSource::emitEvent(bool regist){
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (listener) {
         // 触发回调  [AUTO-TRANSLATED:08ea452d]
         // Trigger callback
