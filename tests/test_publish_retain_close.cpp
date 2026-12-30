@@ -11,6 +11,7 @@
 // 推流异常断开后，媒体源会保留continue_push_ms以便断连续推；期间关流后，之后的推流是全新的流
 // The media source is kept for continue_push_ms after the publisher is disconnected abnormally, so that it can continue publishing;
 // after the stream is closed in the meantime, the next publishing creates a new stream
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -191,6 +192,9 @@ public:
         s_poller->sync([&]() {
             auto url = schema + "://127.0.0.1:" + to_string(port) + "/live/" + stream;
             _pusher = PusherBase::createPusher(s_poller, findSource(schema, "device"), url);
+            // 远大于用例的等待时间，确保推流端不会自行超时断开
+            // Much longer than the waiting time of the cases, so that the publisher does not disconnect by itself because of the timeout
+            (*_pusher)[Client::kTimeoutMS] = 3600 * 1000;
             _pusher->setOnPublished([this](const SockException &ex) {
                 _refused = (bool)ex;
                 _replied = true;
@@ -1964,9 +1968,10 @@ int main() {
     mINI::Instance()[General::kFlowThreshold] = 0;
     mINI::Instance()[Hls::kDeleteDelaySec] = 0;
     mINI::Instance()[General::kStreamNoneReaderDelayMS] = 10;
-    // 远大于用例的等待时间，确保被拒绝的推流端不是因为超时而断开
-    // Much longer than the waiting time of the cases, so that a refused publisher is not disconnected because of the timeout
-    mINI::Instance()[Rtsp::kHandshakeSecond] = 3600;
+    // 远大于用例的等待时间，确保失败的推流端不是因为超时而断开
+    // Much longer than the waiting time of the cases, so that a failed publisher is not disconnected because of the timeout
+    mINI::Instance()[Rtsp::kHandshakeSecond] = mINI::Instance()[Rtsp::kKeepAliveSecond] = 3600;
+    mINI::Instance()[Rtmp::kHandshakeSecond] = mINI::Instance()[Rtmp::kKeepAliveSecond] = 3600;
 #ifdef ENABLE_WEBRTC
     // 远大于用例的等待时间，确保WebRTC推流端不是因为超时而释放
     // Much longer than the waiting time of the cases, so that the WebRTC publisher is not released because of the timeout
