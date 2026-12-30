@@ -255,7 +255,9 @@ private:
     std::unordered_map<int, Stamp> _stamps;
     std::weak_ptr<Listener> _track_listener;
 #if defined(ENABLE_RTPPROXY)
-    std::unordered_multimap<std::string, std::tuple<RingType::RingReader::Ptr, std::weak_ptr<RtpSender>>> _rtp_sender;
+    // 相同ssrc的按开始的先后排列；连接成功后才创建reader，在此之前为空
+    // Those with the same ssrc are in the order in which they were started; the reader is only created after it is connected, it is empty before that
+    std::multimap<std::string, std::tuple<std::shared_ptr<RingType::RingReader::Ptr>, std::weak_ptr<RtpSender>>> _rtp_sender;
     // 首个音频的index，重连后可能改变；发送rtp的回调可能在其他线程执行，且可能晚于本对象释放，因此使用原子变量和智能指针
     // The index of the first audio, it may change after reconnecting; the callback of sending rtp may run in another thread and
     // outlive this object, so an atomic in a shared pointer is used

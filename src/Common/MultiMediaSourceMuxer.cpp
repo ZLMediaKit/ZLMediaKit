@@ -596,64 +596,83 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
     // Only one audio can be sent in es mode, all the audios are sent in other modes
     auto first_audio_index = args.data_type == MediaSourceEvent::SendRtpArgs::kRtpES ? _first_audio_index : nullptr;
 
-    weak_ptr<MultiMediaSourceMuxer> weak_self = shared_from_this();
+    auto strong_self = shared_from_this();
+    weak_ptr<MultiMediaSourceMuxer> weak_self = strong_self;
+    weak_ptr<RtpSender> weak_sender = rtp_sender;
 
-    rtp_sender->startSend(*this, args, [ssrc,ssrc_multi_send, weak_self, rtp_sender, cb, tracks, ring, poller, first_audio_index](uint16_t local_port, const SockException &ex) mutable {
-        cb(local_port, ex);
+    // 在归属线程(可能已变更)查找该发送者；找不到说明已被停止或取代
+    // Look for this sender in the owning thread, which may have changed; if it is not found, it has been stopped or replaced
+    using Iterator = decltype(_rtp_sender)::iterator;
+    auto find_sender = [weak_self, weak_sender, ssrc](const std::function<void(MultiMediaSourceMuxer &muxer, Iterator it)> &on_found) {
         auto strong_self = weak_self.lock();
-        if (!strong_self || ex) {
+        if (!strong_self) {
             return;
         }
-
-        // 可能归属线程发生变更  [AUTO-TRANSLATED:2b379e30]
-        // The owning thread may change
-        auto owner_poller = strong_self->getOwnerPoller(MediaSource::NullMediaSource());
-        weak_ptr<RtpSender> weak_sender = rtp_sender;
-        rtp_sender->setOnClose([weak_self, weak_sender, ssrc, owner_poller](const SockException &ex) {
-            // 先切换到登记该发送者的线程，保证在登记之后处理；之后归属线程可能又发生变更
-            // Switch to the thread in which this sender is registered first, so that this is handled after that; the owning thread may have changed again since
-            owner_poller->async([=]() {
-                auto strong_self = weak_self.lock();
-                if (!strong_self) {
-                    return;
+        strong_self->getOwnerPoller(MediaSource::NullMediaSource())->async([=]() {
+            auto range = strong_self->_rtp_sender.equal_range(ssrc);
+            for (auto it = range.first; it != range.second; ++it) {
+                if (std::get<1>(it->second).lock() == weak_sender.lock()) {
+                    on_found(*strong_self, it);
+                    break;
                 }
-                strong_self->getOwnerPoller(MediaSource::NullMediaSource())->async([=]() {
-                    // 相同ssrc可能还有其他发送者(停止后重新开始，或ssrc_multi_send)，因此只移除断开的这一个；找不到说明已被移除，不再触发事件
-                    // There may be other senders with the same ssrc (restarted after a stop, or ssrc_multi_send), so only the disconnected one is removed; if it
-                    // is not found, it has been removed already and no event is emitted
-                    auto range = strong_self->_rtp_sender.equal_range(ssrc);
-                    for (auto it = range.first; it != range.second; ++it) {
-                        if (std::get<1>(it->second).lock() == weak_sender.lock()) {
-                            WarnL << "stream:" << strong_self->shortUrl() << " stop send rtp:" << ssrc << ", reason:" << ex;
-                            strong_self->_rtp_sender.erase(it);
-                            NOTICE_EMIT(BroadcastSendRtpStoppedArgs, Broadcast::kBroadcastSendRtpStopped, *strong_self, ssrc, ex);
-                            break;
-                        }
-                    }
-                });
-            });
-        });
-
-        for (auto &track : tracks) {
-            rtp_sender->addTrack(track);
-        }
-        rtp_sender->addTrackCompleted();
-
-        auto reader = ring->attach(poller);
-        reader->setReadCB([rtp_sender, first_audio_index](const Frame::Ptr &frame) {
-            if (first_audio_index && frame->getTrackType() == TrackAudio && frame->getIndex() != *first_audio_index) {
-                return;
             }
-            rtp_sender->inputFrame(frame);
         });
+    };
 
-        owner_poller->async([=]() {
-            if (!ssrc_multi_send) {
-                strong_self->_rtp_sender.erase(ssrc);
-            }
-            strong_self->_rtp_sender.emplace(ssrc, make_tuple(reader, weak_sender));
+    rtp_sender->setOnClose([find_sender, ssrc](const SockException &ex) {
+        find_sender([=](MultiMediaSourceMuxer &muxer, Iterator it) {
+            WarnL << "stream:" << muxer.shortUrl() << " stop send rtp:" << ssrc << ", reason:" << ex;
+            muxer._rtp_sender.erase(it);
+            NOTICE_EMIT(BroadcastSendRtpStoppedArgs, Broadcast::kBroadcastSendRtpStopped, muxer, ssrc, ex);
         });
     });
+
+    // 连接前就登记，连接期间也可以停止；停止后reader的智能指针随之失效
+    // It is registered before connecting, so that it can also be stopped while connecting; the pointer to the reader expires when it is stopped
+    auto reader = std::make_shared<RingType::RingReader::Ptr>();
+    weak_ptr<RingType::RingReader::Ptr> weak_reader = reader;
+    poller->async([strong_self, ssrc, reader, weak_sender]() { strong_self->_rtp_sender.emplace(ssrc, make_tuple(reader, weak_sender)); });
+
+    try {
+        rtp_sender->startSend(*this, args, [=](uint16_t local_port, const SockException &ex) {
+            find_sender([=](MultiMediaSourceMuxer &muxer, Iterator it) {
+                if (ex) {
+                    muxer._rtp_sender.erase(it);
+                } else if (!ssrc_multi_send) {
+                    // 连接成功后才取代相同ssrc的发送者，且只取代更早开始的
+                    // The senders with the same ssrc are only replaced after it is connected, and only those started earlier
+                    muxer._rtp_sender.erase(muxer._rtp_sender.lower_bound(ssrc), it);
+                }
+            });
+
+            auto strong_reader = weak_reader.lock();
+            if (strong_reader && !ex) {
+                *strong_reader = ring->attach(poller);
+                // 在回调之后才开始发送，回调里可能会停止发送
+                // The sending only starts after the callback, in which it may be stopped
+                poller->async([=]() {
+                    auto reader = weak_reader.lock();
+                    if (!reader) {
+                        return;
+                    }
+                    for (auto &track : tracks) {
+                        rtp_sender->addTrack(track);
+                    }
+                    rtp_sender->addTrackCompleted();
+                    (*reader)->setReadCB([rtp_sender, first_audio_index](const Frame::Ptr &frame) {
+                        if (first_audio_index && frame->getTrackType() == TrackAudio && frame->getIndex() != *first_audio_index) {
+                            return;
+                        }
+                        rtp_sender->inputFrame(frame);
+                    });
+                }, false);
+            }
+            cb(local_port, strong_reader || ex ? ex : SockException(Err_shutdown, "the sending is stopped before it starts"));
+        });
+    } catch (...) {
+        find_sender([](MultiMediaSourceMuxer &muxer, Iterator it) { muxer._rtp_sender.erase(it); });
+        throw;
+    }
 #else
     cb(0, SockException(Err_other, "该功能未启用，编译时请打开ENABLE_RTPPROXY宏"));
 #endif//ENABLE_RTPPROXY
