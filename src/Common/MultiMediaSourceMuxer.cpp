@@ -89,15 +89,16 @@ public:
         if (!_timer) {
             resetTimer();
         }
-        // 输出前先更新，因为输出时可能重置，之后引用会失效
-        // Update it before the output, because it may be reset during the output, and the reference is invalid then
-        auto &index_dts = _last_dts[frame->getIndex()];
-        auto last_dts = index_dts;
-        index_dts = frame->dts();
+        auto &last_dts = _last_dts[frame->getIndex()];
         if (last_dts > frame->dts()) {
             WarnL << "Dts decrease: " << last_dts << "->" << frame->dts()
                   << ", flush paced sender cache: " << _cache.size();
             flushCache(frame->dts());
+            // 输出时可能重置，之前的引用会失效，因此重新获取
+            // It may be reset during the output, and the previous reference is invalid then, so get it again
+            _last_dts[frame->getIndex()] = frame->dts();
+        } else {
+            last_dts = frame->dts();
         }
         _cache.emplace(frame->dts(), Frame::getCacheAbleFrame(frame));
         if (_cache.size() > kMaxCacheSize) {

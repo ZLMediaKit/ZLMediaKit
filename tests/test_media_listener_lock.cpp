@@ -694,6 +694,7 @@ void testPacedSenderResetWhileOutputting(const Writer::Ptr &writer, bool by_time
     auto device = createDevice(string("reset_while_outputting") + (by_timer ? "_timer" : ""), 10);
     device->setMediaListener(make_shared<OwnerListener>(s_pollers[0]));
     vector<Track::Ptr> tracks;
+    int flushed = 0;
     s_pollers[0]->sync([&]() {
         inputAudios(device, 100000, 5);
         // 重置时轨道可能正在输入，因此先持有它
@@ -701,12 +702,14 @@ void testPacedSenderResetWhileOutputting(const Writer::Ptr &writer, bool by_time
         tracks = device->MultiMediaSourceMuxer::getTracks(false);
         writer->_on_input = [&]() { resetTracks(device, writer, 1000000, 5); };
         if (!by_timer) {
-            inputAudios(device, 20, 1);
+            inputAudios(device, 20, 2);
         }
+        flushed = writer->_count;
     });
-    // 时间戳回退的那一帧在重置后才缓存，也会输出
-    // The frame whose timestamp goes back is cached after the reset, so it is output too
-    int count = by_timer ? 10 : 11;
+    // 时间戳回退的那一帧在重置后才缓存，它和之后的帧仍由定时器输出
+    // The frame whose timestamp goes back is cached after the reset. This frame and the next one are still output by the timer
+    expect(flushed == (by_timer ? 0 : 10), "the frames after the reset are not paced any more");
+    int count = by_timer ? 10 : 12;
     expect(waitFor([&]() { return writer->_count == count; }), "the frames are not output");
     expect(!by_timer || !writer->_previous, "a previous frame is output after the tracks are reset");
 }
