@@ -192,6 +192,10 @@ void testReplaceListener() {
         [&]() { check_poller(device->getOwnerPoller(*src)); check_listener(device->getDelegate()); },
         [&]() { check_poller(device->getOwnerPoller(MediaSource::NullMediaSource())); check_poller(device->lastOwnerPoller()); },
         [&]() { check_listener(src->getListener().lock()); },
+        // 多个线程读取，未加锁时才容易出错
+        // Read it in several threads, otherwise a missing lock is hardly detected
+        [&]() { src->getOriginType(); },
+        [&]() { src->getOriginType(); },
         [&]() { src->getOriginType(); },
     };
     vector<thread> threads;
@@ -483,7 +487,8 @@ void testPacedSenderWaitingTimer(const Writer::Ptr &writer) {
 void testPacedSenderWorkThread(const Writer::Ptr &writer) {
     auto device = createDevice("paced_sender_work_thread", 10);
     auto poller = WorkThreadPool::Instance().getPoller();
-    device->setMediaListener(make_shared<OwnerListener>(poller));
+    auto listener = make_shared<OwnerListener>(poller);
+    device->setMediaListener(listener);
     bool in_owner = false;
     writer->_on_input = [&]() { in_owner = poller->isCurrentThread(); };
     writer->input(device);
@@ -526,7 +531,7 @@ void testPacedSenderCreatedAgain() {
             device->getOwnerPoller(MediaSource::NullMediaSource());
         }
     });
-    repeat(30000, [&](int i) {
+    repeat(100000, [&](int i) {
         device->resetTracks();
         device->MultiMediaSourceMuxer::addTrack(Factory::getTrackByCodecId(CodecG711A, 8000, 1, 16));
         device->MultiMediaSourceMuxer::addTrackCompleted();
