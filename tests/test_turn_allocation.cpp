@@ -173,6 +173,7 @@ void expectResponse(const StunPacket::Ptr &response, StunPacket::Class klass,
 }
 
 void testAllocateHandlers() {
+    waitSocketClosed();
     auto poller = EventPollerPool::Instance().getPoller();
     auto server = make_shared<TestIceServer>(poller);
     auto owner = makePair(poller, "127.0.0.1", 40000);
@@ -450,6 +451,14 @@ void testChangePortRange() {
     expectBindFailure(poller, ++peer_port);
     allocations.clear();
     allocateAll(kPortCount);
+
+    // 端口都空闲时，两端各缩小1个端口，移出范围的端口虽然空闲，也不能再分配
+    // Reduce the range by one port on both sides while all the ports are free. The ports removed from it are free, but they must not be
+    // allocated any more
+    allocations.clear();
+    setPortRange(static_cast<uint16_t>(first + 1), static_cast<uint16_t>(end - 1));
+    allocateAll(kPortCount - 2);
+    setPortRange(first, end);
 }
 
 // 部分端口被占用时，多轮分配与释放之后，失败的比例不能上升。绑定失败的端口马上归还，如果按归还的顺序分配，它们会聚集在一起
