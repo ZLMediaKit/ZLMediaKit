@@ -1422,34 +1422,65 @@ void testRtspCSeq(const EventPoller::Ptr &poller) {
         client->checkRtspResponse(3, "RTP/AVP 8");
     });
 
-    // 收到各track的rtp后才回复PLAY，期间可能收到其他请求
-    // PLAY is not replied until the rtp packets of each track are received, and other requests may be received during this time
-    runCase("rtsp cseq, PLAY", [&]() {
-        Server server(poller);
-        auto pusher = connectTo(poller, server.port());
-        sendData(poller, pusher, makeAnnounce("push_cseq", 1, true));
-        server.events.wait("push_cseq");
-        server.events.finish("push_cseq");
-        pusher->checkRtspResponse(1, "200 OK");
-        setupTracks(poller, pusher, "push_cseq.sdp", 2);
-        sendRtp(poller, pusher, 0, 8, 0, 10);
-        expect(waitFor([]() { return findSource(RTSP_SCHEMA, "push_cseq") != nullptr; }), "no stream is published");
+    // 收到各track的rtp后才回复PLAY，期间可能收到其他请求；PLAY的回复仍是该请求的track和时长，即使源的sdp已改变
+    // PLAY is not replied until the rtp packets of each track are received, and other requests may be received during this time; PLAY is still
+    // replied with the tracks and the duration of its own request, even if the sdp of the source is changed
+    for (string other : { "describe", "sdp_changed", "setup" }) {
+        runCase("rtsp cseq, PLAY, " + other, [&]() {
+            auto stream = "push_cseq_" + other;
+            Server server(poller);
+            auto pusher = connectTo(poller, server.port());
+            sendData(poller, pusher, makeAnnounce(stream, 1, true));
+            server.events.wait(stream);
+            server.events.finish(stream);
+            pusher->checkRtspResponse(1, "200 OK");
+            setupTracks(poller, pusher, stream + ".sdp", 2);
+            sendRtp(poller, pusher, 2, 96, 0, 10);
+            expect(waitFor([&]() { return findSource(RTSP_SCHEMA, stream) != nullptr; }), "no stream is published");
+            auto set_sdp = [&](const string &sdp) {
+                auto src = dynamic_pointer_cast<RtspMediaSource>(findSource(RTSP_SCHEMA, stream));
+                // RtspMediaSourceImp只能设置一次sdp，所以调用基类的
+                // The sdp of RtspMediaSourceImp can only be set once, so call the one of the base class
+                poller->sync([&]() { src->RtspMediaSource::setSdp("v=0\r\nt=0 0\r\n" + sdp + "m=audio 0 RTP/AVP 8\r\na=control:streamid=0\r\n"); });
+            };
+            if (other == "sdp_changed") {
+                set_sdp("a=range:npt=0-10\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:streamid=1\r\n");
+            }
 
-        auto player = connectTo(poller, server.port());
-        describe(player, "push_cseq", 1);
-        server.events.wait("push_cseq");
-        server.events.finish("push_cseq");
-        player->checkRtspResponse(1, "H264");
-        setupTracks(poller, player, "push_cseq", 2);
-        auto session = "Session: " + findSubString(player->rtspResponse(1).data(), "Session: ", "\r\n") + "\r\n";
-        sendData(poller, player, makeRequest("PLAY", "push_cseq", 4, session));
-        sendData(poller, player, makeRequest("GET_PARAMETER", "push_cseq", 5, session));
-        player->checkRtspResponse(5, "200 OK");
-        expect(player->rtspResponse(4).empty(), "replied before receiving the rtp packets");
-        sendRtp(poller, pusher, 0, 8, 10, 10);
-        sendRtp(poller, pusher, 2, 96, 0, 10);
-        player->checkRtspResponse(4, "RTP-Info");
-    });
+            auto player = connectTo(poller, server.port());
+            describe(player, stream, 1);
+            server.events.wait(stream);
+            server.events.finish(stream);
+            player->checkRtspResponse(1, "H264");
+            auto session = "Session: " + findSubString(player->rtspResponse(1).data(), "Session: ", "\r\n") + "\r\n";
+            auto setup = [&](int track, int cseq) {
+                sendData(poller, player, makeRequest("SETUP", stream + "/streamid=" + to_string(track), cseq, "Transport: RTP/AVP/TCP;unicast\r\n"));
+                player->checkRtspResponse(cseq, "200 OK");
+            };
+            setup(0, 2);
+            if (other != "setup") {
+                setup(1, 3);
+            }
+            sendData(poller, player, makeRequest("PLAY", stream, 4, session));
+            sendData(poller, player, makeRequest("GET_PARAMETER", stream, 5, session));
+            player->checkRtspResponse(5, "200 OK");
+            if (other == "setup") {
+                setup(1, 6);
+            } else {
+                if (other == "sdp_changed") {
+                    set_sdp("");
+                }
+                describe(player, stream, 6);
+                player->checkRtspResponse(6, "RTP/AVP 8");
+            }
+            expect(player->rtspResponse(4).empty(), "replied before receiving the rtp packets");
+            sendRtp(poller, pusher, 2, 96, 10, 10);
+            sendRtp(poller, pusher, 0, 8, 20, 10);
+            const string url = "url=rtsp://127.0.0.1/live/" + stream + "/streamid=";
+            player->checkRtspResponse(4, "RTP-Info: " + (other == "setup" ? "" : url + "1;seq=0;rtptime=0,") + url + "0;seq=20;rtptime=3200\r\n");
+            player->checkRtspResponse(4, other == "sdp_changed" ? "Range: npt=0.00-10.00\r\n" : "Range: npt=0.00-\r\n");
+        });
+    }
 }
 
 } // namespace
