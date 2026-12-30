@@ -605,19 +605,19 @@ void MediaSource::regist() {
 }
 
 template<typename MAP, typename First, typename ...KeyTypes>
-static bool erase_media_source(bool &hit, const MediaSource *thiz, MAP &map, const First &first, const KeyTypes &...keys) {
+static bool erase_media_source(bool &hit, MediaSource::Ptr &src, const MediaSource *thiz, MAP &map, const First &first, const KeyTypes &...keys) {
     auto it = map.find(first);
-    if (it != map.end() && erase_media_source(hit, thiz, it->second, keys...)) {
+    if (it != map.end() && erase_media_source(hit, src, thiz, it->second, keys...)) {
         map.erase(it);
     }
     return map.empty();
 }
 
 template<typename MAP, typename First>
-static bool erase_media_source(bool &hit, const MediaSource *thiz, MAP &map, const First &first) {
+static bool erase_media_source(bool &hit, MediaSource::Ptr &src, const MediaSource *thiz, MAP &map, const First &first) {
     auto it = map.find(first);
     if (it != map.end()) {
-        auto src = it->second.lock();
+        src = it->second.lock();
         if (!src || src.get() == thiz) {
             // 对象已经销毁或者对象就是自己，那么移除之  [AUTO-TRANSLATED:1b9a11d1]
             // If the object has been destroyed or the object is itself, then remove it
@@ -632,11 +632,15 @@ static bool erase_media_source(bool &hit, const MediaSource *thiz, MAP &map, con
 // Unregister the source
 bool MediaSource::unregist() {
     bool ret = false;
+    // 查到的可能是同名的另一个源，其他线程可能同时释放它，因此解锁后才释放；否则它会在查表期间析构，重入本函数并修改正在使用的表
+    // Another source with the same name may be found, and another thread may release it at the same time, so it is released after unlocking;
+    // otherwise it would be destroyed while the table is being searched, enter this function again and change the table that is being used
+    MediaSource::Ptr src;
     {
         // 减小互斥锁临界区  [AUTO-TRANSLATED:1309d309]
         // Reduce mutex lock critical area
         lock_guard<recursive_mutex> lock(s_media_source_mtx);
-        erase_media_source(ret, this, s_media_source_map, _schema, _tuple.vhost, _tuple.app, _tuple.stream);
+        erase_media_source(ret, src, this, s_media_source_map, _schema, _tuple.vhost, _tuple.app, _tuple.stream);
     }
 
     if (ret) {

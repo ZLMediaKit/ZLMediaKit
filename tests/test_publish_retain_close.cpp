@@ -13,6 +13,7 @@
 // after the stream is closed in the meantime, the next publishing creates a new stream
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -494,6 +495,74 @@ void testExpire(const string &schema, bool close) {
     waitFor([&]() { return events.equal(stream, 2, 1); }, "unexpected events after publishing again");
 }
 
+// 关流后重新推流时，旧的源析构时查到的是同名的新源。此时另一个线程可能正好释放新源的最后一个引用，它不能在查表期间析构，
+// 否则会重入并修改正在使用的表
+// When a stream is published again after being closed, the previous source finds the new one with the same name while it is being destroyed.
+// Another thread may release the last reference of the new one right now. It must not be destroyed while the table is being searched, otherwise
+// the table that is being used is changed
+void testDestroySameName() {
+    struct Source : public MediaSource {
+        Source(const MediaTuple &tuple) : MediaSource(RTMP_SCHEMA, tuple) {}
+        int readerCount() override { return 0; }
+        using MediaSource::regist;
+    };
+    // 该app只有这一路流，注销后表的各层都会删除
+    // It is the only stream of this app, so all levels of the table are deleted after it is unregistered
+    MediaTuple tuple(DEFAULT_VHOST, "destroy_same_name", "stream");
+    auto thread_id = this_thread::get_id();
+    // 频繁注册和注销，不打印日志
+    // It is registered and unregistered frequently, so do not log it
+    Logger::Instance().setLevel(LError);
+    shared_ptr<Source> added;
+    atomic<MediaSource *> added_ptr { nullptr };
+    int hit = 0;
+    int locked = 0;
+    vector<future<void>> finds;
+    NoticeCenter::Instance().addListener(&tuple, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (bRegist || &sender != added_ptr || this_thread::get_id() != thread_id) {
+            return;
+        }
+        // 新源在当前线程析构，此时其他线程必须能查找媒体源
+        // The new source is destroyed in the current thread, and other threads must be able to find sources now
+        ++hit;
+        finds.emplace_back(async(launch::async, []() { MediaSource::find(RTMP_SCHEMA, DEFAULT_VHOST, "destroy_same_name", "none"); }));
+        locked += finds.back().wait_for(chrono::seconds(1)) != future_status::ready;
+    });
+    onceToken token(nullptr, [&]() {
+        NoticeCenter::Instance().delListener(&tuple, Broadcast::kBroadcastMediaChanged);
+        Logger::Instance().setLevel(LTrace);
+    });
+
+    atomic<int> round { 0 }, released { 0 };
+    thread release([&]() {
+        for (int i = 1;; ++i) {
+            while (round != i && round >= 0) {}
+            if (round < 0) {
+                break;
+            }
+            // 错开释放的时机
+            // Release it at different time
+            for (volatile int delay = i % 200; delay > 0; --delay) {}
+            added = nullptr;
+            released = i;
+        }
+    });
+    auto end = chrono::steady_clock::now() + chrono::seconds(5);
+    for (int i = 1; hit < 3 && chrono::steady_clock::now() < end; ++i) {
+        added = make_shared<Source>(tuple);
+        added->regist();
+        added_ptr = added.get();
+        auto previous = make_shared<Source>(tuple);
+        round = i;
+        previous = nullptr;
+        while (released != i) {}
+    }
+    round = -1;
+    release.join();
+    cout << "the new source is destroyed by the previous one: " << hit << endl;
+    expect(!locked, "the source is destroyed while the table is locked");
+}
+
 void startServer() {
     NoticeCenter::Instance().addListener(&s_retain_ms, Broadcast::kBroadcastMediaPublish, [](BroadcastMediaPublishArgs) {
         ProtocolOption option;
@@ -568,6 +637,7 @@ int main() {
             ++failed;
         }
     };
+    run("destroy sources with the same name", testDestroySameName);
     for (string schema : { RTMP_SCHEMA, RTSP_SCHEMA }) {
         run(schema + " close retained", [&]() { testCloseRetained(schema); });
         run(schema + " continue and close", [&]() { testContinue(schema, false); });
