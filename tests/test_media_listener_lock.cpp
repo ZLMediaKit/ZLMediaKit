@@ -293,6 +293,11 @@ struct Writer : public MediaSinkInterface {
     using Ptr = std::shared_ptr<Writer>;
 
     bool addTrack(const Track::Ptr &) override { return true; }
+    void addTrackCompleted() override {
+        if (_on_completed) {
+            _on_completed();
+        }
+    }
     bool inputFrame(const Frame::Ptr &) override {
         function<void()> on_input;
         on_input.swap(_on_input);
@@ -313,6 +318,9 @@ struct Writer : public MediaSinkInterface {
         return _poller;
     }
 
+    // 轨道就绪时调用
+    // Called when the tracks are ready
+    function<void()> _on_completed;
     // 收到下一帧时调用一次
     // Called once when the next frame is received
     function<void()> _on_input;
@@ -362,14 +370,34 @@ void testPacedSenderTimer(const Writer::Ptr &writer) {
 // If the owner thread is switched before the first frame, and the timestamps do not start at 0, the first frame must also be output at once
 void testPacedSenderFirstFrame(const Writer::Ptr &writer) {
     auto device = createDevice("paced_sender_first_frame", 10);
-    auto last = device->getOwnerPoller(MediaSource::NullMediaSource());
-    auto listener = make_shared<OwnerListener>(s_pollers[s_pollers[0] == last]);
-    // 此时不会查询归属线程，因此首帧使轨道就绪时才切换
-    // The owner thread is not queried now, so it is switched when the first frame makes the track ready
-    device->setDelegate(listener);
+    auto listener = make_shared<OwnerListener>(s_pollers[0]);
+    device->setMediaListener(listener);
+    // 此时已创建平滑发送，还没有输入首帧
+    // The paced sender is created now, and the first frame is not input yet
+    writer->_on_completed = [&]() {
+        listener->setPoller(s_pollers[1]);
+        device->getOwnerPoller(MediaSource::NullMediaSource());
+    };
     device->inputFrame(createAudio(100000));
     expect(waitFor([&]() { return writer->_count > 0; }), "the first frame is not output");
-    expect(device->getOwnerPoller(MediaSource::NullMediaSource()) != last, "the owner thread is not switched");
+    expect(writer->_poller == s_pollers[1].get(), "the first frame is not output in the last owner thread");
+}
+
+// 首帧已投递到旧的归属线程、还没有处理时替换监听者，平滑发送必须在新的归属线程输出
+// The listener is replaced after the first frame is posted to the previous owner thread, and before it is handled. The paced sender must output in
+// the new owner thread
+void testPacedSenderPendingFrame(const Writer::Ptr &writer) {
+    auto device = createDevice("paced_sender_pending_frame", 10);
+    auto first = make_shared<OwnerListener>(s_pollers[0]);
+    auto second = make_shared<OwnerListener>(s_pollers[1]);
+    device->setMediaListener(first);
+    atomic<bool> replaced { false };
+    s_pollers[0]->async([&]() { waitFor([&]() { return replaced.load(); }); });
+    device->inputFrame(createAudio(0));
+    device->setMediaListener(second);
+    replaced = true;
+    expect(waitFor([&]() { return writer->_count > 0; }), "the frame is not output");
+    expect(writer->_poller == s_pollers[1].get(), "the frame is output in the previous owner thread");
 }
 
 // 轨道重新就绪时会重建平滑发送，同时另一个线程替换监听者并重置它的定时器
@@ -424,7 +452,14 @@ void testDeviceOwnerPoller(const Writer::Ptr &writer) {
     muxer->getOwnerPoller(MediaSource::NullMediaSource());
     expect(writer->input(device) == s_pollers[2].get(), "the data is not input in the changed owner thread of the listener");
 
-    for (auto &event : vector<shared_ptr<MediaSourceEvent>> { make_shared<OwnerListener>(nullptr), make_shared<MediaSourceEvent>(), nullptr }) {
+    struct NullOwnerListener : public MediaSourceEvent {
+        EventPoller::Ptr getOwnerPoller(MediaSource &) override { return nullptr; }
+    };
+    // 依次为抛出异常、返回空、未实现、没有监听者
+    // Throws an exception, returns null, is not implemented, and no listener
+    vector<shared_ptr<MediaSourceEvent>> events { make_shared<OwnerListener>(nullptr), make_shared<NullOwnerListener>(),
+                                                  make_shared<MediaSourceEvent>(), nullptr };
+    for (auto &event : events) {
         muxer->setMediaListener(event);
         expect(writer->input(device) == s_pollers[2].get(), "the previous owner thread is not used any more");
     }
@@ -460,6 +495,7 @@ int main() {
     run("replaced while asking", testReplacedWhileAsking);
     runWithWriter("paced sender timer", testPacedSenderTimer);
     runWithWriter("paced sender first frame", testPacedSenderFirstFrame);
+    runWithWriter("paced sender pending frame", testPacedSenderPendingFrame);
     run("paced sender created again", testPacedSenderCreatedAgain);
     runWithWriter("device owner poller", testDeviceOwnerPoller);
     return failed;
