@@ -580,6 +580,9 @@ void MediaSource::emitEvent(bool regist){
 }
 
 void MediaSource::regist() {
+    // 查到的可能是同名的另一个源，解锁后才释放，原因与unregist相同
+    // Another source with the same name may be found. It is released after unlocking, for the same reason as in unregist
+    MediaSource::Ptr src;
     {
         // 减小互斥锁临界区  [AUTO-TRANSLATED:1309d309]
         // Reduce mutex lock critical area
@@ -590,7 +593,7 @@ void MediaSource::regist() {
             return;
         }
         auto &ref = s_media_source_map[_schema][_tuple.vhost][_tuple.app][_tuple.stream];
-        auto src = ref.lock();
+        src = ref.lock();
         if (src) {
             if (src.get() == this) {
                 return;

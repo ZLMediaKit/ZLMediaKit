@@ -547,11 +547,11 @@ void testExpire(const string &schema, bool close) {
 }
 
 // 关流后重新推流时，旧的源析构时查到的是同名的新源。此时另一个线程可能正好释放新源的最后一个引用，它不能在查表期间析构，
-// 否则会重入并修改正在使用的表
+// 否则会重入并修改正在使用的表；注册时查到同名的源也一样
 // When a stream is published again after being closed, the previous source finds the new one with the same name while it is being destroyed.
 // Another thread may release the last reference of the new one right now. It must not be destroyed while the table is being searched, otherwise
-// the table that is being used is changed
-void testDestroySameName() {
+// the table that is being used is changed. The same applies if a source with the same name is found when registering
+void testDestroySameName(bool regist) {
     struct Source : public MediaSource {
         Source(const MediaTuple &tuple) : MediaSource(RTMP_SCHEMA, tuple) {}
         int readerCount() override { return 0; }
@@ -605,12 +605,21 @@ void testDestroySameName() {
         added_ptr = added.get();
         auto previous = make_shared<Source>(tuple);
         round = i;
-        previous = nullptr;
+        if (regist) {
+            try {
+                previous->regist();
+            } catch (exception &) {
+                // 新源还没有释放
+                // The new source is not released yet
+            }
+        } else {
+            previous = nullptr;
+        }
         while (released != i) {}
     }
     round = -1;
     release.join();
-    cout << "the new source is destroyed by the previous one: " << hit << endl;
+    cout << "the new source is destroyed by the previous one when " << (regist ? "registering: " : "unregistering: ") << hit << endl;
     expect(!locked, "the source is destroyed while the table is locked");
 }
 
@@ -688,7 +697,8 @@ int main() {
             ++failed;
         }
     };
-    run("destroy sources with the same name", testDestroySameName);
+    run("destroy sources with the same name", []() { testDestroySameName(false); });
+    run("register sources with the same name", []() { testDestroySameName(true); });
     for (string schema : { RTMP_SCHEMA, RTSP_SCHEMA }) {
         run(schema + " close retained", [&]() { testCloseRetained(schema); });
         run(schema + " continue and close", [&]() { testContinue(schema, false); });
