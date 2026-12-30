@@ -79,7 +79,6 @@ public:
             std::lock_guard<std::recursive_mutex> lck(_mtx);
             cache.swap(_cache);
             _last_dts.clear();
-            ++_reset_count;
         }
         // 解锁后才输出和释放，因为释放帧时可能执行用户回调，此时其他线程也必须可以查询归属线程
         // Output and release them after unlocking, because a user callback may be executed when a frame is released, and other threads must be able to
@@ -105,18 +104,16 @@ public:
         if (!_timer) {
             resetTimer();
         }
-        auto &last_dts = _last_dts[frame->getIndex()];
+        // 不能使用引用，因为输出时可能重置
+        // It must not be a reference, because it may be reset during the output
+        auto last_dts = _last_dts[frame->getIndex()];
         if (last_dts > frame->dts()) {
             WarnL << "Dts decrease: " << last_dts << "->" << frame->dts()
                   << ", flush paced sender cache: " << _cache.size();
-            if (!flushCache(frame->dts())) {
-                // 输出时轨道已重置，此帧属于之前的轨道
-                // The tracks are reset during the output, and this frame belongs to the previous ones
-                return false;
-            }
+            flushCache(frame->dts());
         }
         _cache.emplace(frame->dts(), Frame::getCacheAbleFrame(frame));
-        last_dts = frame->dts();
+        _last_dts[frame->getIndex()] = frame->dts();
         if (_cache.size() > kMaxCacheSize) {
             WarnL << "Force flush paced sender cache: size=" << _cache.size();
             flushCache(frame->dts());
@@ -172,11 +169,7 @@ private:
 
         // Consume frames whose dts ≤ virtual position
         while (!_cache.empty() && _cache.begin()->first <= _virtual_pos) {
-            if (!outputFront()) {
-                // 输出时轨道已重置，之后的帧属于新的轨道，由下一次触发输出
-                // The tracks are reset during the output. The frames after that belong to the new ones, and are output when it is triggered next time
-                return;
-            }
+            outputFront();
         }
 
         // Safety flush when buffer grows too deep
@@ -186,29 +179,20 @@ private:
         }
     }
 
-    // 如果输出时已重置，返回false
-    // Returns false if it is reset during the output
-    bool outputFront() {
+    void outputFront() {
         // 先移除再输出：输出时可能重置，之前的迭代器会失效；输出抛异常时也只丢弃这一帧，而不是一直重试
         // Remove it before the output. It may be reset during the output, and the previous iterator is invalid then. If the output throws an exception,
         // only this frame is dropped, instead of being tried again and again
         auto frame = std::move(_cache.begin()->second);
         _cache.erase(_cache.begin());
-        auto reset_count = _reset_count;
         _cb(frame);
-        return reset_count == _reset_count;
     }
 
-    // 如果输出时已重置，返回false，此时dts属于之前的轨道
-    // Returns false if it is reset during the output, the dts belongs to the previous tracks then
-    bool flushCache(uint64_t dts) {
+    void flushCache(uint64_t dts) {
         while (!_cache.empty()) {
-            if (!outputFront()) {
-                return false;
-            }
+            outputFront();
         }
         setCurrentStamp(dts);
-        return true;
     }
 
     void setCurrentStamp(uint64_t stamp) {
@@ -220,7 +204,6 @@ private:
     uint32_t _paced_sender_ms;
     std::function<EventPoller::Ptr()> _get_poller;
     uint64_t _virtual_pos = 0;
-    uint64_t _reset_count = 0;
     std::unordered_map<int/*track index*/, uint64_t> _last_dts;
     OnFrame _cb;
     Ticker _ticker;

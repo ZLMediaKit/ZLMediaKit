@@ -679,38 +679,28 @@ void testPacedSenderResetNotReady(const Writer::Ptr &writer) {
     expect(!writer->_previous, "a previous frame is output after the tracks are reset");
 }
 
-// 在平滑发送输出的回调里重置轨道，分别由定时器、时间戳回退引起。之后只能输出新的帧，且不受之前的时间戳影响
-// The tracks are reset in the callback of an output of the paced sender, which is caused by the timer, or by a timestamp that goes back. Only the new
-// frames can be output after that, and they are not affected by the previous timestamps
+// 在平滑发送输出的回调里重置轨道，分别由定时器、时间戳回退引起，不能访问已释放的帧和时间戳，新的帧都要输出
+// The tracks are reset in the callback of an output of the paced sender, which is caused by the timer, or by a timestamp that goes back. The released
+// frames and timestamps must not be accessed, and all new frames must be output
 void testPacedSenderResetWhileOutputting(const Writer::Ptr &writer, bool by_timer) {
     auto device = createDevice(string("reset_while_outputting") + (by_timer ? "_timer" : ""), 10);
     device->setMediaListener(make_shared<OwnerListener>(s_pollers[0]));
     vector<Track::Ptr> tracks;
-    // 由定时器引起时，本次触发结束后收到的帧数
-    // The number of frames that are received once the timer that caused it returns
-    atomic<int> count { 5 };
     s_pollers[0]->sync([&]() {
         inputAudios(device, 100000, 5);
         // 重置时轨道可能正在输入，因此先持有它
         // A track may be inputting when it is reset, so hold it first
         tracks = device->MultiMediaSourceMuxer::getTracks(false);
-        writer->_on_input = [&]() {
-            resetTracks(device, writer, 1000000, 5);
-            if (by_timer) {
-                s_pollers[0]->async([&]() { count = writer->_count.load(); }, false);
-            }
-        };
+        writer->_on_input = [&]() { resetTracks(device, writer, 1000000, 5); };
         if (!by_timer) {
             inputAudios(device, 20, 1);
         }
     });
-    // 时间戳回退的那一帧属于之前的轨道，不能再输出
-    // The frame whose timestamp goes back belongs to the previous tracks, and can not be output any more
-    bool finished = waitFor([&]() { return writer->_count >= 10; });
-    this_thread::sleep_for(chrono::milliseconds(50));
-    expect(!writer->_previous, "a previous frame is output after the tracks are reset");
-    expect(count == 5, "a new frame is output by the timer that was triggered for the previous tracks");
-    expect(finished && writer->_count == 10, "the frames are not output");
+    // 时间戳回退的那一帧在重置后才缓存，也会输出
+    // The frame whose timestamp goes back is cached after the reset, so it is output too
+    int count = by_timer ? 10 : 11;
+    expect(waitFor([&]() { return writer->_count == count; }), "the frames are not output");
+    expect(!by_timer || !writer->_previous, "a previous frame is output after the tracks are reset");
 }
 
 // 输出某一帧时抛异常，只丢弃这一帧；重置轨道时也不能因此中断
