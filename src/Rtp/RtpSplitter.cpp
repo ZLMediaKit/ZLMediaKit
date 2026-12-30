@@ -95,7 +95,10 @@ const char *RtpSplitter::onSearchPacketTail_l(const char *data, size_t len) {
     // 这是rtp包  [AUTO-TRANSLATED:627d4881]
     // This is an rtp packet
     size_t length = (((uint8_t *) data)[0] << 8) | ((uint8_t *) data)[1];
-    if (length > 1024 * *_rtp_max_size) {
+    const size_t max_len = 1024 * *_rtp_max_size;
+    // ehome的rtp头之后多一个'\r'，交付前会移除，不计入rtp的长度
+    // Ehome has another byte '\r' after the rtp header, which is removed before the delivery and does not count as the length of the rtp
+    if (length > max_len && (!_is_ehome || length > max_len + 1)) {
         return onRtpTooLarge(data + 2 - _offset, length);
     }
     if (len < length + 2) {

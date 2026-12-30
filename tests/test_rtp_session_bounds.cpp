@@ -224,6 +224,25 @@ void testSearchTwoBytes() {
     }
 }
 
+// 长度恰好等于上限的包可以是恢复点，多一个字节就不行。4字节的rtp头可能是ehome，其长度包括'\r'
+// A packet whose length is exactly the limit may be the recovery point, but not with one more byte. The 4-byte rtp header may be ehome, whose length includes '\r'
+void testSearchMaxSize() {
+    for (size_t header : { 0, 2 }) {
+        for (size_t extra : { 0, 1 }) {
+            const size_t size = 10 * 1024 + (header ? 1 : 0) + extra;
+            vector<char> buf((header + 2 + size) * 3, 0);
+            for (int i = 0; i < 3; ++i) {
+                auto begin = (header + 2 + size) * i;
+                buf[begin] = '$';
+                writeFramedRtp(buf, begin + header, kSSRC, size, i);
+            }
+            for (uint32_t ssrc : { kSSRC, 0u }) {
+                expect(search(buf, 0, SIZE_MAX, ssrc).found == !extra, "only a packet greater than rtpMaxSize must be rejected, size=" + to_string(size));
+            }
+        }
+    }
+}
+
 // 4字节的rtp头('$' + 通道号 + 2字节长度)：恢复点必须包含'$'和通道号
 // The 4-byte rtp header ('$' + channel + 2 bytes of length): the recovery point must include '$' and the channel
 void testSearchInterleaved() {
@@ -681,15 +700,37 @@ void testMisreadLength(Framing framing) {
         vector<string> expected;
         for (uint16_t seq = 0; seq < 10; ++seq) {
             auto rtp = makeRtp(seq, false);
-            // ehome的rtp会多一个字节'\r'
-            // The ehome rtp has another byte '\r'
-            rtp.resize(seq == 5 ? 10 * 1024 - (framing == kEhomeFirst || framing == kEhomeEach) : 300, 'A');
+            rtp.resize(seq == 5 ? 10 * 1024 : 300, 'A');
             expected.emplace_back(rtp);
             session->feed(makeFrame(framing, rtp, seq == 0) + (seq ? "" : residual));
         }
         expect(session->received == expected, "framing=" + to_string(framing) + " residual=" + to_string(residual.size()) + ": all packets should be received, received: "
                    + to_string(session->received.size()));
     }
+}
+
+// 长度恰好等于rtpMaxSize的包必须收到，无论是否正在搜索；多一个字节时只丢弃这个包
+// A packet whose length is exactly rtpMaxSize must be received, whether a search is running or not; with one more byte only this packet is discarded
+void testMaxSize(Framing framing, bool searching, size_t extra) {
+    auto session = make_shared<RecoverySession>();
+    vector<string> expected { makeRtp(0, false) };
+    session->feed(makeFrame(framing, expected[0], true));
+    if (searching) {
+        session->feed(makeBadFrame(1));
+        expected.emplace_back(makeBadFrame(1).substr(2));
+    }
+    for (uint16_t seq = 2; seq < 10; ++seq) {
+        auto rtp = makeRtp(seq, false);
+        if (seq == 2) {
+            rtp.resize(10 * 1024 + extra, 'A');
+        }
+        session->feed(makeFrame(framing, rtp, false));
+        if (seq != 2 || !extra) {
+            expected.emplace_back(rtp);
+        }
+    }
+    expect(session->received == expected, "framing=" + to_string(framing) + " searching=" + to_string(searching) + " extra=" + to_string(extra)
+               + ": the packet should be received if it is not greater than rtpMaxSize, received: " + to_string(session->received.size()));
 }
 
 // 重新加载配置后，已建立的连接也使用新的rtpMaxSize
@@ -835,6 +876,7 @@ int main() {
     toolkit::NoticeCenter::Instance().addListener(&s_tag, Broadcast::kBroadcastMediaPublish, [](BroadcastMediaPublishArgs) {});
     try {
         testSearchTwoBytes();
+        testSearchMaxSize();
         testSearchInterleaved();
         testRecoverAfterShortDiscard();
         testReloadMaxSize();
@@ -854,6 +896,11 @@ int main() {
             }
             testTooLargeContent(framing);
             testMisreadLength(framing);
+            for (bool searching : { false, true }) {
+                for (size_t extra : { 0, 1 }) {
+                    testMaxSize(framing, searching, extra);
+                }
+            }
             for (bool searching : { false, true }) {
                 for (bool at_once : { false, true }) {
                     testDamagedLength(framing, searching, at_once);

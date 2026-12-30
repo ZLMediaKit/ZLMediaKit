@@ -199,12 +199,15 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
             if (interleaved && (pos < kInterleavedSize || data[pos - kInterleavedSize] != '$')) {
                 break;
             }
+            // 4字节的rtp头可能是ehome，它的rtp头之后多一个'\r'，不计入rtp的长度
+            // The 4-byte rtp header may be ehome, which has another byte '\r' after the rtp header, it does not count as the length of the rtp
+            const size_t max_len = 1024 * rtpMaxSize + (interleaved ? 1 : 0);
             auto cur = pos;
             int following = 0;
             bool same_ssrc = false;
             for (; following < kFollowingCount; ++following) {
                 size_t rtp_len = (uint8_t)data[cur] << 8 | (uint8_t)data[cur + 1];
-                if (rtp_len > 1024 * rtpMaxSize) {
+                if (rtp_len > max_len) {
                     // 首个rtp之后的超长包如果ssrc也相同(循环后检查)，就是流中真实的包，读到它的长度时会重新搜索，因此不必再检查其后的包，否则会连首个rtp一起丢弃
                     // If a packet that is too large follows the first rtp and has the same ssrc (checked after the loop), it is a real packet of the stream,
                     // and the search starts again when its length is read, so the packets after it are not checked, otherwise the first rtp would be discarded
