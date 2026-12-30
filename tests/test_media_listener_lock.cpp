@@ -145,10 +145,6 @@ void testReplaceListener() {
     atomic<int> released { 0 };
     auto on_release = [&](EventPoller *) { ++released; };
     vector<EventPoller::Ptr> pollers { EventPoller::Ptr(s_pollers[0].get(), on_release), EventPoller::Ptr(s_pollers[1].get(), on_release) };
-    // 归属线程改变时会打印日志
-    // It is logged when the owner thread is changed
-    Logger::Instance().setLevel(LError);
-    onceToken token(nullptr, []() { Logger::Instance().setLevel(LTrace); });
 
     auto device = createDevice("replace_listener");
     auto src = make_shared<RtmpMediaSource>(MediaTuple(DEFAULT_VHOST, "live", "replace_listener"));
@@ -400,11 +396,88 @@ void testPacedSenderPendingFrame(const Writer::Ptr &writer) {
     expect(writer->_poller == s_pollers[1].get(), "the frame is output in the previous owner thread");
 }
 
+// 平滑发送在之前的归属线程输出期间，其他线程查询并变更了归属线程，新的归属线程设置监听者后就会使用复用器，因此必须等待输出结束才返回
+// While the paced sender outputs in the previous owner thread, another thread queries the owner thread and changes it. The new owner thread uses the
+// muxer after setting the listener, so it must not return until the output has finished
+void testPacedSenderOutputting(const Writer::Ptr &writer) {
+    auto device = createDevice("paced_sender_outputting", 10);
+    auto first = make_shared<OwnerListener>(s_pollers[0]);
+    auto second = make_shared<OwnerListener>(s_pollers[1]);
+    device->setMediaListener(first);
+    writer->input(device);
+
+    thread unchanged_query, query;
+    atomic<bool> queried { false }, returned { false };
+    bool blocked = true, changed = false, returned_early = true;
+    writer->_on_input = [&]() {
+        // 归属线程没有变更时，其他线程查询不需要等待输出结束
+        // The other threads do not need to wait for the output if the owner thread is not changed
+        unchanged_query = thread([&]() {
+            device->getOwnerPoller(MediaSource::NullMediaSource());
+            queried = true;
+        });
+        blocked = !waitFor([&]() { return queried.load(); });
+
+        device->setDelegate(second);
+        query = thread([&]() { device->getOwnerPoller(MediaSource::NullMediaSource()); });
+        changed = waitFor([&]() { return device->lastOwnerPoller() == s_pollers[1]; });
+        s_pollers[1]->async([&]() {
+            device->setMediaListener(second);
+            returned = true;
+        });
+        this_thread::sleep_for(chrono::milliseconds(100));
+        returned_early = returned;
+    };
+    auto poller = writer->input(device);
+    unchanged_query.join();
+    query.join();
+    expect(waitFor([&]() { return returned.load(); }), "setting the listener does not return");
+    expect(poller == s_pollers[0].get() && changed, "the owner thread is not changed");
+    expect(!blocked, "the query is blocked by the output");
+    expect(!returned_early, "setting the listener returns before the output in the previous owner thread has finished");
+}
+
+// 之前的归属线程的定时器已触发，正在等待其他线程输出结束，此时在输出的回调里设置监听者，之后不能再在之前的归属线程输出
+// The timer in the previous owner thread has been triggered and is waiting for the output in another thread to finish. If the listener is set in the
+// callback of this output, nothing can be output in the previous owner thread any more
+void testPacedSenderWaitingTimer(const Writer::Ptr &writer) {
+    auto device = createDevice("paced_sender_waiting_timer", 10);
+    auto first = make_shared<OwnerListener>(s_pollers[0]);
+    auto second = make_shared<OwnerListener>(s_pollers[1]);
+    device->setMediaListener(first);
+    writer->input(device);
+
+    // 时间戳回退时，立即在当前线程输出已缓存的帧，之后的帧由定时器输出
+    // If the timestamp goes back, the cached frame is output in the current thread at once, and the next one is output by the timer
+    device->MultiMediaSourceMuxer::inputFrame(createAudio(100000));
+    writer->_on_input = [&]() {
+        this_thread::sleep_for(chrono::milliseconds(100));
+        device->setMediaListener(second);
+    };
+    device->MultiMediaSourceMuxer::inputFrame(createAudio(40));
+    expect(waitFor([&]() { return writer->_count == 3; }), "the frame is not output");
+    expect(writer->_poller == s_pollers[1].get(), "the frame is output in the previous owner thread");
+}
+
+// 归属线程频繁查询自己时，不能反复重置定时器，否则一直不会输出
+// If the owner thread queries itself frequently, the timer must not be reset each time, otherwise nothing is output
+void testPacedSenderQueriedByOwner(const Writer::Ptr &writer) {
+    auto device = createDevice("paced_sender_queried_by_owner", 100);
+    auto listener = make_shared<OwnerListener>(s_pollers[0]);
+    device->setMediaListener(listener);
+    auto timer = make_shared<Timer>(0.01f, [&]() {
+        device->getOwnerPoller(MediaSource::NullMediaSource());
+        return true;
+    }, s_pollers[0]);
+    // 在归属线程取消定时器，这样返回后不会再执行
+    // The timer is cancelled in the owner thread, so that it is not executed any more after returning
+    onceToken token(nullptr, [&]() { s_pollers[0]->sync([&]() { timer = nullptr; }); });
+    writer->input(device);
+}
+
 // 轨道重新就绪时会重建平滑发送，同时另一个线程替换监听者并重置它的定时器
 // The paced sender is created again when the tracks become ready again, while another thread replaces the listener and resets its timer
 void testPacedSenderCreatedAgain() {
-    Logger::Instance().setLevel(LError);
-    onceToken token(nullptr, []() { Logger::Instance().setLevel(LTrace); });
     // 间隔足够长，用例期间不会输出；不开启协议，以便更频繁地重建
     // The interval is long enough, so nothing is output during the case; no protocol is enabled, so that it is created more frequently
     auto device = createDevice("created_again", 100000, false);
@@ -468,7 +541,9 @@ void testDeviceOwnerPoller(const Writer::Ptr &writer) {
 } // namespace
 
 int main() {
-    Logger::Instance().add(make_shared<ConsoleChannel>());
+    // 归属线程改变时会打印日志，用例会频繁改变它
+    // It is logged when the owner thread is changed, and the cases change it frequently
+    Logger::Instance().add(make_shared<ConsoleChannel>("ConsoleChannel", LError));
     Logger::Instance().setWriter(make_shared<AsyncLogWriter>());
     EventPollerPool::setPoolSize(3);
     EventPollerPool::Instance().for_each([](const TaskExecutor::Ptr &executor) { s_pollers.emplace_back(static_pointer_cast<EventPoller>(executor)); });
@@ -496,7 +571,13 @@ int main() {
     runWithWriter("paced sender timer", testPacedSenderTimer);
     runWithWriter("paced sender first frame", testPacedSenderFirstFrame);
     runWithWriter("paced sender pending frame", testPacedSenderPendingFrame);
+    runWithWriter("paced sender outputting", testPacedSenderOutputting);
+    runWithWriter("paced sender waiting timer", testPacedSenderWaitingTimer);
+    runWithWriter("paced sender queried by owner", testPacedSenderQueriedByOwner);
     run("paced sender created again", testPacedSenderCreatedAgain);
     runWithWriter("device owner poller", testDeviceOwnerPoller);
+    // 析构时会打印日志，因此不能晚于日志单例
+    // They are logged when they are destroyed, so this must not be later than the logger
+    s_pollers.clear();
     return failed;
 }
