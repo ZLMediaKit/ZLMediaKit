@@ -382,6 +382,13 @@ void RtpSender::flush() {
             _interface->flush();
         } catch (const std::length_error &ex) {
             WarnL << "Skipping oversized buffered RTP frame: " << ex.what();
+        } catch (...) {
+            // 已生成的包不能留到下一帧
+            // The packets created before the exception must not be kept until the next frame
+            if (_pending_rtp) {
+                sendPendingRtp();
+            }
+            throw;
         }
         if (_pending_rtp) {
             sendPendingRtp();
@@ -405,6 +412,13 @@ bool RtpSender::inputFrame(const Frame::Ptr &frame) {
         ret = _interface->inputFrame(frame);
     } catch (const std::length_error &ex) {
         WarnL << "Skipping oversized RTP frame: " << ex.what();
+    } catch (...) {
+        // 同flush()
+        // The same as in flush()
+        if (_pending_rtp) {
+            sendPendingRtp();
+        }
+        throw;
     }
     if (_pending_rtp) {
         sendPendingRtp();
