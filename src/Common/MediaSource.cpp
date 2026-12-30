@@ -94,17 +94,21 @@ MediaSource::~MediaSource() {
     }
 }
 
+// 没有复用器时返回空
+// Returns nullptr if there is no muxer
+static MultiMediaSourceMuxer::Ptr findMuxer(const MediaSource &src) {
+    try {
+        return src.getMuxer();
+    } catch (std::exception &) {
+        return nullptr;
+    }
+}
+
 // 媒体源关流后可能还没有释放，不能再注册或被接管
 // The source may not be released yet after being closed; it can not be registered or taken over again
 static bool isClosed(const MediaSource &src) {
-    try {
-        auto muxer = src.getMuxer();
-        return muxer && muxer->isClosed();
-    } catch (std::exception &) {
-        // 没有复用器
-        // There is no muxer
-        return false;
-    }
+    auto muxer = findMuxer(src);
+    return muxer && muxer->isClosed();
 }
 
 std::shared_ptr<void> MediaSource::getOwnership() {
@@ -593,11 +597,14 @@ void MediaSource::regist() {
     // 查到的可能是同名的另一个源，解锁后才释放，原因与unregist相同
     // Another source with the same name may be found. It is released after unlocking, for the same reason as in unregist
     MediaSource::Ptr src;
+    // 查询复用器会调用监听者，因此不能持锁
+    // The listener is called to get the muxer, so do not hold the lock
+    auto muxer = findMuxer(*this);
     {
         // 减小互斥锁临界区  [AUTO-TRANSLATED:1309d309]
         // Reduce mutex lock critical area
         lock_guard<recursive_mutex> lock(s_media_source_mtx);
-        if (_forbid_regist || isClosed(*this)) {
+        if (_forbid_regist || (muxer && muxer->isClosed())) {
             // 归属线程收到关流通知前，可能还在写入数据
             // The owner thread may still be writing data before it is told to close the stream
             return;

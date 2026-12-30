@@ -1162,6 +1162,31 @@ void testDestroySameName(bool regist) {
     expect(!locked, "the source is destroyed while the table is locked");
 }
 
+// 注册时会通过监听者查询复用器，监听者可能执行任何操作，此时其他线程必须能查找媒体源
+// The muxer is got from the listener when registering. The listener may do anything, so other threads must be able to find sources at that time
+void testRegistQuery() {
+    struct Source : public MediaSource {
+        Source(const MediaTuple &tuple) : MediaSource(RTMP_SCHEMA, tuple) {}
+        int readerCount() override { return 0; }
+        using MediaSource::regist;
+    };
+    struct Listener : public MediaSourceEvent {
+        shared_ptr<MultiMediaSourceMuxer> getMuxer(MediaSource &sender) const override {
+            _finds.emplace_back(async(launch::async, []() { MediaSource::find(RTMP_SCHEMA, DEFAULT_VHOST, "regist_query", string("none")); }));
+            _locked = _locked || _finds.back().wait_for(chrono::seconds(20)) != future_status::ready;
+            return MediaSourceEvent::getMuxer(sender);
+        }
+        mutable vector<future<void>> _finds;
+        mutable bool _locked = false;
+    };
+    auto listener = make_shared<Listener>();
+    auto src = make_shared<Source>(MediaTuple(DEFAULT_VHOST, "regist_query", "stream"));
+    src->setListener(listener);
+    src->regist();
+    expect(!listener->_finds.empty() && !listener->_locked, "the listener is called while the table is locked");
+    expect(MediaSource::find(RTMP_SCHEMA, DEFAULT_VHOST, "regist_query", string("stream")) == src, "a source without a muxer is not registered");
+}
+
 void startServer() {
     NoticeCenter::Instance().addListener(&s_retain_ms, Broadcast::kBroadcastMediaPublish, [](BroadcastMediaPublishArgs) {
         ProtocolOption option;
@@ -1236,6 +1261,7 @@ int main() {
     };
     run("destroy sources with the same name", []() { testDestroySameName(false); });
     run("register sources with the same name", []() { testDestroySameName(true); });
+    run("query the muxer when registering", testRegistQuery);
     for (string schema : { RTMP_SCHEMA, RTSP_SCHEMA }) {
         run(schema + " close retained", [&]() { testCloseRetained(schema); });
         run(schema + " continue and close", [&]() { testContinue(schema, false); });
