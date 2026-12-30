@@ -265,6 +265,30 @@ int main() {
         check(client->wait(cseq), "url=" + url + "/video;seq=1;rtptime=93600,url=" + url + "/audio;seq=1;rtptime=8320", "npt=0.00-");
     });
 
+    // 等待下一个rtp期间收到的请求也在异步等待，回复PLAY不能影响其CSeq
+    // The request received while waiting for the next rtp packet is also waiting asynchronously, and its CSeq should not be affected by the
+    // reply to PLAY
+    run("cseq_async", [&](const string &url) {
+        Source src(poller, "cseq_async", "");
+        src.write(1000, true);
+        string session;
+        auto client = setup(poller, server->getPort(), url, { "video", "audio" }, session);
+        auto cseq = play(*client, url, session, src);
+        atomic<bool> waiting { false };
+        function<void(const string &)> on_realm;
+        NoticeCenter::Instance().addListener(&src, Broadcast::kBroadcastOnGetRtspRealm, [&](BroadcastOnGetRtspRealmArgs) {
+            on_realm = invoker;
+            waiting = true;
+        });
+        onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(&src); });
+        auto cseq2 = client->send("DESCRIBE", url);
+        expect(waitFor([&]() { return waiting.load(); }), "no realm event");
+        src.write(1040, false);
+        check(client->wait(cseq), "url=" + url + "/video;seq=1;rtptime=93600,url=" + url + "/audio;seq=1;rtptime=8320", "npt=0.00-");
+        on_realm("");
+        expect(field(client->wait(cseq2), "Content-Type") == "application/sdp", "unexpected response of DESCRIBE");
+    });
+
     run("vod", [&](const string &url) {
         auto src = make_shared<Source>(poller, "vod", "a=range:npt=0-10\r\n");
         poller->sync([&]() { src->setListener(src); });

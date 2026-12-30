@@ -911,7 +911,10 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         InfoP(this) << "only play selected track: " << getTrackString(_target_play_track);
     }
     size_t rtp_cout = 0;
-    auto cseq = _cseq;
+    // 回复PLAY前可能收到其他请求，所以现在就确定CSeq；不能在回复时改写_cseq，其他请求可能还没有回复
+    // Other requests may be received before PLAY is replied, so set CSeq now; _cseq can not be changed when replying, because other requests
+    // may not be replied yet
+    res_header.emplace("CSeq", StrPrinter << _cseq);
     std::vector<RtspMediaSource::RingDataType> send_rtp_cache;
     _on_send_rtp = [=](const RtspMediaSource::RingDataType &pack, bool is_key) mutable {
         if (!use_gop) {
@@ -970,7 +973,6 @@ void RtspSession::handleReq_Play(const Parser &parser) {
             // 直播
             res_header.emplace("Range", "npt=0.00-");
         }
-        _cseq = cseq;
         sendRtspResponse("200 OK", res_header);
         for (auto &cache : send_rtp_cache) {
             sendRtpPacket(cache);
