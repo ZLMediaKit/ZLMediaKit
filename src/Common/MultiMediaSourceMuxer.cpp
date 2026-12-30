@@ -706,7 +706,8 @@ MultiMediaSourceMuxer::RingType::RingReader::Ptr MultiMediaSourceMuxer::getFrame
 EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
     while (true) {
         std::shared_ptr<MediaSourceEvent> listener;
-        EventPoller::Ptr last;
+        EventPoller::Ptr poller;
+        EventPoller *last;
         std::shared_ptr<FramePacedSender> paced_sender;
         {
             std::lock_guard<std::mutex> lck(_mtx_listener);
@@ -716,10 +717,12 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
                 // not asked any more
                 listener = _listener.lock();
             }
-            last = _poller;
+            if (!listener) {
+                poller = _poller;
+            }
+            last = _poller.get();
             paced_sender = _paced_sender;
         }
-        EventPoller::Ptr poller;
         if (listener) {
             try {
                 poller = listener->getOwnerPoller(sender);
@@ -732,17 +735,21 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
                 // not executed again
                 WarnL << "Exception occurred: " << ex.what();
             }
+            if (!poller) {
+                // 监听者没有归属线程，使用之前的
+                // The listener has no owner thread, so use the previous one
+                poller = lastOwnerPoller();
+                last = poller.get();
+            }
         }
-        if (!poller || poller == last) {
-            // 归属线程没有变更；没有监听者，或者它没有归属线程时，也使用之前的
-            // The owner thread is not changed. The previous one is also used if there is no listener, or if it has no owner thread
-            if (paced_sender && last->isCurrentThread()) {
+        if (poller.get() == last) {
+            if (paced_sender && poller->isCurrentThread()) {
                 // 可能刚被其他线程变更为当前线程，返回后即可使用复用器，因此先等待之前的线程输出结束
                 // Another thread may have just changed it to the current thread, which can use the muxer after this returns, so wait for the
                 // output in the previous thread to finish first
                 paced_sender->waitOutput();
             }
-            return last;
+            return poller;
         }
         EventPoller::Ptr old;
         {
@@ -773,17 +780,25 @@ EventPoller::Ptr MultiMediaSourceMuxer::lastOwnerPoller() const {
 }
 
 void MultiMediaSourceMuxer::unregistSources() {
-    // enableVhost关闭时，媒体源的vhost可能与复用器的不同
-    // The vhost of the sources may be different from the one of the muxer if enableVhost is off
-    MediaSource::for_each_media([this](const MediaSource::Ptr &media) {
+    auto unregist = [this](const MediaSource::Ptr &src, const MediaSource::Ptr &skip) {
         try {
-            if (media->getMuxer().get() == this) {
-                media->unregist();
+            if (src && src != skip && src->getMuxer().get() == this) {
+                src->unregist();
             }
         } catch (std::exception &ex) {
             WarnL << "Exception occurred: " << ex.what();
         }
-    }, "", "", _tuple.app, _tuple.stream);
+    };
+    // 推流端的源最后注销。它还注册着时，新的推流端因为已关流而被拒绝；否则会创建新的流，但其他协议的名字还被占用
+    // The source of the publisher is the last one. While it is still registered, a new publisher is refused because the stream is closed. Otherwise a new
+    // stream would be created while the names of the other protocols are still in use
+    auto origin = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
+    for (auto schema : { RTMP_SCHEMA, RTSP_SCHEMA, FMP4_SCHEMA, TS_SCHEMA, HLS_SCHEMA, HLS_FMP4_SCHEMA }) {
+        // enableVhost关闭时，媒体源的vhost可能与复用器的不同
+        // The vhost of the sources may be different from the one of the muxer if enableVhost is off
+        MediaSource::for_each_media([&](const MediaSource::Ptr &src) { unregist(src, origin); }, schema, "", _tuple.app, _tuple.stream);
+    }
+    unregist(origin, nullptr);
 }
 
 template <typename T>
@@ -794,7 +809,9 @@ static void forbidRegist(const std::shared_ptr<T> &muxer) {
 }
 
 bool MultiMediaSourceMuxer::close(MediaSource &sender) {
-    auto src = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
+    // 推流端被通知断开后可能立即释放它的源，因此在此持有，确保最后才注销
+    // The publisher may release its source as soon as it is told to disconnect, so hold it here to make sure that it is unregistered last
+    auto src = _track_listener.lock();
     EventPoller::Ptr poller;
     std::weak_ptr<MediaSourceEvent> listener;
     std::shared_ptr<FramePacedSender> paced_sender;
@@ -826,16 +843,6 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
         paced_sender = _paced_sender;
         retained = _retained.lock();
         break;
-    }
-    if (src) {
-        // 必须在推流端断开(释放所有权)之前注销，否则重新推流会继续使用这个源，只剩推流自身的协议
-        // Unregister it before the publisher is disconnected, which releases the ownership; otherwise the next publisher uses this source
-        // again, and only the protocol of the publisher is left
-        try {
-            src->unregist();
-        } catch (std::exception &ex) {
-            WarnL << "Exception occurred: " << ex.what();
-        }
     }
 
     // 监听者和以下对象都在归属线程使用，必须在归属线程关闭和清空；当前线程可能不是归属线程，例如刚被另一个线程的推流端接管
@@ -870,6 +877,10 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
             // It is marked as closed and this is not executed again, so the objects are still cleared if the listener throws an exception
             WarnL << "Exception occurred: " << ex.what();
         }
+        // 必须在析构之前注销：不再被引用后，其他线程查找媒体源时可能先把它移出表，析构时就不会再触发注销事件
+        // Unregister them before they are destroyed: once a source is not referenced any more, another thread that searches for sources may remove it from
+        // the table first, and the unregistration event is not triggered any more when it is destroyed
+        strong_self->unregistSources();
         // 以下协议在析构时会写入缓存的数据，如果尚未注册则会在那时注册，可能与返回后创建的同名流冲突；fmp4在写入数据前就已注册
         // The following protocols write their cached data when they are destroyed. If they are not registered yet, they would be registered at
         // that time, which may conflict with a stream with the same name that is created after returning. fmp4 is registered before writing any

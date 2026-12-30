@@ -452,34 +452,73 @@ void testContinue(const string &schema, bool drop) {
     waitFor([&]() { return events.equal(stream, 2, 1); }, "unexpected events after publishing again");
 }
 
-// 在线关流，推流端已断开但关流尚未完成时，在另一个线程重新推流
-// Publish again in another thread when the publisher has been disconnected by closing the stream, but the closing is not finished yet
-void testCloseAndPublish(const string &schema) {
-    auto stream = "close_publish_" + schema;
+// 关流过程中，在注销事件里再次关流
+// The stream is closed again in the unregistration event while it is being closed
+enum class CloseAgain { kNo, kSameThread, kOtherThread };
+
+// 关流过程中，在每个注销事件里重新推流。推流端的源最后注销，在此之前新的推流端被拒绝，不会先接受后断开，也不会接管正在关闭的源；之后则是完整的新流
+// Publish again in each unregistration event while the stream is being closed. The source of the publisher is unregistered last. A new publisher is refused
+// before that, instead of being accepted and then disconnected, or taking over the source that is being closed. After that, it is a complete new stream
+void testPublishWhenClosing(const string &schema, bool owner_thread, CloseAgain again) {
+    auto stream = "publish_when_closing_" + schema + to_string(owner_thread) + to_string((int)again);
     Publisher first(schema, stream, 1);
-    Publisher second;
-    bool started = false;
+    auto src = findSource(schema, stream);
+    Publisher others[4];
+    vector<string> order;
+    size_t left = 0, refused = 0;
+    bool alive = true, closed_again = again == CloseAgain::kNo;
+    atomic<bool> finished { false };
+    atomic<int> unexpected { 0 };
     int tag;
     NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
-        if (bRegist || sender.getMediaTuple().stream != stream || started) {
+        if (bRegist || sender.getMediaTuple().stream != stream) {
             return;
         }
-        if (sender.getSchema() == schema) {
-            // 用户回调抛异常不影响关流
-            // The closing is not affected by the exception of the user callback
-            throw runtime_error("test exception");
+        if (finished) {
+            ++unexpected;
+            return;
         }
-        if (sender.getSchema() == TS_SCHEMA) {
-            // TS最后注销，不会与新的推流端冲突
-            // TS is unregistered at last, so there is no conflict with the new publisher
-            started = true;
-            second.publish(schema, stream);
-            waitFor([&]() { return second.replied(); }, "no reply of publishing again");
+        order.emplace_back(sender.getSchema());
+        finished = order.size() == schemas().size();
+        left = sourceCount(stream);
+        try {
+            sender.shared_from_this();
+        } catch (bad_weak_ptr &) {
+            alive = false;
         }
+        auto &publisher = others[order.size() - 1];
+        publisher.publish(schema, stream);
+        waitFor([&]() { return publisher.replied(); }, "no reply of publishing again");
+        refused += publisher.refused() ? 1 : 0;
+        if (order.size() == 1 && again == CloseAgain::kSameThread) {
+            closed_again = src->close(true) && finished;
+        } else if (order.size() == 1 && again == CloseAgain::kOtherThread) {
+            closed_again = async(launch::async, [&]() { return src->close(true); }).get() && finished;
+        }
+        // 用户回调抛异常不影响关流
+        // The closing is not affected by the exception of the user callback
+        throw runtime_error("test exception");
     });
     onceToken token(nullptr, [&]() { delListener(&tag); });
-    expect(closeStream(schema, stream) && started, "close failed");
+    bool closed = false;
+    auto close = [&]() { closed = src->close(true); };
+    if (owner_thread) {
+        s_other_poller->sync(close);
+    } else {
+        close();
+    }
+    expect(closed && closed_again, "close failed");
+    vector<string> expected { RTMP_SCHEMA, RTSP_SCHEMA, FMP4_SCHEMA, TS_SCHEMA };
+    expected.erase(find(expected.begin(), expected.end(), schema));
+    expected.emplace_back(schema);
+    expect(order == expected && left == 0, "unexpected order of the unregistration events");
+    // 注销时已不再被引用的源，可能被其他线程先移出表而漏发事件
+    // If a source is not referenced any more when it is unregistered, another thread may remove it from the table first, and the event is lost
+    expect(alive, "a source is destroyed before it is unregistered");
+    expect(refused == 3 && !others[3].refused(), "a new publisher is accepted while the stream is still being closed");
+    waitFor([&]() { return first.closed(); }, "the publisher is not disconnected");
     waitFor([&]() { return sourceCount(stream) == schemas().size(); }, "not all protocols are registered after publishing again");
+    expect(!others[3].closed() && !unexpected, "the new stream is interrupted");
 }
 
 // 新的推流端接管时只替换复用器的监听者，不能访问各协议的输出，因为之前的归属线程可能正在关流并清空它们
@@ -582,18 +621,16 @@ void testCloseWhenTakingOver(const string &schema) {
     Publisher second(schema, stream);
 }
 
-// 推流端收到断开通知时就可能重新推流，因此通知之前必须已经标记关流并注销，否则它会接管这个正在关闭的源
-// The publisher may publish again as soon as it is told to disconnect, so the stream must be marked as closed and unregistered before that,
-// otherwise the publisher takes over the source that is being closed
+// 推流端收到断开通知时就可能重新推流，因此通知之前必须已经标记关流，否则它会接管这个正在关闭的源
+// The publisher may publish again as soon as it is told to disconnect, so the stream must be marked as closed before that, otherwise the publisher takes
+// over the source that is being closed
 void testCloseBeforeTelling(const string &schema) {
     struct CloseListener : public MediaSourceEventInterceptor {
         bool close(MediaSource &sender) override {
-            _told = true;
             _closed = sender.getMuxer()->isClosed();
             return MediaSourceEventInterceptor::close(sender);
         }
 
-        bool _told = false;
         bool _closed = false;
     };
     auto stream = "close_before_telling_" + schema;
@@ -602,19 +639,11 @@ void testCloseBeforeTelling(const string &schema) {
     auto muxer = src->getMuxer();
     auto listener = make_shared<CloseListener>();
     listener->setDelegate(muxer->getDelegate());
-    bool registered = true;
-    NoticeCenter::Instance().addListener(listener.get(), Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
-        if (!bRegist && &sender == src.get()) {
-            registered = listener->_told;
-        }
-    });
-    onceToken token(nullptr, [&]() { delListener(listener.get()); });
     s_poller->sync([&]() {
         muxer->setDelegate(listener);
         src->close(true);
     });
-    expect(listener->_told && listener->_closed, "the publisher is told to disconnect before the stream is marked as closed");
-    expect(!registered, "the publisher is told to disconnect before the stream is unregistered");
+    expect(listener->_closed, "the publisher is told to disconnect before the stream is marked as closed");
     waitFor([&]() { return first.closed(); }, "the publisher is not disconnected");
 }
 
@@ -880,6 +909,32 @@ void testRtcContinue() {
     src = nullptr;
     expect(closeStream(RTSP_SCHEMA, stream), "close failed");
     waitFor([&]() { return events.equal(stream, 1, 1) && viewer.detached(); }, "the stream is still kept after being closed");
+}
+
+// WebRTC推流端被通知断开时会立即释放它的源，这个源仍必须最后注销
+// A WebRTC publisher releases its source as soon as it is told to disconnect. This source must still be unregistered last
+void testRtcClose() {
+    string stream = "rtc_close";
+    s_retain_ms = 0;
+    onceToken token(nullptr, []() { s_retain_ms = kLongRetainMS; });
+    Publisher first(RTSP_SCHEMA, stream);
+    // 不使用断连续推的保留，否则关流时它也会持有
+    // It is not kept for being published again, otherwise it is also held by that when closing
+    auto src = findSource(RTSP_SCHEMA, stream);
+    first.disconnect();
+    waitFor([&]() { return src->getOwnership() != nullptr; }, "the publisher is not disconnected");
+    expect(!publishRtc(stream).empty(), "it can not continue publishing");
+    src = nullptr;
+    vector<string> order;
+    int tag;
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (!bRegist && sender.getMediaTuple().stream == stream) {
+            order.emplace_back(sender.getSchema());
+        }
+    });
+    onceToken token2(nullptr, [&]() { delListener(&tag); });
+    expect(closeStream(TS_SCHEMA, stream), "close failed");
+    expect(order.size() == schemas().size() && order.back() == RTSP_SCHEMA, "the source of the publisher is not unregistered last");
 }
 
 // 与testCloseBeforeListening相同，新的推流端是WebRTC；无论是否回复拒绝，它都必须立即释放
@@ -1902,7 +1957,11 @@ int main() {
         run(schema + " close retained", [&]() { testCloseRetained(schema); });
         run(schema + " continue and close", [&]() { testContinue(schema, false); });
         run(schema + " continue, disconnect and close", [&]() { testContinue(schema, true); });
-        run(schema + " close and publish", [&]() { testCloseAndPublish(schema); });
+        for (auto again : { CloseAgain::kNo, CloseAgain::kSameThread, CloseAgain::kOtherThread }) {
+            auto suffix = again == CloseAgain::kNo ? "" : again == CloseAgain::kSameThread ? " and close again" : " and close again in another thread";
+            run(schema + " publish when closing" + suffix, [&]() { testPublishWhenClosing(schema, true, again); });
+            run(schema + " publish when closing from other thread" + suffix, [&]() { testPublishWhenClosing(schema, false, again); });
+        }
         run(schema + " listener when taking over", [&]() { testTakeOverListener(schema); });
         run(schema + " paced sender when taking over", [&]() { testTakeOverPacedSender(schema); });
         run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });
@@ -1928,6 +1987,7 @@ int main() {
     s_async_reply = false;
 #ifdef ENABLE_WEBRTC
     run("rtc continue", testRtcContinue);
+    run("rtc close", testRtcClose);
     run("rtc close before listening", []() { testRtcCloseBeforeListening(CloseTime::kBeforeListening); });
     run("rtc close before listening and clear later", []() { testRtcCloseBeforeListening(CloseTime::kClearLater); });
     run("rtc close before checking", []() { testRtcCloseBeforeListening(CloseTime::kBeforeCheck); });
