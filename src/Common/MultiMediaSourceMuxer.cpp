@@ -788,10 +788,12 @@ EventPoller::Ptr MultiMediaSourceMuxer::lastOwnerPoller() const {
 std::vector<MediaSource::Ptr> MultiMediaSourceMuxer::getSources() const {
     std::vector<MediaSource::Ptr> ret, last;
     auto origin = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
-    for (auto schema : { RTMP_SCHEMA, RTSP_SCHEMA, FMP4_SCHEMA, TS_SCHEMA, HLS_SCHEMA, HLS_FMP4_SCHEMA }) {
-        // 推流协议最后注销。它还注册着时，新的推流端因为已关流而被拒绝；否则会创建新的流，但其他协议的名字还被占用
-        // The protocol of the publisher is unregistered last. While it is still registered, a new publisher is refused because the stream is closed.
-        // Otherwise a new stream would be created while the names of the other protocols are still in use
+    // 推流端只检查自己协议的名字，因此可以推流的协议最后才注销，以免新的推流端被接受后，因为其他协议的名字还被占用而注册失败
+    // A publisher only checks the name of its own protocol, so the protocols that can be published with are unregistered last. Otherwise a new publisher
+    // would be accepted, and then fail to register because the names of the other protocols are still in use
+    for (auto schema : { FMP4_SCHEMA, TS_SCHEMA, HLS_SCHEMA, HLS_FMP4_SCHEMA, RTMP_SCHEMA, RTSP_SCHEMA }) {
+        // 目前推流所用的协议是最后一个，因为重新推流时最常用同一协议
+        // The protocol of the current publisher is the last one, because the stream is usually published again with the same protocol
         auto &list = origin && origin->getSchema() == schema ? last : ret;
         // 直接代理的源不经过本对象，仍使用替换前的名字
         // The source that is proxied directly does not pass through this object, so it still uses the name before being replaced

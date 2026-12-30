@@ -510,16 +510,17 @@ void testContinue(const string &schema, bool drop) {
 enum class CloseAgain { kNo, kSameThread, kOtherThread };
 
 // 关流过程中，在每个注销事件里重新推流。推流协议最后注销，在此之前新的推流端被拒绝，不会先接受后断开，也不会接管正在关闭的源；之后则是完整的新流
+// 不能推流的协议先注销，在此期间换另一个协议推流也同样被拒绝
 // Publish again in each unregistration event while the stream is being closed. The protocol of the publisher is unregistered last. A new publisher is
 // refused before that, instead of being accepted and then disconnected, or taking over the source that is being closed. After that, it is a complete new
-// stream
+// stream. The protocols that can not be published with are unregistered first, and publishing with another protocol is also refused during this time
 void testPublishWhenClosing(const string &schema, bool owner_thread, CloseAgain again, bool direct_proxy = true) {
     auto stream = "publish_when_closing_" + schema + to_string(owner_thread) + to_string((int)again) + to_string(direct_proxy);
     setDirectProxy(direct_proxy);
     onceToken token2(nullptr, []() { setDirectProxy(true); });
     Publisher first(schema, stream, 1);
     auto src = findSource(schema, stream);
-    Publisher others[4];
+    Publisher others[4], another;
     vector<string> order;
     size_t left = 0, refused = 0;
     bool alive = true, closed_again = again == CloseAgain::kNo;
@@ -546,6 +547,10 @@ void testPublishWhenClosing(const string &schema, bool owner_thread, CloseAgain 
         publisher.publish(schema, stream);
         waitFor([&]() { return publisher.replied(); }, "no reply of publishing again");
         refused += publisher.refused() ? 1 : 0;
+        if (order.size() == 2) {
+            another.publish(schema == RTMP_SCHEMA ? RTSP_SCHEMA : RTMP_SCHEMA, stream);
+            waitFor([&]() { return another.replied(); }, "no reply of publishing with another protocol");
+        }
         if (order.size() == 1 && again == CloseAgain::kSameThread) {
             closed_again = src->close(true) && finished;
         } else if (order.size() == 1 && again == CloseAgain::kOtherThread) {
@@ -564,7 +569,7 @@ void testPublishWhenClosing(const string &schema, bool owner_thread, CloseAgain 
         close();
     }
     expect(closed && closed_again, "close failed");
-    vector<string> expected { RTMP_SCHEMA, RTSP_SCHEMA, FMP4_SCHEMA, TS_SCHEMA };
+    vector<string> expected { FMP4_SCHEMA, TS_SCHEMA, RTMP_SCHEMA, RTSP_SCHEMA };
     expected.erase(find(expected.begin(), expected.end(), schema));
     expected.emplace_back(schema);
     expect(order == expected && left == 0, "unexpected order of the unregistration events");
@@ -572,6 +577,7 @@ void testPublishWhenClosing(const string &schema, bool owner_thread, CloseAgain 
     // If a source is not referenced any more when it is unregistered, the event is lost in case a new stream with the same name is registered at that moment
     expect(alive, "a source is destroyed before it is unregistered");
     expect(refused == 3 && !others[3].refused(), "a new publisher is accepted while the stream is still being closed");
+    expect(another.refused(), "a new publisher of another protocol is accepted while the stream is still being closed");
     waitFor([&]() { return first.closed(); }, "the publisher is not disconnected");
     waitFor([&]() { return sourceCount(stream) == schemas().size(); }, "not all protocols are registered after publishing again");
     expect(!others[3].closed() && !unexpected, "the new stream is interrupted");
@@ -1285,7 +1291,7 @@ void testCloseReleasedOrigin() {
     s_poller->sync([&]() {
         device = createDevice(stream, true);
         device->setMediaListener(listener);
-        auto origin = make_shared<HeldSource>(RTSP_SCHEMA, device->getMediaTuple());
+        auto origin = make_shared<HeldSource>(RTMP_SCHEMA, device->getMediaTuple());
         device->setTrackListener(origin);
         listener->setOwnerPoller(s_poller);
         listener->_src = std::move(origin);
@@ -1293,7 +1299,7 @@ void testCloseReleasedOrigin() {
         device->close(MediaSource::NullMediaSource());
         device = nullptr;
     });
-    expect(order == vector<string>({ RTMP_SCHEMA, FMP4_SCHEMA, TS_SCHEMA, RTSP_SCHEMA }), "the protocol of the publisher is not unregistered last");
+    expect(order == vector<string>({ FMP4_SCHEMA, TS_SCHEMA, RTSP_SCHEMA, RTMP_SCHEMA }), "the protocol of the publisher is not unregistered last");
 }
 
 // 监听者的归属线程可能自行变更，例如国标推流的连接换到另一个线程，关流时必须查询最新的
