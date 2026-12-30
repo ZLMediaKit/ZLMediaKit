@@ -10,17 +10,17 @@
 
 // rtp发送停止时最后一帧回归用例
 // 覆盖:
-// 1. 停止发送、源流正常结束(rtmp deleteStream、rtsp TEARDOWN)时，缓存的最后一帧应发送出去，且停止发送不触发发送中断事件。
-// 2. 其他情况默认丢弃最后一帧，否则可能插入到以相同ssrc重新发送的流中间：源流被关闭、销毁，推流异常断线或被踢，直接重新发送，
-//    源流的归属线程变更后停止发送。
+// 1. 源流正常结束(rtmp deleteStream、rtsp TEARDOWN)时，缓存的最后一帧应发送出去，且不触发发送中断事件。
+// 2. 其他情况默认丢弃最后一帧，否则可能插入到以相同ssrc重新发送的流中间：停止发送，源流被关闭、销毁，推流异常断线或被踢，直接重新发送，
+//    源流的归属线程变更后才结束。
 // 3. 限制源流接收时，停止发送后必须恢复已被暂停的源流；但不能恢复被其他对象暂停的源流。
 // 4. 语音对讲借用收流的socket：只能在其所属线程访问，不能占用其回调，也不支持限制源流接收；停止发送、收流断开与重连均正常。
 // Regression test for the last frame when the rtp sending stops:
-// 1. The last frame in the cache should be sent when the sending is stopped or the source ends normally (rtmp deleteStream, rtsp TEARDOWN), and
-//    stopping does not trigger the event of the interrupted sending.
-// 2. It is discarded by default otherwise, because it may be inserted into the stream restarted with the same ssrc: the source is closed or destroyed,
-//    the publisher is disconnected abnormally or kicked, the sending is restarted without being stopped, and it is stopped after the owning
-//    thread of the source has changed.
+// 1. The last frame in the cache should be sent when the source ends normally (rtmp deleteStream, rtsp TEARDOWN), and this does not trigger the event of
+//    the interrupted sending.
+// 2. It is discarded by default otherwise, because it may be inserted into the stream restarted with the same ssrc: the sending is stopped, the source is
+//    closed or destroyed, the publisher is disconnected abnormally or kicked, the sending is restarted without being stopped, and the source ends after its
+//    owning thread has changed.
 // 3. If the receiving of the source is limited, the source paused by the sender must be resumed after the sending stops; but it must not be
 //    resumed if it is paused by others.
 // 4. The voice talk borrows the receiving socket: it can only be accessed in its own thread, its callbacks must not be occupied, and limiting the
@@ -221,6 +221,15 @@ public:
         return ret;
     }
 
+    // 源流正常结束，但不销毁：输出最后一帧后立即移除发送者
+    // The source ends normally, but it is not destroyed: the sender is removed right after the last frame is output
+    void endSend(const string &ssrc) {
+        _poller->sync([&]() {
+            _muxer->flush();
+            _muxer->stopSendRtp(ssrc);
+        });
+    }
+
     // 源流正常结束：输入最后一帧后立即销毁
     // The source ends normally: it is destroyed right after the last frame is input
     void finish() {
@@ -275,6 +284,12 @@ private:
         return _poller;
     }
     bool pause(MediaSource &, bool pause) override {
+        // 须先检查，回调里可能再次停止发送
+        // It must be checked first, the sending may be stopped again in the callbacks
+        _in_owner_thread = _poller->isCurrentThread();
+        if (_in_owner_thread && _stopping) {
+            _reentered = true;
+        }
         if (pause) {
             ++_pause_count;
             if (_on_pause) {
@@ -284,10 +299,6 @@ private:
             }
         } else if (_on_resume) {
             _on_resume();
-        }
-        _in_owner_thread = _poller->isCurrentThread();
-        if (_in_owner_thread && _stopping) {
-            _reentered = true;
         }
         _paused = pause;
         return true;
@@ -409,26 +420,13 @@ EventPoller::Ptr getOtherPoller(const EventPoller::Ptr &poller) {
     return ret;
 }
 
-// 停止发送与源流正常结束时，最后一帧应发送出去
-// The last frame should be sent when the sending is stopped or the source ends normally
+// 源流正常结束时，最后一帧应发送出去
+// The last frame should be sent when the source ends normally
 void testLastFrame(SendRtpArgs::DataType data_type, SendRtpArgs::ConType con_type) {
     auto name = "data_type=" + to_string((int)data_type) + ", con_type=" + to_string((int)con_type);
     auto source = std::make_shared<LiveSource>();
     source->start();
     StoppedCounter stopped;
-    {
-        Receiver receiver(source->poller(), con_type);
-        auto args = makeArgs(receiver.port(), data_type, con_type);
-        source->startSend(args);
-        source->input(kFrameCount);
-        if (!source->stopSend(args.ssrc)) {
-            throw runtime_error("the sending is not stopped, " + name);
-        }
-        waitFor([&]() { return receiver.received(source->lastIndex()); }, "the last frame is not received when the sending stops, " + name);
-        if (source->stopSend(args.ssrc) || source->stopSend("")) {
-            throw runtime_error("the sending is stopped twice, " + name);
-        }
-    }
     Receiver receiver(source->poller(), con_type);
     source->startSend(makeArgs(receiver.port(), data_type, con_type));
     source->input(kFrameCount);
@@ -439,68 +437,37 @@ void testLastFrame(SendRtpArgs::DataType data_type, SendRtpArgs::ConType con_typ
     }
 }
 
-// 停止发送时rtcp早已超时，最后一帧仍应发送，且不触发发送中断事件
-// The rtcp has already timed out when the sending stops, the last frame should still be sent, and the event of the interrupted sending is not triggered
-void testRtcpTimeout() {
+// 只有视频的源流以es方式只发送音频，没有打包器，结束时不能崩溃
+// A source with only video is sent as es with only audio, there is no encoder, and it must not crash when it ends
+void testOnlyAudio() {
     auto source = std::make_shared<LiveSource>();
     source->start();
-    source->input(kFrameCount);
-    Receiver receiver(source->poller());
-    auto args = makeArgs(receiver.port());
-    args.udp_rtcp_timeout = true;
-    args.rtcp_timeout_ms = 1000;
-    StoppedCounter stopped;
-    source->startSend(args);
-    this_thread::sleep_for(chrono::milliseconds(args.rtcp_timeout_ms + 100));
-    source->stopSend(args.ssrc);
-    waitFor([&]() { return receiver.received(source->lastIndex()); }, "the last frame is not received after the rtcp timeout");
-    source->poller()->sync([]() {});
-    source->poller()->sync([]() {});
-    if (stopped.count()) {
-        throw runtime_error("the sending is reported as interrupted when it is stopped after the rtcp timeout");
-    }
-}
-
-// 输出最后一帧时抛异常
-// An exception is thrown when the last frame is output
-class ThrowingEncoder : public RtpCodec {
-public:
-    bool inputFrame(const Frame::Ptr &) override { return true; }
-    void flush() override { throw runtime_error("the last frame can not be packed"); }
-};
-
-// 最后一帧无法打包时，仍应停止发送
-// The sending should still be stopped if the last frame can not be packed
-void testFlushException() {
-    auto source = std::make_shared<LiveSource>();
-    source->start();
-    // 替换打包器，因此本用例须最后执行
-    // The encoder is replaced, so this case must be the last one
-    static CodecPlugin plugin = CodecPlugin();
-    plugin.getCodec = []() { return CodecH264; };
-    plugin.getRtpEncoderByCodecId = [](uint8_t) -> RtpCodec::Ptr { return std::make_shared<ThrowingEncoder>(); };
-    Factory::registerPlugin(plugin);
     Receiver receiver(source->poller());
     auto args = makeArgs(receiver.port(), SendRtpArgs::kRtpES);
+    args.only_audio = true;
     source->startSend(args);
-    if (!source->stopSend(args.ssrc) || source->senderCount()) {
-        throw runtime_error("the sending is not stopped if the last frame can not be packed");
-    }
+    source->input(kFrameCount);
+    auto poller = source->poller();
+    source->finish();
+    poller->sync([]() {});
 }
 
 enum class RestartMode {
     // 不停止直接重新发送
     // Restart without stopping
     kReplace,
-    // 以相同ssrc发送另一个源流之后，旧的源流才被关闭或销毁，例如先回复再关闭、推流异常断线后延时注销
-    // The old source is closed or destroyed after another one is sent with the same ssrc, for example it is closed after the response, or it is
-    // unregistered later after the publisher is disconnected abnormally
+    // 停止特定的或全部，再重新发送
+    // Stop the specific one or all, and then restart
+    kStop,
+    kStopAll,
+    // 以相同ssrc发送另一个源流之后，旧的源流才停止发送、被关闭或销毁，例如切换源流、先回复再关闭、推流异常断线后延时注销
+    // The sending of the old source is stopped, or the old source is closed or destroyed, after another one is sent with the same ssrc, for example the source is
+    // switched, it is closed after the response, or it is unregistered later after the publisher is disconnected abnormally
+    kStopOld,
     kClose,
     kDestroy,
-    // 归属线程变更后，停止特定的、停止全部，或源流正常结束，再重新发送
-    // After the owning thread has changed, stop the specific one, stop all, or the source ends normally, and then restart
-    kStopSpecific,
-    kStopAll,
+    // 归属线程变更后，源流正常结束，再重新发送
+    // The source ends normally after its owning thread has changed, and then restart
     kFinish,
 };
 
@@ -516,6 +483,7 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
     auto args = makeArgs(receiver.port(), data_type);
     source->startSend(args);
     source->input(kFrameCount);
+    auto old_last_index = source->lastIndex();
 
     auto restart = [&]() {
         source->startSend(args);
@@ -526,6 +494,15 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
     };
     switch (mode) {
         case RestartMode::kReplace: restart(); break;
+        case RestartMode::kStop:
+        case RestartMode::kStopAll: {
+            if (!source->stopSend(mode == RestartMode::kStopAll ? "" : args.ssrc)) {
+                throw runtime_error("the sending is not stopped, " + name);
+            }
+            restart();
+            break;
+        }
+        case RestartMode::kStopOld:
         case RestartMode::kClose:
         case RestartMode::kDestroy: {
             auto old_source = source;
@@ -534,10 +511,12 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
             restart();
             if (mode == RestartMode::kClose) {
                 old_source->closeSource();
+            } else if (mode == RestartMode::kStopOld) {
+                old_source->stopSend(args.ssrc);
             }
             break;
         }
-        default: {
+        case RestartMode::kFinish: {
             // 旧线程在新的流开始之后才能释放旧的发送者
             // The old thread can only release the old sender after the new stream has started
             promise<void> unblock;
@@ -545,14 +524,10 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
             old_poller->async([unblocked]() { unblocked.wait(); }, false);
             std::shared_ptr<void> unblocker(nullptr, [&](void *) { unblock.set_value(); });
             source->setPoller(new_poller);
-            if (mode == RestartMode::kFinish) {
-                source->finish();
-                source = std::make_shared<LiveSource>("test2");
-                source->setPoller(new_poller);
-                source->start();
-            } else {
-                source->stopSend(mode == RestartMode::kStopAll ? "" : args.ssrc);
-            }
+            source->finish();
+            source = std::make_shared<LiveSource>("test2");
+            source->setPoller(new_poller);
+            source->start();
             restart();
             break;
         }
@@ -560,10 +535,13 @@ void testRestart(SendRtpArgs::DataType data_type, RestartMode mode) {
     old_poller->sync([]() {});
     old_poller->sync([]() {});
     source->input(kFrameCount);
-    source->stopSend(args.ssrc);
+    source->finish();
     waitFor([&]() { return receiver.received(source->lastIndex()); }, "the last frame is not received, " + name);
     if (receiver.changedCount() != 1) {
         throw runtime_error("the old stream is mixed with the new one, " + name);
+    }
+    if (receiver.firstContains(old_last_index)) {
+        throw runtime_error("the last frame of the old stream is sent, " + name);
     }
 }
 
@@ -859,8 +837,8 @@ void testPause(PauseMode mode) {
     }
 }
 
-// 停止时发送最后一帧不能暂停源流，对端恢复接收后也不能恢复被其他对象暂停的源流
-// Sending the last frame when it is stopped must not pause the source, and the source paused by others must not be resumed when the peer receives again
+// 结束时发送最后一帧不能暂停源流，对端恢复接收后也不能恢复被其他对象暂停的源流
+// Sending the last frame at the end must not pause the source, and the source paused by others must not be resumed when the peer receives again
 void testFlush() {
     auto fd = SockUtil::listen(0, "127.0.0.1");
     if (fd == -1) {
@@ -1120,10 +1098,10 @@ void testTalk(RtpServer::TcpMode mode) {
         device.send();
         source->input(1);
     }
-    // 停止发送时收流线程繁忙，最后一帧仍应发送
-    // The last frame should still be sent if the receiving thread is busy when the sending stops
+    // 源流结束时收流线程繁忙，最后一帧仍应发送
+    // The last frame should still be sent if the receiving thread is busy when the source ends
     recv_poller->async([]() { this_thread::sleep_for(chrono::milliseconds(100)); }, false);
-    source->stopSend(args.ssrc);
+    source->endSend(args.ssrc);
     waitFor([&]() { return device.received(source->lastIndex()); }, "the last frame is not received, " + name);
 
     // 发送者在其他线程被销毁(例如webrtc对讲被接口关闭)时，不能在该线程发送
@@ -1188,7 +1166,7 @@ void testTalk(RtpServer::TcpMode mode) {
         throw runtime_error("the source is paused by the voice talk, " + name);
     }
     device.enableRecv(true);
-    source->stopSend(args.ssrc);
+    source->endSend(args.ssrc);
     waitFor([&]() { return device.received(source->lastIndex()); }, "the last frame is not received by a slow device, " + name);
 
     // 同时收流、对讲，并轮流由设备断开、停止对讲、两者同时进行，然后设备重连
@@ -1230,7 +1208,7 @@ void testTalk(RtpServer::TcpMode mode) {
             }
             case 1: {
                 source->stopSend(args.ssrc);
-                waitFor([&]() { return device.received(source->lastIndex()); }, "the last frame is not received, " + name);
+                waitFor([&]() { return device.received(source->lastIndex(1)); }, "the frames before the stop are not received, " + name);
                 device.disconnect();
                 break;
             }
@@ -1273,12 +1251,12 @@ int main() {
             for (auto con_type : { SendRtpArgs::kUdpActive, SendRtpArgs::kTcpActive }) {
                 testLastFrame(data_type, con_type);
             }
-            for (auto mode : { RestartMode::kReplace, RestartMode::kClose, RestartMode::kDestroy, RestartMode::kStopSpecific, RestartMode::kStopAll,
-                               RestartMode::kFinish }) {
+            for (auto mode : { RestartMode::kReplace, RestartMode::kStop, RestartMode::kStopAll, RestartMode::kStopOld, RestartMode::kClose,
+                               RestartMode::kDestroy, RestartMode::kFinish }) {
                 testRestart(data_type, mode);
             }
         }
-        testRtcpTimeout();
+        testOnlyAudio();
         for (auto rtsp : { false, true }) {
             for (auto end : { PushEnd::kNormal, PushEnd::kKicked, PushEnd::kDisconnected }) {
                 testPush(rtsp, end);
@@ -1293,7 +1271,6 @@ int main() {
         for (auto mode : { RtpServer::NONE, RtpServer::PASSIVE, RtpServer::ACTIVE }) {
             testTalk(mode);
         }
-        testFlushException();
     } catch (const std::exception &ex) {
         cerr << "test_rtp_sender_last_frame failed: " << ex.what() << endl;
         return 1;

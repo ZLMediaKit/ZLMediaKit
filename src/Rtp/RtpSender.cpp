@@ -382,10 +382,8 @@ void RtpSender::flush() {
     if (_interface) {
         try {
             _interface->flush();
-        } catch (const std::exception &ex) {
-            // 不能影响停止发送
-            // It must not prevent the sending from being stopped
-            WarnL << "Skipping the buffered RTP frame: " << ex.what();
+        } catch (const std::length_error &ex) {
+            WarnL << "Skipping oversized buffered RTP frame: " << ex.what();
         }
     }
 }
@@ -407,8 +405,8 @@ bool RtpSender::inputFrame(const Frame::Ptr &frame) {
     } catch (const std::length_error &ex) {
         WarnL << "Skipping oversized RTP frame: " << ex.what();
     }
-    // 不在onFlushRtpList里检查，因为停止时发送最后一帧不应暂停源流
-    // It is not checked in onFlushRtpList, because sending the last frame when it is stopped should not pause the source
+    // 不在onFlushRtpList里检查，因为源流结束时发送最后一帧不应暂停源流
+    // It is not checked in onFlushRtpList, because sending the last frame when the source ends should not pause the source
     if (_args.enable_origin_recv_limit && _socket_rtp->sockType() == toolkit::SockNum::Sock_TCP && _socket_rtp->isSocketBusy()) {
         pauseSource(true);
     }
@@ -506,8 +504,8 @@ void RtpSender::onFlushRtpList(shared_ptr<List<Buffer::Ptr>> rtp_list) {
     if (_socket_rtp->getPoller()->isCurrentThread()) {
         send_func(rtp_list);
     } else {
-        // 语音对讲在收流socket的线程发送；持有强引用，停止发送后最后一帧仍能发送
-        // The voice talk is sent in the thread of the receiving socket; the strong reference makes sure that the last frame is still sent after the stop
+        // 语音对讲在收流socket的线程发送；持有强引用，源流结束后最后一帧仍能发送
+        // The voice talk is sent in the thread of the receiving socket; the strong reference makes sure that the last frame is still sent after the source ends
         auto strong_self = shared_from_this();
         _socket_rtp->getPoller()->async([strong_self, rtp_list, send_func]() { send_func(rtp_list); });
     }

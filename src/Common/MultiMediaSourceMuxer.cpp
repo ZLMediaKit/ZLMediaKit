@@ -647,24 +647,16 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
 
 bool MultiMediaSourceMuxer::stopSendRtp(const string &ssrc) {
 #if defined(ENABLE_RTPPROXY)
-    // ssrc为空则停止全部，否则停止特定的
-    // Stop all if ssrc is empty, otherwise stop the specific one
-    auto range = ssrc.empty() ? std::make_pair(_rtp_sender.begin(), _rtp_sender.end()) : _rtp_sender.equal_range(ssrc);
-    for (auto it = range.first; it != range.second; ++it) {
-        auto sender = std::get<1>(it->second).lock();
-        // 发送最后一帧。源流的归属线程变更后，发送者仍属于原线程，不能在此发送
-        // Send the last frame. The sender still belongs to the old thread after the owning thread of the source has changed, it can not be sent here
-        if (sender && sender->getPoller()->isCurrentThread()) {
-            // 主动停止不触发发送中断事件，而发送时可能发现rtcp已超时或对讲的socket已断开
-            // No event of the interrupted sending is triggered by an active stop, but it may be found while sending that the rtcp has timed out or
-            // that the socket of the voice talk is disconnected
-            sender->setOnClose(nullptr);
-            sender->flush();
-        }
+    if (ssrc.empty()) {
+        // 关闭全部  [AUTO-TRANSLATED:ffaadfda]
+        // Close all
+        auto size = _rtp_sender.size();
+        _rtp_sender.clear();
+        return size;
     }
-    auto found = range.first != range.second;
-    _rtp_sender.erase(range.first, range.second);
-    return found;
+    // 关闭特定的  [AUTO-TRANSLATED:2286322a]
+    // Close specific
+    return _rtp_sender.erase(ssrc);
 #else
     return false;
 #endif//ENABLE_RTPPROXY
@@ -675,6 +667,9 @@ void MultiMediaSourceMuxer::flush() {
     for (auto &pr : _rtp_sender) {
         auto reader = std::get<0>(pr.second);
         auto sender = std::get<1>(pr.second).lock();
+        // 源流的归属线程变更后，发送者仍属于原线程；切换到原线程才能发送，而那时可能已用相同ssrc发送其他流，因此丢弃
+        // After the owning thread of the source has changed, the sender still belongs to the old one. It could only send after switching to that thread,
+        // and another stream may already be sent with the same ssrc by then, so the frame is discarded
         if (sender && sender->getPoller()->isCurrentThread()) {
             // 帧是异步分发给发送者的，因此排在其后执行；持有reader，源流随后销毁时仍能收到这些帧
             // The frames are dispatched to the senders asynchronously, so it is executed after that; the reader is held, so that these frames are
