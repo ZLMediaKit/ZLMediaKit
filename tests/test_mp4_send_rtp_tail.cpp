@@ -314,6 +314,9 @@ void testWithoutStream(const string &path) {
 
 int main() {
 #if defined(ENABLE_MP4) && defined(ENABLE_RTPPROXY)
+    // 避开系统为对外连接分配的随机端口
+    // Avoid the random ports that the system allocates for outgoing connections
+    mINI::Instance()[RtpProxy::kPortRange] = "20000-30000";
     auto path = exeDir() + "test_mp4_send_rtp_tail.mp4";
     int ret = 0;
     try {
