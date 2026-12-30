@@ -166,6 +166,9 @@ void RtmpMediaSourceImp::setListener(const std::weak_ptr<MediaSourceEvent> &list
         // Only replace the listener of _muxer. The listener of each protocol is always _muxer, which is set when it is created. They can not be
         // accessed here, because the previous owner thread may be closing the stream and clearing them
         _muxer->setDelegate(listener);
+        // 立即切换到新监听者的归属线程，例如平滑发送的定时器，不必等到有人查询
+        // Switch to the owner thread of the new listener at once, e.g. the timer of the paced sender, instead of when anyone queries it
+        _muxer->getOwnerPoller(*this);
     } else {
         // 未创建_muxer对象，事件全部给listener处理  [AUTO-TRANSLATED:54efbd82]
         // If the _muxer object is not created, all events are handled by the listener

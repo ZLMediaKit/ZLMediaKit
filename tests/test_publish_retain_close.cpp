@@ -43,6 +43,7 @@ constexpr uint32_t kLongRetainMS = 600 * 1000;
 constexpr uint32_t kShortRetainMS = 500;
 
 atomic<uint32_t> s_retain_ms { kLongRetainMS };
+atomic<uint32_t> s_paced_sender_ms { 0 };
 EventPoller::Ptr s_poller;
 EventPoller::Ptr s_other_poller;
 DevChannel::Ptr s_device;
@@ -358,6 +359,39 @@ void testTakeOverListener(const string &schema) {
     waitUnregistered(stream);
 }
 
+// 记录输出数据的线程
+// Records the thread in which the data is output
+struct Output : public MediaSinkInterface {
+    bool addTrack(const Track::Ptr &) override { return true; }
+    bool inputFrame(const Frame::Ptr &) override {
+        _poller = EventPoller::getCurrentPoller().get();
+        return true;
+    }
+
+    atomic<EventPoller *> _poller { nullptr };
+};
+
+// 新的推流端在另一个线程接管后，即使没有人查询归属线程，平滑发送也必须切换到该线程
+// After a new publisher takes over in another thread, the paced sender must switch to this thread even if nobody queries the owner thread
+void testTakeOverPacedSender(const string &schema) {
+    auto stream = "take_over_paced_sender_" + schema;
+    auto output = make_shared<Output>();
+    NoticeCenter::Instance().addListener(output.get(), Broadcast::kBroadcastCreateMuxer, [&](BroadcastCreateMuxerArgs) { delegate = output; });
+    s_paced_sender_ms = 10;
+    onceToken token(nullptr, [&]() {
+        s_paced_sender_ms = 0;
+        NoticeCenter::Instance().delListener(output.get(), Broadcast::kBroadcastCreateMuxer);
+    });
+    Publisher first(schema, stream);
+    waitFor([&]() { return output->_poller == s_poller.get(); }, "the data is not output in the thread of the first publisher");
+    first.drop(stream);
+    Publisher second;
+    second.publish(schema, stream, 1);
+    waitFor([&]() { return output->_poller == s_other_poller.get(); }, "the data is not output in the thread of the new publisher");
+    expect(closeStream(schema, stream), "close failed");
+    waitUnregistered(stream);
+}
+
 // 新的推流端已取得所有权，但尚未设置事件监听器时，也必须能关流，不能只清空协议输出
 // The stream must be closed even if a new publisher has got the ownership but not set the listener yet, not only the outputs
 void testCloseWhenTakingOver(const string &schema) {
@@ -464,6 +498,7 @@ void startServer() {
     NoticeCenter::Instance().addListener(&s_retain_ms, Broadcast::kBroadcastMediaPublish, [](BroadcastMediaPublishArgs) {
         ProtocolOption option;
         option.continue_push_ms = s_retain_ms;
+        option.paced_sender_ms = s_paced_sender_ms;
         option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = false;
         option.enable_rtmp = option.enable_rtsp = option.enable_ts = option.enable_fmp4 = true;
         option.rtmp_demand = option.rtsp_demand = option.ts_demand = option.fmp4_demand = false;
@@ -539,6 +574,7 @@ int main() {
         run(schema + " continue, disconnect and close", [&]() { testContinue(schema, true); });
         run(schema + " close and publish", [&]() { testCloseAndPublish(schema); });
         run(schema + " listener when taking over", [&]() { testTakeOverListener(schema); });
+        run(schema + " paced sender when taking over", [&]() { testTakeOverPacedSender(schema); });
         run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });
         run(schema + " close before listening", [&]() { testCloseBeforeListening(schema); });
         run(schema + " close when disconnecting", [&]() { testCloseWhenDisconnecting(schema); });
