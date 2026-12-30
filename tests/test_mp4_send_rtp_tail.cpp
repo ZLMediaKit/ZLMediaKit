@@ -290,7 +290,7 @@ void testRepeat(const string &path) {
     src = nullptr;
     receiver.waitStarted();
 
-    waitFor([&]() { return receiver.last_frame == kVideoFrameCount - 1; }, "the last frame is not received before the file is repeated");
+    waitFor([&]() { return receiver.last_frame == kVideoFrameCount - 1; }, "the last frame is not received");
     waitFor([&]() { return receiver.last_frame < kVideoFrameCount - 1; }, "the file is not repeated");
     waitFor([&]() { return receiver.last_frame == kVideoFrameCount - 1; }, "the last frame is not received after the file is repeated");
     poller->sync([&]() {
