@@ -20,9 +20,9 @@ class StartupTest(unittest.TestCase):
         self.cfg = configparser.ConfigParser()
         self.cfg.read_dict({'rtmp': {'port': '0'}, 'http': {'port': '0'}, 'api': {'secret': 'test-secret'}})
 
-    def test_both_ports_are_distinct_and_reserved(self):
+    def test_ports_are_distinct_and_reserved(self):
         with integration.reserve_ports() as ports:
-            self.assertNotEqual(*ports)
+            self.assertEqual(len(set(ports)), 3)
             for port in ports:
                 with socket.socket() as contender:
                     with self.assertRaises(OSError):
@@ -33,23 +33,26 @@ class StartupTest(unittest.TestCase):
         failed.poll.return_value = 1
         healthy.poll.return_value = None
         attempts = []
+        self.cfg.read_dict({'rtsp': {'port': '554'}})
 
         def start(command, name):
             config = configparser.ConfigParser()
             config.read(command[command.index('-c') + 1])
-            ports = [int(config[section]['port']) for section in ('rtmp', 'http')]
-            self.assertNotEqual(*ports)
-            # The reservations must have been released before spawning the server.
+            ports = [int(config[section]['port']) for section in ('rtmp', 'http', 'rtsp')]
+            self.assertEqual(len(set(ports)), 3)
+            # The reservations must have been released before spawning the server. They are taken by another
+            # process then, so the next attempt must use other ports.
             for port in ports:
-                with socket.socket() as listener:
-                    listener.bind(('127.0.0.1', port))
+                contender = socket.socket()
+                self.addCleanup(contender.close)
+                contender.bind(('127.0.0.1', port))
             attempts.append((name, ports))
             return failed if len(attempts) == 1 else healthy
 
         with patch.object(integration.urllib.request, 'urlopen', return_value=io.BytesIO(b'{"code":0}')):
             rtmp, http, api = integration.start_server('MediaServer', self.cfg, self.work, start)
         self.assertEqual(len(attempts), 2)
-        self.assertEqual([rtmp, http], attempts[-1][1])
+        self.assertEqual([rtmp, http, int(self.cfg['rtsp']['port'])], attempts[-1][1])
         self.assertIn(':%d/' % http, api)
         failed.wait.assert_called_once()
         healthy.terminate.assert_not_called()
@@ -62,6 +65,7 @@ class StartupTest(unittest.TestCase):
         with patch.object(integration.urllib.request, 'urlopen', side_effect=responses), \
                 patch.object(integration.time, 'sleep'):
             integration.start_server('MediaServer', self.cfg, self.work, start)
+        self.assertFalse(self.cfg.has_section('rtsp'))
         self.assertEqual(start.call_count, 2)
         failed.terminate.assert_called_once()
         failed.wait.assert_called_once()

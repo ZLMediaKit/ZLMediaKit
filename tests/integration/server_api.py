@@ -234,9 +234,6 @@ def media_server(server, hook, threads):
         for key in cfg['hook']:
             if key.startswith('on_'):
                 cfg['hook'][key] = ''
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            rtsp_port = sock.getsockname()[1]
         overrides = {
             'general': {'listen_ip': '127.0.0.1'},
             'api': {'secret': secrets.token_hex(16), 'snapRoot': str(work / 'snap') + '/'},
@@ -245,7 +242,7 @@ def media_server(server, hook, threads):
             'hook': {'enable': '1', 'on_server_keepalive': hook.url('/a'), 'alive_interval': '100'},
             'http': {'sslport': '0', 'rootPath': str(work)},
             'rtmp': {'sslport': '0'},
-            'rtsp': {'port': str(rtsp_port), 'sslport': '0'},
+            'rtsp': {'sslport': '0'},
             'protocol': {'enable_hls': '0', 'enable_hls_fmp4': '0', 'enable_mp4': '0', 'enable_rtsp': '1', 'enable_rtmp': '1',
                          'enable_ts': '1', 'enable_fmp4': '1'},
             'rtp_proxy': {'port': '0'},
@@ -273,7 +270,7 @@ def media_server(server, hook, threads):
             except RuntimeError:
                 print_log(work)
                 raise
-            yield Api(http_port, rtsp_port, cfg['api']['secret']), work
+            yield Api(http_port, int(cfg['rtsp']['port']), cfg['api']['secret']), work
         finally:
             with defer_sigterm():
                 for process in processes:
