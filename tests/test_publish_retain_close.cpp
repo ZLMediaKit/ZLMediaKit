@@ -928,19 +928,11 @@ void waitTold(const shared_ptr<CloseListener> &listener, const EventPoller::Ptr 
     expect(pollers.size() == 1 && pollers[0] == poller, "the listener is not told to close once in the owner thread");
 }
 
-size_t senderCount(const shared_ptr<Device> &device) {
-    size_t ret = 0;
-#if defined(ENABLE_RTPPROXY)
-    device->forEachRtpSender([&](const string &, const RtpSender &) { ++ret; });
-#endif // ENABLE_RTPPROXY
-    return ret;
-}
-
-// 关流时就固定归属线程。清空期间才设置的监听者不能再变更它，否则平滑发送和rtp发送会切换到新的线程使用正在清空的对象；该监听者也不会被通知，由
+// 关流时就固定归属线程。清空期间才设置的监听者不能再变更它，否则平滑发送会切换到新的线程使用正在清空的对象；该监听者也不会被通知，由
 // continuePublish告知它不能继续推流
 // The owner thread is fixed when the stream is closed. A listener that is set while the objects are being cleared can not change it any more, otherwise
-// the paced sender and the rtp sender switch to the new thread and use the objects that are being cleared. This listener is not told to close either,
-// and continuePublish tells it not to continue publishing
+// the paced sender switches to the new thread and uses the objects that are being cleared. This listener is not told to close either, and
+// continuePublish tells it not to continue publishing
 void testCloseFixesOwner(bool owner_thread) {
     string stream = string("close_fixes_owner_") + (owner_thread ? "owner" : "other");
     auto first = createListener(s_poller);
@@ -948,7 +940,6 @@ void testCloseFixesOwner(bool owner_thread) {
     auto output = make_shared<Output>();
     auto device = createPacedDevice(stream, first, output);
     bool replaced = false, refused = false, fixed = false;
-    size_t senders = 0;
     int tag;
     onceToken token(nullptr, [&]() {
         delListener(&tag);
@@ -962,15 +953,6 @@ void testCloseFixesOwner(bool owner_thread) {
         s_other_poller->sync([&]() {
             device->setMediaListener(second);
             refused = !device->continuePublish();
-            if (owner_thread) {
-                // 归属线程正在执行本回调，因此还不能登记
-                // The owner thread is executing this callback, so it can not be recorded yet
-                MediaSourceEvent::SendRtpArgs args;
-                args.con_type = MediaSourceEvent::SendRtpArgs::kTcpPassive;
-                args.ssrc = "1";
-                device->startSendRtp(args, [](uint16_t, const SockException &) {});
-                senders = senderCount(device);
-            }
         });
         fixed = device->getOwnerPoller(MediaSource::NullMediaSource()) == s_poller;
         // 平滑发送还缓存着数据，如果切换了线程，很快就会在新的线程输出
@@ -992,7 +974,6 @@ void testCloseFixesOwner(bool owner_thread) {
     }
     expect(closed && replaced && refused, "the new publisher is not refused after closing");
     expect(fixed && output->_poller != s_other_poller.get(), "the owner thread is changed after closing");
-    expect(!senders, "the rtp sender is recorded in another thread while the objects are being cleared");
     waitTold(first, s_poller);
     expect(second->pollers().empty(), "the listener that is set after closing is told to close");
     expect(sourceCount(stream) == 0, "the stream is still registered after being closed");
@@ -1144,6 +1125,65 @@ void testCloseInOutput(bool changed) {
     waitTold(listener, changed ? s_other_poller : s_poller);
     expect(sourceCount(stream) == 0, "the stream is still registered after being closed");
 }
+
+#if defined(ENABLE_RTPPROXY)
+// 开始发送rtp后，登记发送者之前关流，就不能再登记，否则它会一直保留到媒体销毁。与关流时已登记的一样，不触发停止发送的事件
+// If the stream is closed after starting to send rtp and before the sender is recorded, it is not recorded any more, otherwise it is kept until the media
+// is destroyed. No event that the sending is stopped is triggered, the same as the one that is recorded when closing
+void testCloseBeforeSending() {
+    string stream = "close_before_sending";
+    auto listener = createListener(s_poller);
+    shared_ptr<Device> device;
+    Socket::Ptr receiver;
+    atomic<int> started { 0 }, stopped { 0 };
+    int tag;
+    onceToken token(nullptr, [&]() {
+        delListener(&tag);
+        s_poller->sync([&]() {
+            device = nullptr;
+            receiver = nullptr;
+        });
+    });
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastSendRtpStopped, [&](BroadcastSendRtpStoppedArgs) { ++stopped; });
+    // 目标地址解析后才回到归属线程登记，因此总是晚于当前任务
+    // It is recorded in the owner thread after the address is resolved, which is always later than the current task
+    auto send = [&](const string &ssrc) {
+        MediaSourceEvent::SendRtpArgs args;
+        args.con_type = MediaSourceEvent::SendRtpArgs::kUdpActive;
+        args.dst_url = "127.0.0.1";
+        args.dst_port = receiver->get_local_port();
+        args.ssrc = ssrc;
+        device->startSendRtp(args, [&](uint16_t, const SockException &ex) { started += ex ? 0 : 1; });
+    };
+    auto count = [&]() {
+        pair<int, int> ret;
+        s_poller->sync([&]() {
+            device->forEachRtpSender([&](const string &, const RtpSender &) { ++ret.first; });
+            ret.second = device->totalReaderCount();
+        });
+        return ret;
+    };
+    s_poller->sync([&]() {
+        receiver = Socket::createSocket(s_poller, false);
+        receiver->bindUdpSock(0, "127.0.0.1");
+        device = createDevice(stream);
+        device->setMediaListener(listener);
+        inputAudios(device);
+        send("1");
+    });
+    waitFor([&]() { return started == 1; }, "the first sender is not started");
+    expect(count() == make_pair(1, 1), "the first sender is not recorded");
+    bool closed = false;
+    s_poller->sync([&]() {
+        send("2");
+        closed = device->close(MediaSource::NullMediaSource());
+    });
+    expect(closed, "close failed");
+    waitFor([&]() { return started == 2; }, "the second sender is not started");
+    expect(count() == make_pair(0, 0), "the sender is still recorded after closing");
+    expect(!stopped, "unexpected event that the sending is stopped");
+}
+#endif // ENABLE_RTPPROXY
 
 // 关流时变更归属线程会打印日志，监听者的其他接口抛异常不能使关流中断
 // It is logged that the owner thread is changed by the closing. The closing should not be interrupted if another interface of the listener throws an
@@ -1656,6 +1696,9 @@ int main() {
     run("close in the output", []() { testCloseInOutput(false); });
     run("close in the output of the previous owner thread", []() { testCloseInOutput(true); });
     run("close with exception of the url", testCloseWithUrlException);
+#if defined(ENABLE_RTPPROXY)
+    run("close before the rtp sender is recorded", testCloseBeforeSending);
+#endif // ENABLE_RTPPROXY
     run("close with exception", []() { testCloseWithException(true); });
     run("close with exception from other thread", []() { testCloseWithException(false); });
     run("close unregistered", testCloseUnregistered);

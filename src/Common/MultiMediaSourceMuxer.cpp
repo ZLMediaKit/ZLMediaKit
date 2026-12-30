@@ -661,6 +661,12 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
         // 可能归属线程发生变更  [AUTO-TRANSLATED:2b379e30]
         // The owning thread may change
         strong_self->getOwnerPoller(MediaSource::NullMediaSource())->async([=]() {
+            if (strong_self->_closed) {
+                // 关流时会清空，之后不能再登记。返回后即释放发送者，与关流时已登记的一样，不触发停止发送的事件
+                // The senders are cleared by the closing, so do not record it after that. The sender is released after returning, without the event that
+                // the sending is stopped, the same as those that are recorded when closing
+                return;
+            }
             if (!ssrc_multi_send) {
                 strong_self->_rtp_sender.erase(ssrc);
             }
