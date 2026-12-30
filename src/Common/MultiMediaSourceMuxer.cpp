@@ -598,24 +598,41 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
 
     weak_ptr<MultiMediaSourceMuxer> weak_self = shared_from_this();
 
-    rtp_sender->setOnClose([weak_self, ssrc](const toolkit::SockException &ex) {
-        if (auto strong_self = weak_self.lock()) {
-            // 可能归属线程发生变更  [AUTO-TRANSLATED:2b379e30]
-            // The owning thread may change
-            strong_self->getOwnerPoller(MediaSource::NullMediaSource())->async([=]() {
-                WarnL << "stream:" << strong_self->shortUrl() << " stop send rtp:" << ssrc << ", reason:" << ex;
-                strong_self->_rtp_sender.erase(ssrc);
-                NOTICE_EMIT(BroadcastSendRtpStoppedArgs, Broadcast::kBroadcastSendRtpStopped, *strong_self, ssrc, ex);
-            });
-        }
-    });
-
     rtp_sender->startSend(*this, args, [ssrc,ssrc_multi_send, weak_self, rtp_sender, cb, tracks, ring, poller, first_audio_index](uint16_t local_port, const SockException &ex) mutable {
         cb(local_port, ex);
         auto strong_self = weak_self.lock();
         if (!strong_self || ex) {
             return;
         }
+
+        // 可能归属线程发生变更  [AUTO-TRANSLATED:2b379e30]
+        // The owning thread may change
+        auto owner_poller = strong_self->getOwnerPoller(MediaSource::NullMediaSource());
+        weak_ptr<RtpSender> weak_sender = rtp_sender;
+        rtp_sender->setOnClose([weak_self, weak_sender, ssrc, owner_poller](const SockException &ex) {
+            // 先切换到登记该发送者的线程，保证在登记之后处理；之后归属线程可能又发生变更
+            // Switch to the thread in which this sender is registered first, so that this is handled after that; the owning thread may have changed again since
+            owner_poller->async([=]() {
+                auto strong_self = weak_self.lock();
+                if (!strong_self) {
+                    return;
+                }
+                strong_self->getOwnerPoller(MediaSource::NullMediaSource())->async([=]() {
+                    // 相同ssrc可能还有其他发送者(停止后重新开始，或ssrc_multi_send)，因此只移除断开的这一个；找不到说明已被移除，不再触发事件
+                    // There may be other senders with the same ssrc (restarted after a stop, or ssrc_multi_send), so only the disconnected one is removed; if it
+                    // is not found, it has been removed already and no event is emitted
+                    auto range = strong_self->_rtp_sender.equal_range(ssrc);
+                    for (auto it = range.first; it != range.second; ++it) {
+                        if (std::get<1>(it->second).lock() == weak_sender.lock()) {
+                            WarnL << "stream:" << strong_self->shortUrl() << " stop send rtp:" << ssrc << ", reason:" << ex;
+                            strong_self->_rtp_sender.erase(it);
+                            NOTICE_EMIT(BroadcastSendRtpStoppedArgs, Broadcast::kBroadcastSendRtpStopped, *strong_self, ssrc, ex);
+                            break;
+                        }
+                    }
+                });
+            });
+        });
 
         for (auto &track : tracks) {
             rtp_sender->addTrack(track);
@@ -630,14 +647,11 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
             rtp_sender->inputFrame(frame);
         });
 
-        // 可能归属线程发生变更  [AUTO-TRANSLATED:2b379e30]
-        // The owning thread may change
-        strong_self->getOwnerPoller(MediaSource::NullMediaSource())->async([=]() {
+        owner_poller->async([=]() {
             if (!ssrc_multi_send) {
                 strong_self->_rtp_sender.erase(ssrc);
             }
-            std::weak_ptr<RtpSender> sender = rtp_sender;
-            strong_self->_rtp_sender.emplace(ssrc, make_tuple(reader, sender));
+            strong_self->_rtp_sender.emplace(ssrc, make_tuple(reader, weak_sender));
         });
     });
 #else

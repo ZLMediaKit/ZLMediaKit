@@ -14,6 +14,8 @@
 // 2. 限制源流接收时，停止发送后必须恢复被发送者暂停的源流；但不能恢复被其他对象暂停的源流。
 // 3. 语音对讲借用收流的socket：只能在其所属线程访问，不能占用其回调，也不支持限制源流接收；停止发送、收流断开与重连均正常。
 // 4. 在其他线程读完文件并销毁源流时，发送者仍须发送最后一帧。
+// 5. 发送者断开时只移除它自己并触发一次事件：停止后才发现断开的，不影响以相同ssrc重新开始的发送；ssrc_multi_send的其他对端继续发送；
+//    登记该发送者前归属线程又变更且对端断开的，登记后仍须移除。
 // Regression test for stopping the rtp sending and for the voice talk:
 // 1. The last frame in the cache is not sent when the tracks are reset or the sending is stopped, otherwise it is inserted into another source sent
 //    with the same ssrc.
@@ -22,6 +24,9 @@
 // 3. The voice talk borrows the receiving socket: it can only be accessed in its own thread, its callbacks must not be occupied, and limiting the
 //    receiving of the source is not supported. Stopping, disconnecting and reconnecting the receiving all work.
 // 4. The sender must still send the last frame if the file is read to the end and the source is destroyed in another thread.
+// 5. A disconnected sender only removes itself, with one event: if the disconnection is only found after a stop, the sending restarted with the same ssrc is
+//    not affected; with ssrc_multi_send the sending to the other peers goes on; if the owning thread changes again and the peer disconnects before the sender
+//    is registered, it must still be removed after that.
 
 #include <atomic>
 #include <chrono>
@@ -109,12 +114,14 @@ private:
 
 std::shared_ptr<LogRecorder> s_logs = std::make_shared<LogRecorder>();
 
-// 统计发送中断事件
-// Counts the events of the interrupted sending
+// 统计发送中断事件，只计入在归属线程触发的
+// Counts the events of the interrupted sending, only those emitted in the owning thread
 class StoppedCounter {
 public:
     StoppedCounter() {
-        NoticeCenter::Instance().addListener(this, Broadcast::kBroadcastSendRtpStopped, [this](BroadcastSendRtpStoppedArgs) { ++_count; });
+        NoticeCenter::Instance().addListener(this, Broadcast::kBroadcastSendRtpStopped, [this](BroadcastSendRtpStoppedArgs) {
+            _count += sender.getOwnerPoller(MediaSource::NullMediaSource())->isCurrentThread();
+        });
     }
     ~StoppedCounter() { NoticeCenter::Instance().delListener(this); }
 
@@ -178,13 +185,18 @@ public:
         _poller->sync([]() {});
     }
 
-    void startSend(const SendRtpArgs &args) {
+    // new_poller不为空时，开始连接后归属线程变更
+    // If new_poller is not null, the owning thread changes after the connecting starts
+    void startSend(const SendRtpArgs &args, const EventPoller::Ptr &new_poller = nullptr) {
         auto result = std::make_shared<promise<SockException>>();
         auto poller = _poller;
-        _poller->async([this, args, result, poller]() {
+        poller->async([this, args, result, poller, new_poller]() {
             _muxer->startSendRtp(args, [result, poller](uint16_t, const SockException &ex) {
                 result->set_value(poller->isCurrentThread() ? ex : SockException(Err_other, "the callback is not in the thread of the sender"));
             });
+            if (new_poller) {
+                _poller = new_poller;
+            }
         });
         auto future = result->get_future();
         if (future.wait_for(chrono::seconds(10)) != future_status::ready) {
@@ -196,7 +208,7 @@ public:
         }
         // 回调之后才开始发送
         // The sending starts after the callback
-        _poller->sync([]() {});
+        poller->sync([]() {});
     }
 
     bool stopSend(const string &ssrc) {
@@ -207,6 +219,14 @@ public:
             _stopping = false;
         });
         return ret;
+    }
+
+    // 以该ssrc发送的发送者个数
+    // The number of the senders with this ssrc
+    int senderCount(const string &ssrc) {
+        int count = 0;
+        _poller->sync([&]() { _muxer->forEachRtpSender([&](const string &key, const RtpSender &) { count += key == ssrc; }); });
+        return count;
     }
 
     // 重置track，例如拉流重连后编码变化
@@ -517,6 +537,100 @@ void testFinishInOtherThread() {
     source = nullptr;
     unblock.set_value();
     waitFor([&]() { return last_byte == last; }, "the last frame is not received after the source is destroyed in another thread");
+}
+
+// 以相同ssrc发送到两个对端，轮流断开
+// Send to two peers with the same ssrc, which are disconnected in turn
+void testMultiSend(int first) {
+    auto name = "multi send, first=" + to_string(first);
+    auto source = std::make_shared<LiveSource>();
+    source->start();
+    StoppedCounter stopped;
+    SendRtpArgs args;
+    args.con_type = SendRtpArgs::kTcpActive;
+    args.ssrc = "1";
+    args.ssrc_multi_send = true;
+    args.dst_url = "127.0.0.1";
+    int peers[2];
+    for (auto &peer : peers) {
+        auto fd = SockUtil::listen(0, "127.0.0.1");
+        if (fd == -1) {
+            throw runtime_error("listen tcp port failed");
+        }
+        args.dst_port = SockUtil::get_local_port(fd);
+        source->startSend(args);
+        waitFor([&]() { return (peer = accept(fd, nullptr, nullptr)) != -1; }, "accept the sending, " + name);
+        close(fd);
+        SockUtil::setNoBlocked(peer);
+    }
+
+    close(peers[first]);
+    waitFor([&]() { return stopped.count() > 0; }, "the disconnection is not reported, " + name);
+    source->input(kFrameCount);
+    auto last_byte = -1;
+    waitFor([&]() {
+        char buf[64 * 1024];
+        auto size = recv(peers[!first], buf, sizeof(buf), 0);
+        if (size == 0) {
+            throw runtime_error("the sending to the other peer is stopped too, " + name);
+        }
+        last_byte = size > 0 ? (uint8_t)buf[size - 1] : last_byte;
+        // 最后一帧仍在缓存中
+        // The last frame is still in the cache
+        return last_byte == source->lastIndex(1);
+    }, "the other peer does not receive the new frames, " + name);
+    if (stopped.count() != 1 || source->senderCount(args.ssrc) != 1) {
+        throw runtime_error("only the disconnected sender should be removed, " + name);
+    }
+
+    close(peers[!first]);
+    waitFor([&]() { return stopped.count() > 1; }, "the second disconnection is not reported, " + name);
+    if (source->senderCount(args.ssrc) || stopped.count() != 2) {
+        throw runtime_error("each disconnection should be reported once, " + name);
+    }
+}
+
+// 连接期间归属线程变更，新的归属线程繁忙，尚未登记发送者时归属线程又变更且对端断开
+// The owning thread changes during the connecting. The new one is busy, and before the sender is registered in it, the owning thread changes again and the
+// peer disconnects
+void testDisconnectBeforeRegistered() {
+    vector<EventPoller::Ptr> pollers;
+    EventPollerPool::Instance().for_each([&](const TaskExecutor::Ptr &executor) { pollers.emplace_back(static_pointer_cast<EventPoller>(executor)); });
+    auto source = std::make_shared<LiveSource>();
+    source->setPoller(pollers[0]);
+    source->start();
+    auto fd = SockUtil::listen(0, "127.0.0.1");
+    if (fd == -1) {
+        throw runtime_error("listen tcp port failed");
+    }
+    std::shared_ptr<void> fd_closer(nullptr, [&](void *) { close(fd); });
+    StoppedCounter stopped;
+    s_logs->clear();
+
+    promise<void> unblock;
+    auto unblocked = unblock.get_future().share();
+    pollers[1]->async([unblocked]() { unblocked.wait(); });
+    SendRtpArgs args;
+    args.con_type = SendRtpArgs::kTcpActive;
+    args.ssrc = "1";
+    args.dst_url = "127.0.0.1";
+    args.dst_port = SockUtil::get_local_port(fd);
+    source->startSend(args, pollers[1]);
+    source->setPoller(pollers[2]);
+    pollers[0]->sync([]() {});
+    int peer = -1;
+    waitFor([&]() { return (peer = accept(fd, nullptr, nullptr)) != -1; }, "accept the sending before it is registered");
+    close(peer);
+    waitFor([&]() { return !s_logs->find("send rtp connection lost").empty(); }, "the disconnection is not found before the sender is registered");
+    // 断开的回调延后一次循环执行
+    // The callback of the disconnection is deferred to the next loop
+    pollers[0]->sync([]() {});
+    pollers[0]->sync([]() {});
+    unblock.set_value();
+    pollers[1]->sync([]() {});
+    if (source->senderCount(args.ssrc) || stopped.count() != 1) {
+        throw runtime_error("the sender disconnected before it is registered should be removed and reported once");
+    }
 }
 
 // 模拟推流设备，并通过同一连接接收对讲
@@ -972,6 +1086,51 @@ void testTalk(bool tcp) {
         connect();
     }
 
+    // 停止对讲时仍有包在排队，收流断开后才轮到它们，此时已用相同ssrc重新开始发送，或源流已销毁
+    // Some packets are still queued when the voice talk is stopped. It is only their turn after the receiving is disconnected, and by then the sending has been
+    // restarted with the same ssrc, or the source has been destroyed
+    atomic<int> last_byte { -1 };
+    auto receiver = Socket::createSocket(source->poller());
+    if (!receiver->bindUdpSock(0, "127.0.0.1", false)) {
+        throw runtime_error("bind udp port failed");
+    }
+    receiver->setOnRead([&](Buffer::Ptr &buf, struct sockaddr *, int) { last_byte = (uint8_t)buf->data()[buf->size() - 1]; });
+    std::shared_ptr<void> closer(nullptr, [&](void *) { source->poller()->sync([&]() { receiver = nullptr; }); });
+    auto restarted = args;
+    restarted.con_type = SendRtpArgs::kUdpActive;
+    restarted.dst_url = "127.0.0.1";
+    restarted.dst_port = receiver->get_local_port();
+    for (auto destroyed : { false, true }) {
+        stopped.reset();
+        s_logs->clear();
+        source->startSend(args);
+        promise<void> unblock;
+        auto unblocked = unblock.get_future().share();
+        recv_poller->async([sock, unblocked]() {
+            unblocked.wait();
+            sock->emitErr(SockException(Err_eof, "end of file"));
+        }, false);
+        source->input(kFrameCount);
+        if (destroyed) {
+            source->finish();
+        } else {
+            source->stopSend(args.ssrc);
+            source->startSend(restarted);
+        }
+        unblock.set_value();
+        waitFor([&]() { return !s_logs->find("send rtp connection lost").empty(); }, "the queued packets do not find the disconnection, " + name);
+        source->poller()->sync([]() {});
+        source->poller()->sync([]() {});
+        if (stopped.count()) {
+            throw runtime_error("the disconnection is reported after the sending has been stopped or destroyed, " + name);
+        }
+        if (!destroyed) {
+            source->input(kFrameCount);
+            waitFor([&]() { return last_byte == source->lastIndex(1); }, "the restarted sending is stopped by the previous one, " + name);
+            connect();
+        }
+    }
+
     // 等待连接释放，否则可能在程序退出时才析构，此时其使用的静态变量已释放
     // Wait until the connection is released, otherwise it may only be destroyed while the program exits, when the static variables used by it have been
     // released
@@ -1009,6 +1168,9 @@ int main() {
             testPause(mode);
         }
         testFinishInOtherThread();
+        testMultiSend(0);
+        testMultiSend(1);
+        testDisconnectBeforeRegistered();
         testTalk(false);
         testTalk(true);
     } catch (const std::exception &ex) {
