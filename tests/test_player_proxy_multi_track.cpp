@@ -100,14 +100,20 @@ struct Listener : public TrackListener {
     string frames;
 };
 
-// 等待超过wait_audio_track_data_ms；框架的时钟不计入系统卡顿的时间，因此不能只用usleep
-// Waits for more than wait_audio_track_data_ms; the clock of the framework does not count the time when the system is stuck, so it can not
-// be done with usleep only
-void waitAudioTimeout() {
+// 按框架的时钟等待；该时钟由单独的线程更新，且不计入系统卡顿的时间，因此不能只用usleep
+// Waits by the clock of the framework; it is updated by a separate thread and does not count the time when the system is stuck, so it can
+// not be done with usleep only
+void waitClock(uint64_t ms) {
     Ticker ticker;
-    while (ticker.elapsedTime() < mINI::Instance()[General::kWaitAudioTrackDataMS].as<uint64_t>() + 100) {
-        usleep(10 * 1000);
+    while (ticker.elapsedTime() < ms) {
+        usleep(1000);
     }
+}
+
+// 等待超过wait_audio_track_data_ms
+// Waits for more than wait_audio_track_data_ms
+void waitAudioTimeout() {
+    waitClock(mINI::Instance()[General::kWaitAudioTrackDataMS].as<uint64_t>() + 100);
 }
 
 void testDemuxer(const EventPoller::Ptr &poller) {
@@ -457,7 +463,7 @@ void testSystemStamp() {
         }
         muxer->addTrackCompleted();
         StampChecker::input(tracks, 0, { 0, 200, 1000000, 0, 0, {} }, [&](const Frame::Ptr &frame) {
-            usleep(5 * 1000);
+            waitClock(5);
             muxer->inputFrame(frame);
         });
     };
@@ -781,6 +787,9 @@ int main() {
     // Logs are printed by several threads at the same time
     Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     mINI::Instance()[General::kResetWhenRePlay] = 0;
+    // 避开系统为对外连接分配的随机端口
+    // Avoid the random ports that the system allocates for outgoing connections
+    mINI::Instance()[RtpProxy::kPortRange] = "20000-30000";
     int ret = -1;
     auto poller = EventPollerPool::Instance().getPoller();
     poller->sync([&]() {

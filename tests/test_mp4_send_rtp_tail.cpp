@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -70,6 +71,9 @@ void waitFor(const Func &func, const string &message) {
 }
 
 void test(const string &path) {
+    // 避开系统为对外连接分配的随机端口
+    // Avoid the random ports that the system allocates for outgoing connections
+    mINI::Instance()[RtpProxy::kPortRange] = "20000-30000";
     makeMP4(path);
 
     // 记录收到的最后一帧的序号
@@ -104,9 +108,20 @@ void test(const string &path) {
     args.ssrc = "1";
     args.dst_url = "127.0.0.1";
     args.dst_port = receiver->get_local_port();
-    src->getOwnerPoller()->async([src, args]() { src->startSendRtp(args, [](uint16_t, const SockException &) {}); });
+    auto result = std::make_shared<promise<SockException>>();
+    src->getOwnerPoller()->async([src, args, result]() {
+        src->startSendRtp(args, [result](uint16_t, const SockException &ex) { result->set_value(ex); });
+    });
     src = nullptr;
 
+    auto started = result->get_future();
+    if (started.wait_for(chrono::seconds(10)) != future_status::ready) {
+        throw runtime_error("timeout: start sending rtp");
+    }
+    auto ex = started.get();
+    if (ex) {
+        throw runtime_error(string("start sending rtp failed: ") + ex.what());
+    }
     waitFor([&]() { return last_frame >= 0; }, "no rtp received");
     waitFor([&]() { return !findSource(tuple); }, "the file is not finished");
     this_thread::sleep_for(chrono::milliseconds(200));
