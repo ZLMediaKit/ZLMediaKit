@@ -68,13 +68,19 @@ string hlsPath() {
     return exeDir() + "test_publish_retain_close_hls";
 }
 
-DevChannel::Ptr createDevice(const string &stream, bool all_schemas = false) {
+struct Device : public DevChannel {
+    using DevChannel::DevChannel;
+    using MultiMediaSourceMuxer::lastOwnerPoller;
+};
+
+shared_ptr<Device> createDevice(const string &stream, bool all_schemas = false, uint32_t paced_sender_ms = 0) {
     ProtocolOption option;
+    option.paced_sender_ms = paced_sender_ms;
     option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = false;
     option.enable_ts = option.enable_fmp4 = all_schemas;
     // enableVhost默认关闭，因此媒体源的vhost仍是DEFAULT_VHOST
     // enableVhost is off by default, so the vhost of the sources is still DEFAULT_VHOST
-    auto ret = make_shared<DevChannel>(MediaTuple("test_vhost", "live", stream), 0.0f, option);
+    auto ret = make_shared<Device>(MediaTuple("test_vhost", "live", stream), 0.0f, option);
     AudioInfo info;
     info.codecId = CodecG711A;
     info.iSampleRate = 8000;
@@ -92,8 +98,8 @@ void inputAudio(const DevChannel::Ptr &device, uint64_t stamp) {
 
 // 协议在有输出后才会注册，fmp4会先缓存一段数据
 // A protocol is registered when it has output, and fmp4 caches some data first
-void inputAudios(const DevChannel::Ptr &device) {
-    for (int i = 0; i < 100; ++i) {
+void inputAudios(const DevChannel::Ptr &device, int start = 0, int count = 100) {
+    for (int i = start; i < start + count; ++i) {
         inputAudio(device, i * 20);
     }
 }
@@ -453,10 +459,29 @@ struct Output : public MediaSinkInterface {
     bool addTrack(const Track::Ptr &) override { return true; }
     bool inputFrame(const Frame::Ptr &) override {
         _poller = EventPoller::getCurrentPoller().get();
+        function<void()> on_input;
+        {
+            lock_guard<mutex> lck(_mtx);
+            on_input.swap(_on_input);
+        }
+        if (on_input) {
+            on_input();
+        }
         return true;
     }
 
+    // 下一次输出时执行一次
+    // Executed once during the next output
+    void onNext(function<void()> cb) {
+        lock_guard<mutex> lck(_mtx);
+        _on_input = std::move(cb);
+    }
+
     atomic<EventPoller *> _poller { nullptr };
+
+private:
+    mutex _mtx;
+    function<void()> _on_input;
 };
 
 // 新的推流端在另一个线程接管后，即使没有人查询归属线程，平滑发送也必须切换到该线程
@@ -547,43 +572,81 @@ void testStopAfterContinue(const string &schema) {
     waitFor([&]() { return sourceCount(stream) == 0; }, "the stream is still kept after the new publisher stops");
 }
 
-// 新推流端的线程在取得所有权时、设置监听者后各查询一次是否已关流，在第几次查询刚结束时关流
-// Whether the stream is closed is queried in the thread of the new publisher when getting the ownership, and after setting the listener. It is closed
-// right after the specified query
-struct CloseAfterQuery : public MediaSourceEventInterceptor {
+// 新的推流端接管时，关流的时机
+// When the stream is closed while a new publisher is taking over
+enum class CloseTime {
+    // 取得所有权后、设置监听者前，之前的推流端的线程已经清空
+    // After getting the ownership and before setting the listener, and the objects have been cleared in the thread of the previous publisher
+    kBeforeListening,
+    // 同上，但新的推流端处理完后，之前的推流端的线程才清空
+    // The same as above, but they are not cleared until the new publisher has finished handling it
+    kClearLater,
+    // 设置监听者后、检查是否已关流前
+    // After setting the listener and before checking whether the stream is closed
+    kBeforeCheck,
+    // 检查之后
+    // After the check
+    kAfterCheck
+};
+
+// 新推流端的线程在取得所有权时、设置监听者后各查询一次是否已关流，以此确定关流的时机
+// Whether the stream is closed is queried in the thread of the new publisher when getting the ownership, and after setting the listener, which tells
+// when to close it
+struct CloseWhenQueried : public MediaSourceEventInterceptor {
     shared_ptr<MultiMediaSourceMuxer> getMuxer(MediaSource &sender) const override {
         auto muxer = MediaSourceEventInterceptor::getMuxer(sender);
+        auto times = _time == CloseTime::kBeforeCheck || _time == CloseTime::kAfterCheck ? 2 : 1;
+        if (!s_other_poller->isCurrentThread() || ++_count != times) {
+            return muxer;
+        }
         auto src = sender.shared_from_this();
+        if (_time == CloseTime::kBeforeCheck) {
+            _ok = src->close(true);
+            return muxer;
+        }
         return shared_ptr<MultiMediaSourceMuxer>(muxer.get(), [this, muxer, src](MultiMediaSourceMuxer *) {
-            if (s_other_poller->isCurrentThread() && ++_count == _times) {
+            if (_time == CloseTime::kClearLater) {
+                auto resume = make_shared<semaphore>();
+                s_poller->async([resume]() { resume->wait(); });
                 _ok = src->close(true);
-                // 等待之前的推流端的线程执行完关流
-                // Wait for the closing to be finished in the thread of the previous publisher
-                s_poller->sync([]() {});
+                s_other_poller->async([resume]() { resume->post(); }, false);
+                return;
             }
+            _ok = src->close(true);
+            // 等待之前的推流端的线程执行完关流
+            // Wait for the closing to be finished in the thread of the previous publisher
+            s_poller->sync([]() {});
         });
     }
-    int _times = 0;
+    CloseTime _time = CloseTime::kBeforeListening;
     mutable atomic<int> _count { 0 };
     mutable atomic<bool> _ok { false };
 };
 
-shared_ptr<CloseAfterQuery> closeAfterQuery(const MediaSource::Ptr &src, int times) {
-    auto listener = make_shared<CloseAfterQuery>();
-    listener->_times = times;
+shared_ptr<CloseWhenQueried> closeWhenQueried(const MediaSource::Ptr &src, CloseTime time) {
+    auto listener = make_shared<CloseWhenQueried>();
+    listener->_time = time;
     listener->setDelegate(src->getMuxer());
     src->MediaSource::setListener(listener);
     return listener;
 }
 
-// 新的推流端取得所有权后、设置监听者前刚好关流，且之前的推流端还没有释放：关流通知的是之前的推流端，因此新的推流端不能继续推到已关闭的源
-// The stream is closed right after a new publisher gets the ownership and right before it sets the listener, and the previous publisher is
-// not released yet: the previous publisher is the one told to close, so the new one must not go on publishing to the closed source
-// times为2时，在设置监听者后的检查刚结束时关流，此时关流通知的是新的推流端，它也不能继续推流
-// If times is 2, it is closed right after the check that follows setting the listener. The new publisher is told to disconnect then, so it does not
-// continue publishing either
-void testCloseBeforeListening(const string &schema, int times) {
-    auto stream = "before_listening_" + schema + to_string(times);
+// 推流端必须断开并释放，之后也没有对象再持有已关闭的源
+// The publisher must be disconnected and released, and nothing holds the closed source after that
+void waitReleased(MediaSource::Ptr &src) {
+    waitFor([&]() { return !src->getMuxer()->getDelegate(); }, "the publisher of the closed source is not released");
+    weak_ptr<MediaSource> weak_src = src;
+    src = nullptr;
+    waitFor([&]() { return weak_src.expired(); }, "the closed source is not released");
+}
+
+// 新的推流端接管期间刚好关流，且之前的推流端还没有释放。设置监听者前关流时，通知的是之前的推流端，因此新的推流端不能继续推到已关闭的源；设置监听者后
+// 关流时，通知的是新的推流端，它也不能继续推流。无论哪种情况，新的推流端都必须释放
+// The stream is closed while a new publisher is taking over, and the previous publisher is not released yet. If it is closed before the listener is
+// set, the previous publisher is the one told to close, so the new one must not go on publishing to the closed source. If it is closed after that, the
+// new publisher is told to disconnect, so it does not continue publishing either. The new publisher must be released in any case
+void testCloseBeforeListening(const string &schema, CloseTime time) {
+    auto stream = "before_listening_" + schema + to_string((int)time);
     Publisher first(schema, stream);
     auto src = findSource(schema, stream);
     // 不让之前的推流端释放
@@ -592,13 +655,15 @@ void testCloseBeforeListening(const string &schema, int times) {
     first.disconnect();
     waitFor([&]() { return src->getOwnership() != nullptr; }, "the publisher is not disconnected");
 
-    auto listener = closeAfterQuery(src, times);
+    auto listener = closeWhenQueried(src, time);
     Publisher second;
     second.publish(schema, stream, 1);
     waitFor([&]() { return second.replied(); }, "no reply of publishing again");
     expect(listener->_ok, "close failed");
-    waitFor([&]() { return second.refused() || (times == 2 && second.closed()); }, "the publisher keeps publishing to the closed source");
+    waitFor([&]() { return second.refused() || (time == CloseTime::kAfterCheck && second.closed()); }, "the publisher keeps publishing to the closed source");
     waitUnregistered(stream);
+    session = nullptr;
+    waitReleased(src);
     Publisher third(schema, stream);
 }
 
@@ -643,18 +708,17 @@ void testRtcContinue() {
 
 // 与testCloseBeforeListening相同，新的推流端是WebRTC；无论是否回复拒绝，它都必须立即释放
 // The same as testCloseBeforeListening, but the new publisher uses WebRTC. It must be released at once, no matter whether it is refused
-void testRtcCloseBeforeListening(int times) {
-    auto stream = "rtc_before_listening" + to_string(times);
+void testRtcCloseBeforeListening(CloseTime time) {
+    auto stream = "rtc_before_listening" + to_string((int)time);
     Publisher first(RTSP_SCHEMA, stream);
     first.drop(stream);
     auto src = findSource(RTSP_SCHEMA, stream);
-    auto muxer = src->getMuxer();
-    auto listener = closeAfterQuery(src, times);
+    auto listener = closeWhenQueried(src, time);
     auto id = publishRtc(stream);
     expect(listener->_ok, "close failed");
-    expect(id.empty() == (times == 1), "unexpected reply of publishing with WebRTC");
-    waitFor([&]() { return !muxer->getDelegate(); }, "the publisher of the closed source is not released");
+    expect(id.empty() == (time != CloseTime::kAfterCheck), "unexpected reply of publishing with WebRTC");
     waitUnregistered(stream);
+    waitReleased(src);
     Publisher third(RTSP_SCHEMA, stream);
 }
 #endif // ENABLE_WEBRTC
@@ -766,6 +830,9 @@ public:
         if (_throw_exception) {
             throw runtime_error("test exception");
         }
+        if (_on_query) {
+            _on_query();
+        }
         lock_guard<mutex> lck(_mtx);
         return _owner ? _owner : MediaSourceEvent::getOwnerPoller(sender);
     }
@@ -794,6 +861,10 @@ public:
         lock_guard<mutex> lck(_mtx);
         return _source_count;
     }
+
+    // 查询归属线程时执行，在使用前设置
+    // Executed when it is asked for the owner thread. It is set before being used
+    function<void()> _on_query;
 
 private:
     atomic<bool> _throw_exception { false };
@@ -824,6 +895,289 @@ void testCloseAfterOwnerChanged() {
     waitFor([&]() { return !listener->pollers().empty(); }, "the listener is not told to close");
     auto pollers = listener->pollers();
     expect(pollers.size() == 1 && pollers[0] == s_other_poller, "the listener is not told to close once in the latest owner thread");
+}
+
+// 创建启用平滑发送的媒体，每次输出都会通知output
+// Create a media with the paced sender enabled, and output is told about each output
+shared_ptr<Device> createPacedDevice(const string &stream, const shared_ptr<MediaSourceEvent> &listener, const MediaSinkInterface::Ptr &output) {
+    NoticeCenter::Instance().addListener(output.get(), Broadcast::kBroadcastCreateMuxer, [&](BroadcastCreateMuxerArgs) { delegate = output; });
+    onceToken token(nullptr, [&]() { delListener(output.get()); });
+    shared_ptr<Device> ret;
+    s_poller->sync([&]() {
+        ret = createDevice(stream, false, 10);
+        ret->setMediaListener(listener);
+        inputAudios(ret, 0, 10);
+    });
+    waitFor([&]() { return sourceCount(stream) == 2; }, "the stream is not registered");
+    return ret;
+}
+
+shared_ptr<CloseListener> createListener(const EventPoller::Ptr &owner) {
+    auto ret = make_shared<CloseListener>();
+    ret->setOwnerPoller(owner);
+    return ret;
+}
+
+// 监听者只在指定的线程被通知关流一次
+// The listener is only told to close once, in the specified thread
+void waitTold(const shared_ptr<CloseListener> &listener, const EventPoller::Ptr &poller) {
+    waitFor([&]() { return !listener->pollers().empty(); }, "the listener is not told to close");
+    s_poller->sync([]() {});
+    s_other_poller->sync([]() {});
+    auto pollers = listener->pollers();
+    expect(pollers.size() == 1 && pollers[0] == poller, "the listener is not told to close once in the owner thread");
+}
+
+size_t senderCount(const shared_ptr<Device> &device) {
+    size_t ret = 0;
+#if defined(ENABLE_RTPPROXY)
+    device->forEachRtpSender([&](const string &, const RtpSender &) { ++ret; });
+#endif // ENABLE_RTPPROXY
+    return ret;
+}
+
+// 关流时就固定归属线程。清空期间才设置的监听者不能再变更它，否则平滑发送和rtp发送会切换到新的线程使用正在清空的对象；该监听者也不会被通知，由
+// continuePublish告知它不能继续推流
+// The owner thread is fixed when the stream is closed. A listener that is set while the objects are being cleared can not change it any more, otherwise
+// the paced sender and the rtp sender switch to the new thread and use the objects that are being cleared. This listener is not told to close either,
+// and continuePublish tells it not to continue publishing
+void testCloseFixesOwner(bool owner_thread) {
+    string stream = string("close_fixes_owner_") + (owner_thread ? "owner" : "other");
+    auto first = createListener(s_poller);
+    auto second = createListener(s_other_poller);
+    auto output = make_shared<Output>();
+    auto device = createPacedDevice(stream, first, output);
+    bool replaced = false, refused = false, fixed = false;
+    size_t senders = 0;
+    int tag;
+    onceToken token(nullptr, [&]() {
+        delListener(&tag);
+        s_poller->sync([&]() { device = nullptr; });
+    });
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (bRegist || replaced || sender.getMediaTuple().stream != stream) {
+            return;
+        }
+        replaced = true;
+        s_other_poller->sync([&]() {
+            device->setMediaListener(second);
+            refused = !device->continuePublish();
+            if (owner_thread) {
+                // 归属线程正在执行本回调，因此还不能登记
+                // The owner thread is executing this callback, so it can not be recorded yet
+                MediaSourceEvent::SendRtpArgs args;
+                args.con_type = MediaSourceEvent::SendRtpArgs::kTcpPassive;
+                args.ssrc = "1";
+                device->startSendRtp(args, [](uint16_t, const SockException &) {});
+                senders = senderCount(device);
+            }
+        });
+        fixed = device->getOwnerPoller(MediaSource::NullMediaSource()) == s_poller;
+        // 平滑发送还缓存着数据，如果切换了线程，很快就会在新的线程输出
+        // The paced sender still caches some data, so it soon outputs in the new thread if it is switched
+        for (int i = 0; i < 20 && output->_poller != s_other_poller.get(); ++i) {
+            this_thread::sleep_for(chrono::milliseconds(10));
+        }
+    });
+    bool closed = false;
+    auto close = [&]() { closed = device->close(MediaSource::NullMediaSource()); };
+    s_poller->sync([&]() {
+        inputAudios(device, 10, 40);
+        if (owner_thread) {
+            close();
+        }
+    });
+    if (!owner_thread) {
+        close();
+    }
+    expect(closed && replaced && refused, "the new publisher is not refused after closing");
+    expect(fixed && output->_poller != s_other_poller.get(), "the owner thread is changed after closing");
+    expect(!senders, "the rtp sender is recorded in another thread while the objects are being cleared");
+    waitTold(first, s_poller);
+    expect(second->pollers().empty(), "the listener that is set after closing is told to close");
+    expect(sourceCount(stream) == 0, "the stream is still registered after being closed");
+}
+
+// 查询归属线程期间已经关流，也不能再变更归属线程
+// The owner thread is not changed either if the stream is closed while the owner thread is being queried
+void testCloseWhileQuerying() {
+    string stream = "close_while_querying";
+    auto listener = createListener(s_poller);
+    shared_ptr<Device> device;
+    onceToken token(nullptr, [&]() { s_poller->sync([&]() { device = nullptr; }); });
+    s_poller->sync([&]() {
+        device = createDevice(stream);
+        device->setMediaListener(listener);
+        inputAudios(device);
+    });
+    bool queried = false, closed = false;
+    listener->_on_query = [&]() {
+        if (!queried) {
+            queried = true;
+            s_poller->sync([&]() { closed = device->close(MediaSource::NullMediaSource()); });
+            listener->setOwnerPoller(s_other_poller);
+        }
+    };
+    auto poller = device->getOwnerPoller(MediaSource::NullMediaSource());
+    expect(closed && poller == s_poller && device->lastOwnerPoller() == s_poller, "the owner thread is changed after closing");
+    waitTold(listener, s_poller);
+}
+
+// 关流查询归属线程期间，监听者被替换，或者变更了归属线程，此时必须重新查询：在最新的归属线程清空，并且只通知最新的监听者
+// The listener is replaced, or its owner thread is changed, while the closing is querying the owner thread. It must be queried again: the objects are
+// cleared in the latest owner thread, and only the latest listener is told
+void testCloseWhenChanging(bool replace, const EventPoller::Ptr &owner) {
+    auto stream = string("close_when_changing_") + (replace ? "listener_" : "owner_") + (owner == s_poller ? "same" : "other");
+    auto first = createListener(s_other_poller);
+    auto second = createListener(owner);
+    auto output = make_shared<Output>();
+    auto device = createPacedDevice(stream, first, output);
+    semaphore outputting, resume;
+    atomic<bool> closed { false };
+    future<void> change;
+    string error;
+    onceToken token(nullptr, [&]() { s_poller->sync([&]() { device = nullptr; }); });
+    output->onNext([&]() {
+        outputting.post();
+        resume.wait();
+    });
+    s_poller->sync([&]() { inputAudios(device, 10, 10); });
+    outputting.wait();
+    try {
+        expect(output->_poller == s_other_poller.get(), "unexpected thread of the output");
+        // 关流时归属线程变更为s_poller，需要等待之前的线程输出结束，因此停留在查询中
+        // The owner thread is changed to s_poller by the closing, which has to wait for the output in the previous thread, so it stays in the query
+        first->setOwnerPoller(s_poller);
+        s_poller->async([&]() { closed = device->close(MediaSource::NullMediaSource()); });
+        waitFor([&]() { return device->lastOwnerPoller() == s_poller; }, "the owner thread is not changed by the closing");
+        change = async(launch::async, [&]() {
+            if (replace) {
+                device->setMediaListener(second);
+            } else {
+                first->setOwnerPoller(owner);
+                device->getOwnerPoller(MediaSource::NullMediaSource());
+            }
+        });
+        waitFor([&]() { return (!replace || device->getDelegate() == second) && device->lastOwnerPoller() == owner; }, "it is not changed again");
+        expect(!closed && !device->isClosed(), "it is closed without waiting for the output in the previous owner thread");
+    } catch (exception &ex) {
+        error = ex.what();
+    }
+    resume.post();
+    if (change.valid()) {
+        change.get();
+    }
+    s_poller->sync([]() {});
+    expect(error.empty(), error);
+    expect(closed, "close failed");
+    waitTold(replace ? second : first, owner);
+    expect(!replace || first->pollers().empty(), "the replaced listener is told to close");
+    expect(sourceCount(stream) == 0, "the stream is still registered after being closed");
+}
+
+// 两个线程同时关流，在注销事件里又关流，都只执行一次
+// The stream is closed by two threads at the same time, and closed again in the unregistration events. The closing is only executed once
+void testCloseTogether() {
+    string stream = "close_together";
+    auto listener = createListener(s_poller);
+    shared_ptr<Device> device;
+    atomic<bool> closed_again { true };
+    int tag;
+    onceToken token(nullptr, [&]() {
+        delListener(&tag);
+        s_poller->sync([&]() { device = nullptr; });
+    });
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (!bRegist && sender.getMediaTuple().stream == stream && !device->close(sender)) {
+            closed_again = false;
+        }
+    });
+    RegistEvents events;
+    s_poller->sync([&]() {
+        device = createDevice(stream, true);
+        device->setMediaListener(listener);
+        inputAudios(device);
+    });
+    // 两个线程都在查询归属线程时才继续，此时都还没有关流
+    // Do not continue until both threads are querying the owner thread, when the stream is not closed by either of them
+    atomic<int> queries { 0 };
+    listener->_on_query = [&]() {
+        ++queries;
+        waitFor([&]() { return queries >= 2; }, "the other thread does not query the owner thread");
+    };
+    auto close = [&]() { return device->close(MediaSource::NullMediaSource()); };
+    auto first = async(launch::async, close);
+    auto second = async(launch::async, close);
+    bool closed = first.get();
+    closed = second.get() && closed;
+    expect(closed && closed_again, "close failed");
+    waitTold(listener, s_poller);
+    expect(events.equal(stream, 1, 1), "unexpected events after closing");
+}
+
+// 在平滑发送的输出回调里关流。如果归属线程已变更，必须等本次输出结束才能在新的归属线程清空，而关流本身不能等待清空
+// The stream is closed in the callback of an output of the paced sender. If the owner thread has been changed, the objects can not be cleared in the new
+// owner thread until this output has finished, and the closing itself can not wait for the clearing
+void testCloseInOutput(bool changed) {
+    string stream = string("close_in_output_") + (changed ? "changed" : "unchanged");
+    auto listener = createListener(s_poller);
+    auto output = make_shared<Output>();
+    auto device = createPacedDevice(stream, listener, output);
+    onceToken token(nullptr, [&]() { s_poller->sync([&]() { device = nullptr; }); });
+    bool closed = false, cleared = false;
+    semaphore done;
+    output->onNext([&]() {
+        if (changed) {
+            listener->setOwnerPoller(s_other_poller);
+        }
+        closed = device->close(MediaSource::NullMediaSource());
+        for (int i = 0; changed && i < 50 && !cleared; ++i) {
+            this_thread::sleep_for(chrono::milliseconds(10));
+            cleared = !listener->pollers().empty();
+        }
+        done.post();
+    });
+    s_poller->sync([&]() { inputAudios(device, 10, 10); });
+    done.wait();
+    expect(closed, "close failed");
+    expect(!cleared, "the objects are cleared before the output in the previous owner thread has finished");
+    waitTold(listener, changed ? s_other_poller : s_poller);
+    expect(sourceCount(stream) == 0, "the stream is still registered after being closed");
+}
+
+// 关流时变更归属线程会打印日志，监听者的其他接口抛异常不能使关流中断
+// It is logged that the owner thread is changed by the closing. The closing should not be interrupted if another interface of the listener throws an
+// exception
+void testCloseWithUrlException() {
+    struct Listener : public CloseListener {
+        string getOriginUrl(MediaSource &sender) const override {
+            if (_throw_on_url) {
+                throw runtime_error("test exception");
+            }
+            return CloseListener::getOriginUrl(sender);
+        }
+        atomic<bool> _throw_on_url { false };
+    };
+    string stream = "close_with_url_exception";
+    auto listener = make_shared<Listener>();
+    listener->setOwnerPoller(s_poller);
+    shared_ptr<Device> device;
+    onceToken token(nullptr, [&]() { s_poller->sync([&]() { device = nullptr; }); });
+    s_poller->sync([&]() {
+        device = createDevice(stream);
+        device->setMediaListener(listener);
+        inputAudios(device);
+    });
+    expect(sourceCount(stream) == 2, "the stream is not registered");
+    listener->_throw_on_url = true;
+    listener->setOwnerPoller(s_other_poller);
+    bool closed = false;
+    try {
+        closed = device->close(MediaSource::NullMediaSource());
+    } catch (exception &) {
+    }
+    expect(closed && sourceCount(stream) == 0, "the closing is interrupted by the exception");
+    waitTold(listener, s_other_poller);
 }
 
 // 归属线程繁忙时在其他线程关流：返回前注销所有协议，可以立即创建同名的流；监听者(例如拉流代理会在此时停止播放器)只在归属线程通知一次
@@ -1272,8 +1626,10 @@ int main() {
         run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });
         run(schema + " close before telling", [&]() { testCloseBeforeTelling(schema); });
         run(schema + " stop after continuing", [&]() { testStopAfterContinue(schema); });
-        run(schema + " close before listening", [&]() { testCloseBeforeListening(schema, 1); });
-        run(schema + " close after listening", [&]() { testCloseBeforeListening(schema, 2); });
+        run(schema + " close before listening", [&]() { testCloseBeforeListening(schema, CloseTime::kBeforeListening); });
+        run(schema + " close before listening and clear later", [&]() { testCloseBeforeListening(schema, CloseTime::kClearLater); });
+        run(schema + " close before checking", [&]() { testCloseBeforeListening(schema, CloseTime::kBeforeCheck); });
+        run(schema + " close after checking", [&]() { testCloseBeforeListening(schema, CloseTime::kAfterCheck); });
         run(schema + " retain before release", [&]() { testRetainBeforeRelease(schema); });
         run(schema + " close when disconnecting", [&]() { testCloseWhenDisconnecting(schema); });
         run(schema + " close in old thread", [&]() { testCloseInOldThread(schema); });
@@ -1282,12 +1638,24 @@ int main() {
     }
 #ifdef ENABLE_WEBRTC
     run("rtc stop after continuing", []() { testRtcContinue(); });
-    run("rtc close before listening", []() { testRtcCloseBeforeListening(1); });
-    run("rtc close after listening", []() { testRtcCloseBeforeListening(2); });
+    run("rtc close before listening", []() { testRtcCloseBeforeListening(CloseTime::kBeforeListening); });
+    run("rtc close before listening and clear later", []() { testRtcCloseBeforeListening(CloseTime::kClearLater); });
+    run("rtc close before checking", []() { testRtcCloseBeforeListening(CloseTime::kBeforeCheck); });
+    run("rtc close after checking", []() { testRtcCloseBeforeListening(CloseTime::kAfterCheck); });
 #endif // ENABLE_WEBRTC
 
     run("close after the owner thread is changed", testCloseAfterOwnerChanged);
     run("close from other thread", testCloseFromOtherThread);
+    run("closing fixes the owner thread", []() { testCloseFixesOwner(true); });
+    run("closing from other thread fixes the owner thread", []() { testCloseFixesOwner(false); });
+    run("close while the owner thread is queried", testCloseWhileQuerying);
+    run("close when the listener is replaced by one in the same thread", []() { testCloseWhenChanging(true, s_poller); });
+    run("close when the listener is replaced by one in another thread", []() { testCloseWhenChanging(true, s_other_poller); });
+    run("close when the owner thread is changed again", []() { testCloseWhenChanging(false, s_other_poller); });
+    run("close by two threads", testCloseTogether);
+    run("close in the output", []() { testCloseInOutput(false); });
+    run("close in the output of the previous owner thread", []() { testCloseInOutput(true); });
+    run("close with exception of the url", testCloseWithUrlException);
     run("close with exception", []() { testCloseWithException(true); });
     run("close with exception from other thread", []() { testCloseWithException(false); });
     run("close unregistered", testCloseUnregistered);

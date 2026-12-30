@@ -705,7 +705,9 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
         {
             std::lock_guard<std::mutex> lck(_mtx_listener);
             listener = _listener.lock();
-            if (!listener) {
+            if (!listener || _closed) {
+                // 关流后归属线程不再变更，因为正在或即将在该线程清空
+                // The owner thread is not changed any more after closing, because the objects are being cleared in it, or will be soon
                 return _poller;
             }
             last = _poller.get();
@@ -740,9 +742,10 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
         EventPoller::Ptr old;
         {
             std::lock_guard<std::mutex> lck(_mtx_listener);
-            if (_listener.owner_before(listener) || listener.owner_before(_listener)) {
-                // 询问期间监听者已被替换，不能用旧的结果覆盖新监听者的归属线程，因此重新询问
-                // The listener has been replaced while it was asked. Its answer must not overwrite the owner thread of the new listener, so ask again
+            if (_closed || _listener.owner_before(listener) || listener.owner_before(_listener)) {
+                // 询问期间已关流；或者监听者已被替换，不能用旧的结果覆盖新监听者的归属线程，因此重新询问
+                // The stream has been closed while the listener was asked, or the listener has been replaced. Its answer must not overwrite the owner
+                // thread of the new listener, so ask again
                 continue;
             }
             old = _poller;
@@ -754,7 +757,7 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
             // The owner thread may be changed by several threads one after the other, so read it again when resetting, instead of using this result
             paced_sender->resetTimer();
         }
-        WarnL << "OwnerPoller changed " << old->getThreadName() << " -> " << poller->getThreadName() << " : " << shortUrl();
+        WarnL << "OwnerPoller changed " << old->getThreadName() << " -> " << poller->getThreadName() << " : " << _tuple.shortUrl();
         return poller;
     }
 }
@@ -773,13 +776,32 @@ static void forbidRegist(const std::shared_ptr<T> &muxer) {
 
 bool MultiMediaSourceMuxer::close(MediaSource &sender) {
     auto src = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
-    // 如果推流端刚取得所有权、还没有设置监听者，它设置后会发现已关流，不会继续推流
-    // If a publisher has just got the ownership and not set the listener yet, it finds that the stream is closed after setting it, and does not
-    // continue publishing
-    if (_closed.exchange(true)) {
-        // 已经关流，不重复通知监听者
-        // It has been closed, do not tell the listener again
-        return true;
+    EventPoller::Ptr poller;
+    std::weak_ptr<MediaSourceEvent> listener;
+    std::shared_ptr<FramePacedSender> paced_sender;
+    while (true) {
+        {
+            std::lock_guard<std::mutex> lck(_mtx_listener);
+            listener = _listener;
+        }
+        poller = getOwnerPoller(sender);
+        std::lock_guard<std::mutex> lck(_mtx_listener);
+        if (_closed) {
+            // 已经关流，不重复通知监听者
+            // It has been closed, do not tell the listener again
+            return true;
+        }
+        if (poller != _poller || _listener.owner_before(listener) || listener.owner_before(_listener)) {
+            // 查询期间被另一个推流端接管，由它的线程关流
+            // Another publisher has taken over during the query, so close it in the thread of that publisher
+            continue;
+        }
+        // 归属线程和需要通知的监听者从此固定。如果推流端刚取得所有权、还没有设置监听者，它设置后会发现已关流，不会继续推流
+        // The owner thread and the listener to be told are fixed from now on. If a publisher has just got the ownership and not set the listener yet,
+        // it finds that the stream is closed after setting it, and does not continue publishing
+        _closed = true;
+        paced_sender = _paced_sender;
+        break;
     }
     if (src) {
         // 必须在推流端断开(释放所有权)之前注销，否则重新推流会继续使用这个源，只剩推流自身的协议
@@ -803,7 +825,6 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
         // sender正在析构，例如在其注销事件里关流
         // The sender is being destroyed, e.g. the stream is closed in its unregistration event
     }
-    auto poller = getOwnerPoller(sender);
     if (!poller->isCurrentThread()) {
         // 返回后可能立即创建同名的流，因此先注销所有协议，否则新流会因为协议已存在而注册失败
         // A stream with the same name may be created right after returning, so unregister all protocols first, otherwise the new stream fails
@@ -820,9 +841,16 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
             }
         }, "", "", _tuple.app, _tuple.stream);
     }
-    poller->async([strong_self, strong_sender]() {
+    poller->async([strong_self, strong_sender, listener, paced_sender]() {
+        if (paced_sender) {
+            // 归属线程可能刚变更为当前线程，因此先等待之前的线程输出结束
+            // The owner thread may have just been changed to the current one, so wait for the output in the previous thread to finish first
+            paced_sender->waitOutput();
+        }
         try {
-            strong_self->MediaSourceEventInterceptor::close(strong_sender ? *strong_sender : MediaSource::NullMediaSource());
+            if (auto strong_listener = listener.lock()) {
+                strong_listener->close(strong_sender ? *strong_sender : MediaSource::NullMediaSource());
+            }
         } catch (std::exception &ex) {
             // 已标记为关流，不会再执行一次，因此监听者抛异常时仍要清空
             // It is marked as closed and this is not executed again, so the objects are still cleared if the listener throws an exception
