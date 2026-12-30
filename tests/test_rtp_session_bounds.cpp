@@ -202,6 +202,18 @@ void testSearchTwoBytes() {
         ret = search(buf, 0, 32 + 14, ssrc);
         expect(!ret.found && ret.offset == 0, "the first rtp should be kept");
     }
+    // 首个rtp之后像ehome私有头的数据，'$'到达后才能排除首个rtp，在此之前必须保留
+    // If the data after the first rtp looks like the ehome private header, the first rtp is only excluded after '$' has arrived, before that it must be kept
+    vector<char> ehome(32 + 256 + 1, 0);
+    writeFramedRtp(ehome, 0, kSSRC);
+    ehome[32] = ehome[32 + 2] = 1;
+    ehome[32 + 256] = '$';
+    for (uint32_t ssrc : { kSSRC, 0u }) {
+        ret = search(ehome, 0, 32 + 256, ssrc);
+        expect(!ret.found && ret.offset == 0, "the first rtp should be kept until '$' after the ehome private header arrives");
+        ret = search(ehome, 0, SIZE_MAX, ssrc);
+        expect(!ret.found && ret.offset > 0, "the first rtp should be excluded by the ehome private header");
+    }
     // 首包的长度小于rtp头，其ssrc的后两个字节同时是下一个包的长度字段
     // The length of the first packet is less than the rtp header, the last two bytes of its ssrc are the length field of the next packet as well
     constexpr uint32_t kOverlapped = 0x1122001e;
