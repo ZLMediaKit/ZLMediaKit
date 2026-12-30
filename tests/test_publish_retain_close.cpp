@@ -1173,6 +1173,49 @@ void testCloseTogether() {
     expect(events.equal(stream, 1, 1), "unexpected events after closing");
 }
 
+// 一个线程关流时还没有注销完所有协议，另一个线程也关流，它返回后也可以立即创建同名的流
+// The stream is closed by another thread while the first one has not unregistered all protocols yet. A stream with the same name can also be created as soon
+// as the second closing has returned
+void testCloseAgain(bool owner_thread) {
+    string stream = string("close_again_") + (owner_thread ? "owner" : "other");
+    auto listener = createListener(s_poller);
+    shared_ptr<Device> device;
+    bool again = false, closed = false;
+    size_t left = 0;
+    int tag;
+    onceToken token(nullptr, [&]() {
+        delListener(&tag);
+        s_poller->sync([&]() { device = nullptr; });
+    });
+    NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastMediaChanged, [&](BroadcastMediaChangedArgs) {
+        if (bRegist || again || sender.getMediaTuple().stream != stream) {
+            return;
+        }
+        again = true;
+        async(launch::async, [&]() {
+            closed = device->close(MediaSource::NullMediaSource());
+            left = sourceCount(stream);
+        }).get();
+    });
+    RegistEvents events;
+    s_poller->sync([&]() {
+        device = createDevice(stream, true);
+        device->setMediaListener(listener);
+        inputAudios(device);
+    });
+    expect(sourceCount(stream) == schemas().size(), "not all protocols are registered");
+    auto close = [&]() { device->close(MediaSource::NullMediaSource()); };
+    if (owner_thread) {
+        s_poller->sync(close);
+    } else {
+        close();
+    }
+    expect(again && closed, "close failed");
+    expect(left == 0, "the stream is still registered after being closed by the second thread");
+    waitTold(listener, s_poller);
+    expect(events.equal(stream, 1, 1), "unexpected events after closing");
+}
+
 // 归属线程变更后，之前的线程可能还在输出。在新的归属线程查询，返回后即可使用复用器，因此必须等输出结束才能返回，即使查询时已经关流，或者监听者无法确定
 // 归属线程
 // The previous owner thread may still be outputting after the owner thread is changed. The muxer can be used after the query returns in the new owner
@@ -1830,6 +1873,8 @@ int main() {
     run("close when the listener is replaced by one in another thread", []() { testCloseWhenChanging(true, s_other_poller); });
     run("close when the owner thread is changed again", []() { testCloseWhenChanging(false, s_other_poller); });
     run("close by two threads", testCloseTogether);
+    run("close again from other thread", []() { testCloseAgain(false); });
+    run("close again while closing in the owner thread", []() { testCloseAgain(true); });
     run("query during the output", []() { testQueryWaitsOutput("unchanged", [](Device &, CloseListener &) {}); });
     run("query during the output after closing", []() {
         testQueryWaitsOutput("closed", [](Device &device, CloseListener &) { device.close(MediaSource::NullMediaSource()); });

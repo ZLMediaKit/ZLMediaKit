@@ -263,6 +263,7 @@ protected:
 
 private:
     void interceptEvents();
+    void unregistSources();
     void createGopCacheIfNeed();
     std::shared_ptr<MediaSinkInterface> makeRecorder(Recorder::type type);
     void setRetainTask(std::shared_ptr<toolkit::EventPoller::DelayTask> task);

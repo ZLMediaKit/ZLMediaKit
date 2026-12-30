@@ -772,6 +772,20 @@ EventPoller::Ptr MultiMediaSourceMuxer::lastOwnerPoller() const {
     return _poller;
 }
 
+void MultiMediaSourceMuxer::unregistSources() {
+    // enableVhost关闭时，媒体源的vhost可能与复用器的不同
+    // The vhost of the sources may be different from the one of the muxer if enableVhost is off
+    MediaSource::for_each_media([this](const MediaSource::Ptr &media) {
+        try {
+            if (media->getMuxer().get() == this) {
+                media->unregist();
+            }
+        } catch (std::exception &ex) {
+            WarnL << "Exception occurred: " << ex.what();
+        }
+    }, "", "", _tuple.app, _tuple.stream);
+}
+
 template <typename T>
 static void forbidRegist(const std::shared_ptr<T> &muxer) {
     if (muxer) {
@@ -790,10 +804,13 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
             listener = _listener;
         }
         poller = getOwnerPoller(sender);
-        std::lock_guard<std::mutex> lck(_mtx_listener);
+        std::unique_lock<std::mutex> lck(_mtx_listener);
         if (_closed) {
-            // 已经关流，不重复通知监听者
-            // It has been closed, do not tell the listener again
+            // 已经关流，不重复通知监听者。另一个线程可能还没有注销完，因此返回前同样要注销所有协议
+            // It has been closed, do not tell the listener again. The other thread may not have unregistered all protocols yet, so unregister them
+            // before returning here, too
+            lck.unlock();
+            unregistSources();
             return true;
         }
         if (poller != _poller || _listener.owner_before(listener) || listener.owner_before(_listener)) {
@@ -834,17 +851,7 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
         // 返回后可能立即创建同名的流，因此先注销所有协议，否则新流会因为协议已存在而注册失败
         // A stream with the same name may be created right after returning, so unregister all protocols first, otherwise the new stream fails
         // to register them because they already exist
-        // enableVhost关闭时，媒体源的vhost可能与复用器的不同
-        // The vhost of the sources may be different from the one of the muxer if enableVhost is off
-        MediaSource::for_each_media([this](const MediaSource::Ptr &media) {
-            try {
-                if (media->getMuxer().get() == this) {
-                    media->unregist();
-                }
-            } catch (std::exception &ex) {
-                WarnL << "Exception occurred: " << ex.what();
-            }
-        }, "", "", _tuple.app, _tuple.stream);
+        unregistSources();
     }
     poller->async([strong_self, strong_sender, listener, paced_sender]() {
         if (paced_sender) {
