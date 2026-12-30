@@ -737,6 +737,10 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
             return poller;
         }
         EventPoller::Ptr old;
+        // 询问期间平滑发送可能已重建，旧的在解锁后才释放，因为释放它缓存的帧时可能执行用户回调
+        // The paced sender may have been created again while the listener was asked. The old one is released after unlocking, because a user callback may
+        // be executed when its cached frames are released
+        std::shared_ptr<FramePacedSender> current_sender;
         {
             std::lock_guard<std::mutex> lck(_mtx_listener);
             if (_listener.owner_before(listener) || listener.owner_before(_listener)) {
@@ -746,12 +750,12 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
             }
             old = _poller;
             _poller = poller;
-            paced_sender = _paced_sender;
+            current_sender = _paced_sender;
         }
-        if (paced_sender) {
+        if (current_sender) {
             // 多个线程可能先后变更归属线程，因此重置时再读取一次，而不是使用本次的结果
             // The owner thread may be changed by several threads one after the other, so read it again when resetting, instead of using this result
-            paced_sender->resetTimer();
+            current_sender->resetTimer();
         }
         WarnL << "OwnerPoller changed " << old->getThreadName() << " -> " << poller->getThreadName() << " : " << shortUrl();
         return poller;
