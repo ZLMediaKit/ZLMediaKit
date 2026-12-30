@@ -180,6 +180,12 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
     // first rtp is cut off, its length may happen to end before one of the later packets, which looks like another format. The position of the packet after that
     // one is given by its own length, and does not match this format
     static constexpr int kFollowingCount = 2;
+    // 首个rtp之后最多检查的帧数。流中可能夹有私有数据或空帧，正常接收时只是忽略，因此搜索时也跳过，但不计入上面的包数；每个rtp之后有两个这样的帧时，需要检查6个。
+    // ssrc未知时，被跳过的数据可能正是错误位置的证据，因此不跳过
+    // The maximum number of frames which are checked after the first rtp. There may be private data or empty frames in the stream. They are just ignored while
+    // receiving normally, so the search skips them as well, but does not count them as the packets above; if two of them follow each rtp, 6 frames have to be
+    // checked. If the ssrc is unknown, the skipped data may be the very evidence of a wrong position, so nothing is skipped
+    const int max_frames = ssrc ? 3 * kFollowingCount : kFollowingCount;
 
     found = false;
     // 首个因数据不够而无法判断的位置
@@ -204,20 +210,19 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
             const size_t max_len = 1024 * rtpMaxSize + (interleaved ? 1 : 0);
             auto cur = pos;
             int following = 0;
-            bool same_ssrc = false;
-            for (; following < kFollowingCount; ++following) {
+            bool same_ssrc = false, confirmed = false;
+            for (int i = 0; i < max_frames && !confirmed; ++i) {
                 size_t rtp_len = (uint8_t)data[cur] << 8 | (uint8_t)data[cur + 1];
                 if (rtp_len > max_len) {
-                    // 首个rtp之后的超长包如果ssrc也相同(循环后检查)，就是流中真实的包，读到它的长度时会重新搜索，因此不必再检查其后的包，否则会连首个rtp一起丢弃
-                    // If a packet that is too large follows the first rtp and has the same ssrc (checked after the loop), it is a real packet of the stream,
-                    // and the search starts again when its length is read, so the packets after it are not checked, otherwise the first rtp would be discarded
-                    // as well
-                    following = kFollowingCount;
+                    // 恢复后读到超长的长度时会重新搜索，因此不必再检查其后的数据；如果首个rtp之后已有相同ssrc的rtp，它就是流中真实的包，不能丢弃
+                    // The search starts again when a length that is too large is read after the recovery, so the data after it is not checked. If there is already an
+                    // rtp with the same ssrc after the first one, the first one is a real packet of the stream and must not be discarded
+                    confirmed = same_ssrc;
                     break;
                 }
-                // 首个必须是rtp，其后的可能是rtcp
-                // The first one must be rtp, the later ones may be rtcp
-                if (rtp_len < (following ? kMinRtcpSize : kHeaderSize)) {
+                // 首个必须是rtp，其后的可能是rtcp；ssrc已知时还可能是任意长度的其他数据
+                // The first one must be rtp, the later ones may be rtcp, or any other data of any length if the ssrc is known
+                if (rtp_len < (i == 0 ? kHeaderSize : (ssrc ? 0 : kMinRtcpSize))) {
                     break;
                 }
                 cur += kLengthSize + rtp_len + prefix_size;
@@ -225,12 +230,20 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
                     pending = (std::min)(pending, pos);
                     break;
                 }
+                if ((interleaved && data[cur - kInterleavedSize] != '$')
+                    || (prefix_size > kInterleavedSize && !isEhome(data + cur - prefix_size, prefix_size))) {
+                    break;
+                }
                 auto next_rtp = data + cur + kLengthSize;
                 // 也可能是rtcp，两者的版本号位置相同
                 // It may be rtcp as well, the version is at the same position in both of them
-                if ((uint8_t)next_rtp[0] >> 6 != RtpPacket::kRtpVersion || (interleaved && data[cur - kInterleavedSize] != '$')
-                    || (prefix_size > kInterleavedSize && !isEhome(data + cur - prefix_size, prefix_size))) {
-                    break;
+                if ((uint8_t)next_rtp[0] >> 6 != RtpPacket::kRtpVersion) {
+                    // 以'$'或ehome私有头开头时，说明实际上不是2字节的rtp头
+                    // If it begins with '$' or the ehome private header, it is not the 2-byte rtp header in fact
+                    if (!ssrc || (!interleaved && (data[cur] == '$' || isEhome(data + cur, len - cur)))) {
+                        break;
+                    }
+                    continue;
                 }
                 uint32_t next_ssrc = 0;
                 getSSRC(next_rtp, kHeaderSize, next_ssrc);
@@ -239,10 +252,11 @@ const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, b
                 // each other as well, there may be another packet between them
                 uint16_t seq_diff = ((uint8_t)next_rtp[2] << 8 | (uint8_t)next_rtp[3]) - ((uint8_t)rtp[2] << 8 | (uint8_t)rtp[3]);
                 same_ssrc = same_ssrc || (next_ssrc == rtp_ssrc && (ssrc || (seq_diff && seq_diff <= kFollowingCount)));
+                // 其他的可以是rtcp或其他ssrc的rtp
+                // The others may be rtcp or rtp with another ssrc
+                confirmed = ++following >= kFollowingCount && same_ssrc;
             }
-            // 其中一个可以是rtcp或其他ssrc的rtp
-            // One of them may be rtcp or rtp with another ssrc
-            if (following == kFollowingCount && same_ssrc) {
+            if (confirmed) {
                 found = true;
                 return data + pos - (interleaved ? kInterleavedSize : 0);
             }
