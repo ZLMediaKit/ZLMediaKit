@@ -719,7 +719,35 @@ bool MultiMediaSourceMuxer::close(MediaSource &sender) {
 #if defined(ENABLE_RTPPROXY)
     _rtp_sender.clear();
 #endif // ENABLE_RTPPROXY
+    // 推流端断开后保留的媒体源也要释放，否则观看它的播放器会一直等到保留到期
+    // The source kept after the publisher is disconnected is also released, otherwise its viewers would wait until the time is up
+    setRetainTask(nullptr);
     return true;
+}
+
+void MultiMediaSourceMuxer::retainSource(const EventPoller::Ptr &poller, uint32_t ms) {
+    auto src = _track_listener.lock();
+    // 同时取消上一个推流端断开时的任务
+    // The task of the previous publisher is cancelled at the same time
+    setRetainTask(poller->doDelayTask(ms, [src]() { return 0; }));
+    if (_closed) {
+        // 登记任务之前已经关流
+        // The stream is closed before the task is recorded
+        setRetainTask(nullptr);
+    }
+}
+
+void MultiMediaSourceMuxer::setRetainTask(std::shared_ptr<EventPoller::DelayTask> task) {
+    std::weak_ptr<EventPoller::DelayTask> old = task;
+    {
+        std::lock_guard<std::mutex> lck(_mtx_retain);
+        _retain_task.swap(old);
+    }
+    if (auto strong_old = old.lock()) {
+        // 可能会释放媒体源，因此不能持锁
+        // The source may be released here, so do not hold the lock
+        strong_old->cancel();
+    }
 }
 
 std::shared_ptr<MultiMediaSourceMuxer> MultiMediaSourceMuxer::getMuxer(MediaSource &sender) const {

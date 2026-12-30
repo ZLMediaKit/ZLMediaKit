@@ -94,8 +94,8 @@ MediaSource::~MediaSource() {
     }
 }
 
-// 媒体源关流后可能还没有释放，不能再注册、被接管或触发无人观看事件
-// The source may not be released yet after being closed; it can not be registered, taken over or trigger the none reader event again
+// 媒体源关流后可能还没有释放，不能再注册或被接管
+// The source may not be released yet after being closed; it can not be registered or taken over again
 static bool isClosed(const MediaSource &src) {
     try {
         auto muxer = src.getMuxer();
@@ -776,12 +776,6 @@ void MediaSourceEvent::onReaderChanged(MediaSource &sender, int size){
         if (strong_sender->totalReaderCount()) {
             // 还有人观看该视频，不触发关闭事件  [AUTO-TRANSLATED:7f2f6ed3]
             // Someone is still watching this video, so the close event is not triggered.
-            return false;
-        }
-
-        if (isClosed(*strong_sender)) {
-            // 此时可能已有同名的新流
-            // There may already be a new stream with the same name
             return false;
         }
 

@@ -134,13 +134,13 @@ void WebRtcPusher::onDestory() {
     }
 
     if (_push_src && _continue_push_ms) {
+        // 延时注销流
+        // Delay to log out the stream
+        _push_src->getMuxer()->retainSource(getPoller(), _continue_push_ms);
         // 取消所有权  [AUTO-TRANSLATED:4895d8fa]
         // Cancel ownership
         _push_src_ownership = nullptr;
-        // 延时10秒注销流  [AUTO-TRANSLATED:e1bb11f9]
-        // Delay 10 seconds to log out the stream
-        auto push_src = std::move(_push_src);
-        getPoller()->doDelayTask(_continue_push_ms, [push_src]() { return 0; });
+        _push_src = nullptr;
     }
     WebRtcTransportImp::onDestory();
 }

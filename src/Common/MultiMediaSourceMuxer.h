@@ -12,6 +12,7 @@
 #define ZLMEDIAKIT_MULTIMEDIASOURCEMUXER_H
 
 #include <atomic>
+#include <mutex>
 #include "Common/Stamp.h"
 #include "Common/MediaSource.h"
 #include "Common/MediaSink.h"
@@ -191,6 +192,20 @@ public:
     const ProtocolOption &getOption() const;
     const MediaTuple &getMediaTuple() const;
     bool isClosed() const { return _closed; }
+
+    /**
+     * 推流端断开后，保留媒体源一段时间以便断连续推；如果期间关流，则不再保留，其观众随之断开
+     * 必须在释放媒体源的所有权之前调用，否则可能已被其他推流端接管
+     * @param poller 定时器所在线程
+     * @param ms 保留时间
+     * Keep the source for a while after the publisher is disconnected, so that it can continue publishing. If the stream is closed in the meantime,
+     * the source is not kept any more, and its viewers are disconnected
+     * It must be called before the ownership of the source is released, otherwise another publisher may have taken it over
+     * @param poller The thread of the timer
+     * @param ms The time to keep it
+     */
+    void retainSource(const toolkit::EventPoller::Ptr &poller, uint32_t ms);
+
     std::string shortUrl() const;
 #if defined(ENABLE_RTPPROXY)
     void forEachRtpSender(const std::function<void(const std::string &ssrc, const RtpSender &sender)> &cb) const;
@@ -233,6 +248,7 @@ protected:
     bool onTrackFrame_l(const Frame::Ptr &frame);
 
 private:
+    void setRetainTask(std::shared_ptr<toolkit::EventPoller::DelayTask> task);
     void createGopCacheIfNeed();
     std::shared_ptr<MediaSinkInterface> makeRecorder(Recorder::type type);
 
@@ -241,6 +257,10 @@ private:
     bool _create_in_poller = false;
     bool _video_key_pos = false;
     std::atomic<bool> _closed { false };
+    // 保留媒体源的定时任务，推流端断开和关流可能在不同线程
+    // The delayed task that keeps the source; the publisher may be disconnected and the stream may be closed in different threads
+    std::mutex _mtx_retain;
+    std::weak_ptr<toolkit::EventPoller::DelayTask> _retain_task;
     float _dur_sec;
     std::function<void(const Frame::Ptr &frame)> _on_frame;
     std::shared_ptr<class FramePacedSender> _paced_sender;

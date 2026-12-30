@@ -245,6 +245,9 @@ void testCloseRetained(const string &schema) {
             }
             waitFor([&]() { return events.equal(stream, 1, 1); }, "the stream is still registered after being closed");
         }
+        // 观众随关流断开，不会等到保留到期
+        // The viewer is disconnected by closing, not after the time to keep it is up
+        waitFor([&]() { return viewer->detached(); }, "the viewer of the closed stream is not disconnected");
         {
             // 关流后可以改用其他协议推流
             // Another protocol can be used to publish after closing
@@ -267,10 +270,11 @@ void testCloseRetained(const string &schema) {
     }
 }
 
-// 保留期间没有关流，重新推流后继续使用原来的媒体源；之后关流不受之前的保留影响
-// The source is used again if it is not closed, and closing it later is not affected by the previous disconnections
-void testContinue(const string &schema) {
-    auto stream = "continue_" + schema;
+// 保留期间没有关流，重新推流后继续使用原来的媒体源；之后关流不受之前的保留影响，再次断开后也一样
+// The source is used again if it is not closed, and closing it later is not affected by the previous disconnections, neither if the publisher
+// is disconnected again
+void testContinue(const string &schema, bool drop) {
+    auto stream = "continue_" + schema + (drop ? "_drop" : "");
     RegistEvents events;
     {
         Publisher first(schema, stream);
@@ -280,8 +284,12 @@ void testContinue(const string &schema) {
         auto packets = viewer.packets();
         waitFor([&]() { return viewer.packets() > packets + 5; }, "the viewer does not receive data after publishing again");
         expect(!viewer.detached() && events.equal(stream, 1, 0), "the stream is interrupted");
+        if (drop) {
+            second.drop(stream);
+        }
         expect(closeStream(schema, stream), "close failed");
         waitUnregistered(stream);
+        waitFor([&]() { return viewer.detached(); }, "the viewer of the closed stream is not disconnected");
     }
     Publisher third(schema, stream);
     waitFor([&]() { return events.equal(stream, 2, 1); }, "unexpected events after publishing again");
@@ -414,6 +422,7 @@ void testCloseBeforeListening(const string &schema) {
 void testCloseWhenDisconnecting(const string &schema) {
     auto stream = "disconnecting_" + schema;
     Publisher first(schema, stream);
+    Viewer viewer(schema, stream);
     int tag;
     NoticeCenter::Instance().addListener(&tag, Broadcast::kBroadcastFlowReport, [schema, stream](BroadcastFlowReportArgs) {
         if (auto src = findSource(schema, stream)) {
@@ -423,6 +432,7 @@ void testCloseWhenDisconnecting(const string &schema) {
     onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(&tag, Broadcast::kBroadcastFlowReport); });
     first.disconnect();
     waitUnregistered(stream);
+    waitFor([&]() { return viewer.detached(); }, "the viewer of the closed stream is not disconnected");
 }
 
 // 保留到期后释放媒体源；如果期间已经关流并重新推流，不影响同名的新流
@@ -525,7 +535,8 @@ int main() {
     };
     for (string schema : { RTMP_SCHEMA, RTSP_SCHEMA }) {
         run(schema + " close retained", [&]() { testCloseRetained(schema); });
-        run(schema + " continue and close", [&]() { testContinue(schema); });
+        run(schema + " continue and close", [&]() { testContinue(schema, false); });
+        run(schema + " continue, disconnect and close", [&]() { testContinue(schema, true); });
         run(schema + " close and publish", [&]() { testCloseAndPublish(schema); });
         run(schema + " listener when taking over", [&]() { testTakeOverListener(schema); });
         run(schema + " close when taking over", [&]() { testCloseWhenTakingOver(schema); });

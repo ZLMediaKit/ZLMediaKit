@@ -39,11 +39,11 @@ void RtmpSession::onError(const SockException& err) {
 
     //如果是主动关闭的，那么不延迟注销
     if (_push_src && _continue_push_ms && err.getErrCode() != Err_shutdown) {
+        //延时注销流
+        _push_src->getMuxer()->retainSource(getPoller(), _continue_push_ms);
         //取消所有权
         _push_src_ownership = nullptr;
-        //延时10秒注销流
-        auto push_src = std::move(_push_src);
-        getPoller()->doDelayTask(_continue_push_ms, [push_src]() { return 0; });
+        _push_src = nullptr;
     }
 }
 
