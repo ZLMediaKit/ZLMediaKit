@@ -350,8 +350,8 @@ void testTakeOverListener(const string &schema) {
     waitUnregistered(stream);
 }
 
-// 新的推流端已取得所有权，但尚未设置事件监听器时关流，不能只清空协议输出
-// The outputs should not be cleared alone if the stream is closed when a new publisher has got the ownership but not set the listener yet
+// 新的推流端已取得所有权，但尚未设置事件监听器时，也必须能关流，不能只清空协议输出
+// The stream must be closed even if a new publisher has got the ownership but not set the listener yet, not only the outputs
 void testCloseWhenTakingOver(const string &schema) {
     auto stream = "taking_over_" + schema;
     Publisher first(schema, stream);
@@ -359,10 +359,10 @@ void testCloseWhenTakingOver(const string &schema) {
     auto src = findSource(schema, stream);
     auto ownership = src->getOwnership();
     expect(ownership != nullptr, "can not get the ownership of the kept source");
-    expect(!closeStream(schema, stream) && sourceCount(stream) == schemas().size(), "only the outputs are closed");
+    expect(closeStream(schema, stream) && sourceCount(stream) == 0, "the stream is not closed");
     ownership = nullptr;
-    expect(closeStream(schema, stream), "close failed");
-    waitUnregistered(stream);
+    expect(!src->getOwnership(), "the closed stream can still be taken over");
+    Publisher second(schema, stream);
 }
 
 // 新的推流端取得所有权后、设置监听者前刚好关流，且之前的推流端还没有释放：关流通知的是之前的推流端，因此新的推流端不能继续推到已关闭的源

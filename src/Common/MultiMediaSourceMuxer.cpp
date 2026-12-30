@@ -694,16 +694,13 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
 
 bool MultiMediaSourceMuxer::close(MediaSource &sender) {
     auto src = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
-    if (src && !_closed) {
-        auto ownership = src->getOwnership();
-        if (!ownership && !getDelegate()) {
-            // 刚被断连续推的推流端接管，但还不能通知它断开
-            // It has just been taken over by a publisher that continues publishing, which can not be told to disconnect yet
-            return false;
-        }
+    if (src) {
         // 必须在推流端断开(释放所有权)之前注销，否则重新推流会继续使用这个源，只剩推流自身的协议
         // Unregister it before the publisher is disconnected, which releases the ownership; otherwise the next publisher uses this source
         // again, and only the protocol of the publisher is left
+        // 如果推流端刚取得所有权、还没有设置监听者，它设置后会发现已关流，不会继续推流
+        // If a publisher has just got the ownership and not set the listener yet, it finds that the stream is closed after setting it, and does
+        // not continue publishing
         _closed = true;
         try {
             src->unregist();
