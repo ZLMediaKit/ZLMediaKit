@@ -589,7 +589,7 @@ void testDestroySameName(bool regist) {
         // 新源在当前线程析构，此时其他线程必须能查找媒体源
         // The new source is destroyed in the current thread, and other threads must be able to find sources now
         ++hit;
-        finds.emplace_back(async(launch::async, []() { MediaSource::find(RTMP_SCHEMA, DEFAULT_VHOST, "destroy_same_name", "none"); }));
+        finds.emplace_back(async(launch::async, []() { MediaSource::find(RTMP_SCHEMA, DEFAULT_VHOST, "destroy_same_name", string("none")); }));
         locked += finds.back().wait_for(chrono::seconds(1)) != future_status::ready;
     });
     onceToken token(nullptr, [&]() { delListener(&tuple); });
