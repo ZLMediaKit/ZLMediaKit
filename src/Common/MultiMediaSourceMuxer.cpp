@@ -611,7 +611,10 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
         strong_self->getOwnerPoller(MediaSource::NullMediaSource())->async([=]() {
             auto range = strong_self->_rtp_sender.equal_range(ssrc);
             for (auto it = range.first; it != range.second; ++it) {
-                if (std::get<1>(it->second).lock() == weak_sender.lock()) {
+                // 发送者可能都已销毁，因此比较弱引用本身
+                // The senders may have been destroyed, so compare the weak references themselves
+                auto &sender = std::get<1>(it->second);
+                if (!sender.owner_before(weak_sender) && !weak_sender.owner_before(sender)) {
                     on_found(*strong_self, it);
                     break;
                 }

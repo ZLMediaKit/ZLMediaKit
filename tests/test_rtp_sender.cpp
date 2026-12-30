@@ -928,6 +928,68 @@ void testReplace() {
     }
 }
 
+// 归属线程变更后，已被取代并销毁的发送者才处理断开，此时另一个连接失败的发送者也已销毁但尚未移除，不能误认为是它
+// After the owning thread has changed, the disconnection of a sender is only handled after it has been replaced and destroyed. By then another one which failed to
+// connect has been destroyed too, but it is not removed yet, and must not be mistaken for the disconnected one
+void testDisconnectAfterDestroyed() {
+    auto source = std::make_shared<LiveSource>();
+    source->start();
+    StoppedCounter stopped;
+    auto poller = source->poller();
+    auto owner = getOtherPoller(poller);
+    auto old_peer = std::make_shared<Peer>(true);
+    Peer peer(true);
+    source->startSend(makeArgs(SendRtpArgs::kTcpActive, old_peer->port()));
+    waitFor([&]() {
+        source->input(1);
+        return old_peer->receive() != -1;
+    }, "the first sending is not received");
+
+    // 新的归属线程依次执行: 取代旧的发送者、处理旧的断开、移除连接失败的；前两步之前各等待一次
+    // The new owning thread replaces the old sender, handles its disconnection and removes the one which failed, in this order; it waits before each of the
+    // first two steps
+    promise<void> replace, handle;
+    auto wait_for = [&](promise<void> &event) {
+        auto future = event.get_future().share();
+        owner->async([future]() { future.wait(); }, false);
+    };
+    wait_for(replace);
+    std::shared_ptr<StartResult> result, failed;
+    {
+        DnsBlocker blocker;
+        poller->sync([&]() {
+            result = source->startAsync(makeArgs(SendRtpArgs::kTcpActive, peer.port()));
+            auto args = makeArgs(SendRtpArgs::kUdpActive, 9);
+            args.dst_url = string(300, 'a');
+            failed = source->startAsync(args);
+            source->setPoller(owner);
+        });
+        result->check(Err_success, "replace the old sender");
+        poller->sync([]() {});
+        wait_for(handle);
+        s_logs->clear();
+        old_peer = nullptr;
+        waitFor([&]() { return !s_logs->find("send rtp connection lost").empty(); }, "the disconnection is not found");
+        // 断开的回调延后一次循环执行
+        // The callback of the disconnection is deferred to the next loop
+        poller->sync([]() {});
+        poller->sync([]() {});
+    }
+    failed->check(Err_other, "the domain name is too long");
+    replace.set_value();
+    // 等待两个发送者销毁：持有它们的任务在下一次循环之前释放
+    // Wait until both senders are destroyed: the tasks holding them are released before the next loop
+    waitFor([&]() { return source->muxer().totalReaderCount() == 1; }, "the old sender is not replaced");
+    for (int i = 0; i < 2; ++i) {
+        WorkThreadPool::Instance().for_each([](const TaskExecutor::Ptr &executor) { executor->sync([]() {}); });
+        poller->sync([]() {});
+    }
+    handle.set_value();
+    if (source->senderCount("1") != 1 || stopped.count()) {
+        throw runtime_error("the disconnection of a replaced sender should be ignored");
+    }
+}
+
 // 开始失败，或被动模式等待连接超时，都不留下发送者
 // No sender is left if the start fails, or if the waiting for the connection in the passive modes times out
 void testStartFailed() {
@@ -1574,6 +1636,7 @@ int main() {
         }
         testStopWhileConnecting();
         testReplace();
+        testDisconnectAfterDestroyed();
         testStartFailed();
         testTalk(false);
         testTalk(true);
