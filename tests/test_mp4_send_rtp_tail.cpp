@@ -30,6 +30,7 @@
 #include "Record/MP4Reader.h"
 #include "Util/File.h"
 #include "Util/NoticeCenter.h"
+#include "Util/logger.h"
 #include "ext-codec/H264.h"
 
 using namespace std;
@@ -340,6 +341,9 @@ void testWithoutStream(const string &path) {
 
 int main() {
 #if defined(ENABLE_MP4) && defined(ENABLE_RTPPROXY)
+    // 日志统一由写线程输出，避免多线程同步写日志
+    // The logs are written by a single thread, so that they are not written by several threads at the same time
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     // 避开系统为对外连接分配的随机端口
     // Avoid the random ports that the system allocates for outgoing connections
     mINI::Instance()[RtpProxy::kPortRange] = "20000-30000";
