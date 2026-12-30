@@ -28,6 +28,7 @@ public:
     using Ptr = std::shared_ptr<RtpSender>;
 
     RtpSender(toolkit::EventPoller::Ptr poller = nullptr);
+    ~RtpSender() override;
 
     /**
      * 开始发送ps-rtp包
@@ -94,17 +95,8 @@ public:
     void setOnClose(std::function<void(const toolkit::SockException &ex)> on_close);
 
     /**
-     * 停止发送，须在所属线程执行。之后不再触发发送中断事件；如果源流因对端接收过慢而被本对象暂停，则恢复它
-     * @param send_last_frame 是否发送缓存的最后一帧
-     * Stop sending, it must be called in the thread of this sender. No event of the interrupted sending is triggered after that. If the source
-     * has been paused by this sender because the peer receives too slowly, it is resumed
-     * @param send_last_frame Whether to send the cached last frame
-     */
-    void stop(bool send_last_frame);
-
-    /**
-     * 获取所属线程，即创建与停止时的线程，不受源流归属线程变更的影响；对讲时socket借自收流，其线程可能不同
-     * Get the thread in which this sender is created and stopped, it does not change with the owning thread of the source;
+     * 获取所属线程，即创建时指定的线程，不随源流的归属线程变更；对讲时socket借自收流，其线程可能不同
+     * Get the thread it belongs to, which is specified when it is created and does not change with the owning thread of the source;
      * for the voice talk the socket is borrowed from the receiving, and its thread may be different
      */
     const toolkit::EventPoller::Ptr &getPoller() const { return _poller; }

@@ -51,7 +51,6 @@ public:
     };
 
     MultiMediaSourceMuxer(const MediaTuple& tuple, float dur_sec = 0.0,const ProtocolOption &option = ProtocolOption());
-    ~MultiMediaSourceMuxer() override;
 
     /**
      * 设置事件监听器
@@ -165,6 +164,13 @@ public:
     bool stopSendRtp(const std::string &ssrc);
 
     /**
+     * 发送rtp发送者缓存的最后一帧，须在归属线程执行；只在源流正常结束时调用，否则默认丢弃，因为那时可能已用相同ssrc发送其他流
+     * Send the last frame cached by the rtp senders, it must be called in the owning thread. It is only called when the source ends normally,
+     * otherwise the frame is discarded, because another stream may already be sent with the same ssrc by then
+     */
+    void flush() override;
+
+    /**
      * 获取所属线程
      * Get the thread it belongs to
      
@@ -234,20 +240,6 @@ protected:
 
 private:
     void createGopCacheIfNeed();
-#if defined(ENABLE_RTPPROXY)
-    /**
-     * 移除rtp发送者
-     * @param ssrc 为空时移除全部
-     * @param discard_last_frame 是否丢弃最后一帧，相同ssrc的新发送可能已开始时(被新发送者替换、源流被主动关闭)须丢弃
-     * @return 移除的个数
-     * Remove the rtp senders
-     * @param ssrc All of them are removed if it is empty
-     * @param discard_last_frame Whether to discard their last frame, it must be discarded if a new sending with the same ssrc may have started
-     * (replaced by a new sender, or the source is closed actively)
-     * @return The number of the removed senders
-     */
-    size_t removeRtpSender(const std::string &ssrc, bool discard_last_frame = false);
-#endif // ENABLE_RTPPROXY
     std::shared_ptr<MediaSinkInterface> makeRecorder(Recorder::type type);
 
 private:

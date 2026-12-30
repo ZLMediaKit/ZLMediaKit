@@ -28,24 +28,14 @@ RtpSender::RtpSender(EventPoller::Ptr poller) {
     _socket_rtp = Socket::createSocket(_poller, false);
 }
 
-void RtpSender::stop(bool send_last_frame) {
-    _on_close = nullptr;
-    if (_source_paused) {
-        if (auto muxer = _muxer.lock()) {
-            // 可能归属线程发生变更；延后执行，防止在移除发送者的过程中重入
-            // The owning thread may change; it is deferred, so that the removal of the senders is not reentered
-            muxer->getOwnerPoller(MediaSource::NullMediaSource())->async([muxer]() { muxer->pause(MediaSource::NullMediaSource(), false); }, false);
-        }
-    }
-    // 之后不能再暂停源流，否则没有机会恢复了
-    // The source must not be paused any more after that, because it could not be resumed
-    _muxer.reset();
-    if (send_last_frame) {
-        try {
-            flush();
-        } catch (std::exception &ex) {
-            WarnL << "Exception occurred: " << ex.what();
-        }
+RtpSender::~RtpSender() {
+    auto muxer = _source_paused ? _muxer.lock() : nullptr;
+    if (muxer) {
+        // 访问成员的任务都持有强引用，执行到此处时均已结束，因此可在任意线程析构。
+        // 恢复源流须在其归属线程(可能已变更)；延后执行，防止在移除发送者的过程中重入
+        // All the tasks accessing the members hold a strong reference and have finished by now, so it can be destroyed in any thread.
+        // The source is resumed in its owning thread (it may have changed); it is deferred, so that the removal of the senders is not reentered
+        muxer->getOwnerPoller(MediaSource::NullMediaSource())->async([muxer]() { muxer->pause(MediaSource::NullMediaSource(), false); }, false);
     }
 }
 
@@ -222,8 +212,14 @@ void RtpSender::startSend(const MediaSourceEvent &sender, const MediaSourceEvent
             return;
         }
         _socket_rtp = std::move(sock);
-        // 借用收流的socket，只能在其所属线程访问
-        // The socket is borrowed from the receiving, it can only be accessed in its own thread
+        if (_args.enable_origin_recv_limit) {
+            // socket借自收流，不能设置其回调，也就无法在恢复可写时恢复源流
+            // The socket is borrowed from the receiving, its callbacks must not be set, so the source could not be resumed when it is writable again
+            WarnL << "enable_origin_recv_limit is not supported by the voice talk, ignored, ssrc: " << _args.ssrc;
+            _args.enable_origin_recv_limit = false;
+        }
+        // 借用的socket只能在其所属线程访问
+        // The borrowed socket can only be accessed in its own thread
         _socket_rtp->getPoller()->async([weak_self, cb]() {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
@@ -337,12 +333,12 @@ void RtpSender::onConnect() {
         });
     }
 
-    if (_socket_rtp->sockType() == toolkit::SockNum::Sock_TCP) {
+    if (_args.enable_origin_recv_limit && _socket_rtp->sockType() == toolkit::SockNum::Sock_TCP) {
         // rtp 端口是TCP端口，转发速度应当控制收流速度
         std::weak_ptr<RtpSender> weak_self = shared_from_this();
         _socket_rtp->setOnFlush([weak_self]() {
             if (auto strong_self = weak_self.lock()) {
-                strong_self->_poller->async([strong_self]() { strong_self->pauseSource(false); });
+                strong_self->pauseSource(false);
                 return true;
             }
             return false;
@@ -386,8 +382,10 @@ void RtpSender::flush() {
     if (_interface) {
         try {
             _interface->flush();
-        } catch (const std::length_error &ex) {
-            WarnL << "Skipping oversized buffered RTP frame: " << ex.what();
+        } catch (const std::exception &ex) {
+            // 不能影响停止发送
+            // It must not prevent the sending from being stopped
+            WarnL << "Skipping the buffered RTP frame: " << ex.what();
         }
     }
 }
@@ -403,12 +401,18 @@ bool RtpSender::inputFrame(const Frame::Ptr &frame) {
     if (!_is_connect) {
         return false;
     }
+    bool ret = false;
     try {
-        return _interface->inputFrame(frame);
+        ret = _interface->inputFrame(frame);
     } catch (const std::length_error &ex) {
         WarnL << "Skipping oversized RTP frame: " << ex.what();
-        return false;
     }
+    // 不在onFlushRtpList里检查，因为停止时发送最后一帧不应暂停源流
+    // It is not checked in onFlushRtpList, because sending the last frame when it is stopped should not pause the source
+    if (_args.enable_origin_recv_limit && _socket_rtp->sockType() == toolkit::SockNum::Sock_TCP && _socket_rtp->isSocketBusy()) {
+        pauseSource(true);
+    }
+    return ret;
 }
 
 void RtpSender::onSendRtpUdp(const toolkit::Buffer::Ptr &buf, bool check) {
@@ -496,10 +500,6 @@ void RtpSender::onFlushRtpList(shared_ptr<List<Buffer::Ptr>> rtp_list) {
                 default: CHECK(0);
             }
         });
-        if (_args.enable_origin_recv_limit && _socket_rtp->sockType() == toolkit::SockNum::Sock_TCP && _socket_rtp->isSocketBusy()) {
-            auto strong_self = shared_from_this();
-            _poller->async([strong_self]() { strong_self->pauseSource(true); });
-        }
     };
     // 已在socket所属线程时直接发送，不必每次都创建异步任务
     // Send directly if it is already in the thread of the socket, so that no asynchronous task is created each time

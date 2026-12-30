@@ -308,13 +308,6 @@ void PlayerProxy::setDirectProxy() {
 
 PlayerProxy::~PlayerProxy() {
     _timer.reset();
-    if (_muxer) {
-        // 拉流自行结束时会先释放_muxer，此处仍存在说明代理是被主动删除的(例如delStreamProxy)，须在归属线程主动关闭
-        // _muxer is released first if the pulling ends by itself. It still exists here, so the proxy is deleted actively (for example
-        // delStreamProxy), and it must be closed actively in the owning thread
-        auto muxer = std::move(_muxer);
-        getPoller()->async([muxer]() { muxer->close(MediaSource::NullMediaSource()); });
-    }
     // 避免析构时, 忘记回调api请求  [AUTO-TRANSLATED:1ad9ad52]
     // Avoid forgetting to callback api request when destructing
     if (_on_play) {
