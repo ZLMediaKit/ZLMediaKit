@@ -9,12 +9,14 @@
  */
 
 // mp4点播通过rtp发送回归用例
-// 覆盖: 文件读完后，最后一批数据应发送完再销毁，不能丢失文件末尾；视频的最后一帧应在读取后立即发送，而不是等到销毁时。
+// 覆盖: 文件读完后，最后一批数据应发送完再销毁，不能丢失文件末尾；视频的最后一帧应在读取后立即发送，而不是等到销毁时；循环读取时应从头开始。
 // Regression test for sending an mp4 file by rtp: after the file is read to the end, the last batch of data should be sent before the destruction, and
-// the end of the file must not be lost; the last frame of the video should be sent as soon as it is read, rather than when the file is destroyed.
+// the end of the file must not be lost; the last frame of the video should be sent as soon as it is read, rather than when the file is destroyed; a
+// repeated file should start from the beginning again.
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -143,13 +145,28 @@ public:
         args.ssrc = to_string(_sock->get_local_port());
         args.dst_url = "127.0.0.1";
         args.dst_port = _sock->get_local_port();
-        src.startSendRtp(args, [](uint16_t, const SockException &) {});
+        auto started = _started;
+        src.startSendRtp(args, [started](uint16_t, const SockException &ex) { started->set_value(ex); });
+    }
+
+    // 等待开始发送的结果；不能在开始发送的线程等待
+    // Wait for the result of starting the sending; it must not be waited for in the thread that starts it
+    void waitStarted() {
+        auto result = _started->get_future();
+        if (result.wait_for(chrono::seconds(10)) != future_status::ready) {
+            throw runtime_error("timeout: start sending");
+        }
+        auto ex = result.get();
+        if (ex) {
+            throw runtime_error(string("start sending failed: ") + ex.what());
+        }
     }
 
     atomic<int> last_frame { -1 };
 
 private:
     Socket::Ptr _sock;
+    std::shared_ptr<promise<SockException>> _started = std::make_shared<promise<SockException>>();
 };
 
 ProtocolOption makeOption() {
@@ -184,13 +201,19 @@ void testAudio(const string &path) {
     src->getOwnerPoller()->async([src, &after_event]() { after_event.startSend(*src, SendRtpArgs::kRtpES, true, 8); });
     src = nullptr;
 
+    in_event.waitStarted();
+    after_event.waitStarted();
     waitFor([&]() { return in_event.last_frame >= 0 && after_event.last_frame >= 0; }, "no rtp received");
     waitFor([&]() { return !findSource(tuple); }, "the file is not finished");
-    this_thread::sleep_for(chrono::milliseconds(200));
 
     // 打包时最多缓存100毫秒，允许缺少，但不能缺少最后一次读取的全部数据(约400毫秒)
     // At most 100ms is cached for packing and may be missing, but the whole data of the last reading (about 400ms) must not be missing
     for (auto receiver : { &in_event, &after_event }) {
+        // 接收线程可能未及时调度，因此等待
+        // The receiving thread may not be scheduled in time, so wait for it
+        for (int i = 0; i < 1000 && receiver->last_frame < kFrameCount - 10; ++i) {
+            this_thread::sleep_for(chrono::milliseconds(10));
+        }
         if (receiver->last_frame < kFrameCount - 10) {
             throw runtime_error("the end of the file is lost, last frame: " + to_string(receiver->last_frame) + ", total: " + to_string(kFrameCount)
                                 + (receiver == &in_event ? ", sent in the event" : ""));
@@ -229,6 +252,9 @@ void testVideo(const string &path) {
         return true;
     });
     reader->startReadMP4(100);
+    for (auto receiver : { &es, &ps, &ts, &no_audio }) {
+        receiver->waitStarted();
+    }
 
     // 文件中间只预读一帧，且不提前发送缓存的帧
     // In the middle of the file only one frame is read ahead, and the cached frame is not sent in advance
@@ -248,6 +274,29 @@ void testVideo(const string &path) {
         throw runtime_error("the last frame is only sent at the end of the file");
     }
     waitFor([&]() { return !findSource(tuple); }, "the file is not finished");
+}
+
+// 循环读取时，读完后应从头开始，而不是关闭
+// If the file is repeated, it should start from the beginning after it is read to the end, instead of being closed
+void testRepeat(const string &path) {
+    MediaTuple tuple { DEFAULT_VHOST, "live", "test", "" };
+    auto reader = std::make_shared<MP4Reader>(tuple, path, makeOption());
+    reader->startReadMP4(10, true, true);
+    MediaSource::Ptr src;
+    waitFor([&]() { return (src = findSource(tuple)) != nullptr; }, "media source not found");
+    Receiver receiver;
+    auto poller = src->getOwnerPoller();
+    poller->sync([&]() { receiver.startSend(*src, SendRtpArgs::kRtpPS, false, 96); });
+    src = nullptr;
+    receiver.waitStarted();
+
+    waitFor([&]() { return receiver.last_frame == kVideoFrameCount - 1; }, "the last frame is not received before the file is repeated");
+    waitFor([&]() { return receiver.last_frame < kVideoFrameCount - 1; }, "the file is not repeated");
+    waitFor([&]() { return receiver.last_frame == kVideoFrameCount - 1; }, "the last frame is not received after the file is repeated");
+    poller->sync([&]() {
+        reader->stopReadMP4();
+        reader = nullptr;
+    });
 }
 
 // 流名为空时只解复用，读完后也应正常销毁
@@ -272,6 +321,7 @@ int main() {
         testAudio(path);
         makeVideoMP4(path);
         testVideo(path);
+        testRepeat(path);
         testWithoutStream(path);
     } catch (const std::exception &ex) {
         cerr << "test_mp4_send_rtp_tail failed: " << ex.what() << endl;
