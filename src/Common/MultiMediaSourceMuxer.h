@@ -257,7 +257,12 @@ protected:
     bool onTrackFrame(const Frame::Ptr &frame) override;
     bool onTrackFrame_l(const Frame::Ptr &frame);
 
+    // 最近一次获取到的归属线程，不询问监听者
+    // The owner thread that was got last time, without asking the listener
+    toolkit::EventPoller::Ptr lastOwnerPoller() const;
+
 private:
+    void interceptEvents();
     void createGopCacheIfNeed();
     std::shared_ptr<MediaSinkInterface> makeRecorder(Recorder::type type);
     void setRetainTask(std::shared_ptr<toolkit::EventPoller::DelayTask> task);

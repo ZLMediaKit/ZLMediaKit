@@ -14,6 +14,7 @@
 #include <string>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <functional>
 #include "Util/mini.h"
 #include "Network/Socket.h"
@@ -362,7 +363,11 @@ public:
     std::shared_ptr<MultiMediaSourceMuxer> getMuxer(MediaSource &sender) const override;
     std::shared_ptr<RtpProcess> getRtpProcess(MediaSource &sender) const override;
 
-private:
+protected:
+    // 断连续推时，监听者在新推流端的线程替换，此时其他线程可能正在读取，例如为了切换到归属线程；持锁时只能复制或替换，不能调用外部代码
+    // When a publisher continues publishing, the listener is replaced in its thread, while other threads may be reading it, e.g. to switch to
+    // the owner thread; only copy or replace when it is locked, and never call external code
+    mutable std::mutex _mtx_listener;
     std::weak_ptr<MediaSourceEvent> _listener;
 };
 
@@ -555,6 +560,10 @@ private:
     // 触发媒体事件  [AUTO-TRANSLATED:0c2f9ae6]
     // Trigger media events
     void emitEvent(bool regist);
+    // 获取监听者的强引用；监听者可能同时被其他线程替换，只能通过此函数或getListener()读取
+    // Get a strong reference of the listener. It may be replaced by another thread at the same time, so only read it by this function or
+    // getListener()
+    std::shared_ptr<MediaSourceEvent> lockListener() const;
 
 protected:
     toolkit::BytesSpeed _speed[TrackMax];
@@ -566,6 +575,7 @@ private:
     time_t _create_stamp;
     toolkit::Ticker _ticker;
     std::string _schema;
+    mutable std::mutex _mtx_listener;
     std::weak_ptr<MediaSourceEvent> _listener;
     // 对象个数统计  [AUTO-TRANSLATED:f4a012d0]
     // Object count statistics

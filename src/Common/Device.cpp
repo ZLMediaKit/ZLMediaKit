@@ -142,7 +142,9 @@ bool DevChannel::initAudio(const AudioInfo &info) {
 bool DevChannel::inputFrame(const Frame::Ptr &frame) {
     auto cached_frame = Frame::getCacheAbleFrame(frame);
     weak_ptr<MultiMediaSourceMuxer> weak_self = shared_from_this();
-    getOwnerPoller(MediaSource::NullMediaSource())->async([weak_self, cached_frame]() {
+    // 归属线程在设置监听者或有人查询时更新，不必每帧都询问监听者
+    // The owner thread is updated when the listener is set or anyone queries it, so there is no need to ask the listener for each frame
+    lastOwnerPoller()->async([weak_self, cached_frame]() {
         if (auto strong_self = weak_self.lock()) {
             strong_self->MultiMediaSourceMuxer::inputFrame(cached_frame);
         }
