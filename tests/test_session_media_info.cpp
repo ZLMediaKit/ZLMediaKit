@@ -1132,7 +1132,11 @@ void testRtspPublishOthers(const EventPoller::Ptr &poller) {
         announce(server, client, 3, "push_b");
         server.events.finish("push_a");
         client->checkRtspResponse(2, "200 OK");
-        setupTracks(poller, client, "push_a.sdp", 4);
+        // 正在推流时被拒绝的请求也不能改变
+        // The request refused when publishing can not change it either
+        sendData(poller, client, makeAnnounce("push_b", 4, true));
+        client->checkRtspResponse(4, "406 Not Acceptable");
+        setupTracks(poller, client, "push_a.sdp", 5);
     });
 
     // 推流的流名、参数取自ANNOUNCE，不能沿用之前请求的
