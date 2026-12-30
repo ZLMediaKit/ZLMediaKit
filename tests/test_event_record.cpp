@@ -17,7 +17,6 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
 
 #include "Common/MultiMediaSourceMuxer.h"
 #include "Common/config.h"
