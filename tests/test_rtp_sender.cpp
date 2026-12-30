@@ -26,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -180,7 +181,7 @@ public:
     void startSend(const SendRtpArgs &args) {
         auto result = std::make_shared<promise<SockException>>();
         auto poller = _poller;
-        _poller->async([&]() {
+        _poller->async([this, args, result, poller]() {
             _muxer->startSendRtp(args, [result, poller](uint16_t, const SockException &ex) {
                 result->set_value(poller->isCurrentThread() ? ex : SockException(Err_other, "the callback is not in the thread of the sender"));
             });
@@ -414,7 +415,9 @@ void testPause(PauseMode mode) {
         case PauseMode::kStop: {
             // 恢复源流的回调里可以再次停止发送
             // The sending can be stopped again in the callback of resuming the source
-            source->setOnResume([&]() { source->stopSend(args.ssrc); });
+            auto ptr = source.get();
+            auto ssrc = args.ssrc;
+            source->setOnResume([ptr, ssrc]() { ptr->stopSend(ssrc); });
             source->stopSend(args.ssrc);
             break;
         }
@@ -422,15 +425,16 @@ void testPause(PauseMode mode) {
             // 旧线程正在暂停源流时，在新的归属线程停止发送
             // Stop the sending in the new owning thread while the old thread is pausing the source
             auto old_poller = source->poller();
-            promise<void> pausing, unblock;
+            auto pausing = std::make_shared<promise<void>>();
+            promise<void> unblock;
             auto unblocked = unblock.get_future().share();
-            source->setOnPause([&pausing, unblocked]() {
-                pausing.set_value();
+            source->setOnPause([pausing, unblocked]() {
+                pausing->set_value();
                 unblocked.wait();
             });
             source->setPoller(getOtherPoller(old_poller));
             source->input(1);
-            if (pausing.get_future().wait_for(chrono::seconds(10)) != future_status::ready) {
+            if (pausing->get_future().wait_for(chrono::seconds(10)) != future_status::ready) {
                 throw runtime_error("the source should be paused again by the old thread, " + name);
             }
             source->stopSend(args.ssrc);
@@ -480,8 +484,8 @@ void testPause(PauseMode mode) {
 }
 
 // 归属线程变更后读完文件并立即销毁源流，此时发送者的线程繁忙，尚未收到最后一帧
-// After the owning thread has changed, the file is read to the end and the source is destroyed at once, while the thread of the sender is busy and has not received
-// the last frame yet
+// After the owning thread has changed, the file is read to the end and the source is destroyed at once, while the thread of the sender is busy and has not
+// received the last frame yet
 void testFinishInOtherThread() {
     auto source = std::make_shared<LiveSource>();
     source->start();
@@ -531,6 +535,7 @@ public:
             throw runtime_error("bind udp port failed");
         }
         atomic<size_t> count { 0 };
+        std::shared_ptr<void> closer(nullptr, [&](void *) { poller->sync([&]() { sock = nullptr; }); });
         sock->setOnRead([&](Buffer::Ptr &buf, struct sockaddr *, int) {
             string packet(buf->data(), buf->size());
             if (_tcp) {
@@ -546,7 +551,6 @@ public:
         source->startSend(args);
         source->input(kFrameCount);
         waitFor([&]() { return count >= (kFrameCount - 1) * 3u; }, "record the packets");
-        poller->sync([&]() { sock = nullptr; });
     }
 
     ~Device() { disconnect(); }
@@ -650,11 +654,19 @@ void testTalk(bool tcp) {
     source->start();
 
     auto server = std::make_shared<RtpServer>();
+    std::exception_ptr start_ex;
     recv_poller->sync([&]() {
-        // 端口不能共用，否则设备的包可能被其他进程收走
-        // The port must not be shared, otherwise the packets of the device may be received by another process
-        server->start(0, "127.0.0.1", MediaTuple { DEFAULT_VHOST, "live", "device", "" }, tcp ? RtpServer::PASSIVE : RtpServer::NONE, false);
+        try {
+            // 端口不能共用，否则设备的包可能被其他进程收走
+            // The port must not be shared, otherwise the packets of the device may be received by another process
+            server->start(0, "127.0.0.1", MediaTuple { DEFAULT_VHOST, "live", "device", "" }, tcp ? RtpServer::PASSIVE : RtpServer::NONE, false);
+        } catch (...) {
+            start_ex = std::current_exception();
+        }
     });
+    if (start_ex) {
+        std::rethrow_exception(start_ex);
+    }
     Device device(pollers[2], tcp);
     StoppedCounter stopped;
 
@@ -697,14 +709,14 @@ void testTalk(bool tcp) {
 
     // 收流线程繁忙时，对讲等到该线程空闲后才开始
     // If the receiving thread is busy, the voice talk only starts after it is idle
-    atomic<bool> busy { true };
-    recv_poller->async([&]() {
+    auto busy = std::make_shared<atomic<bool>>(true);
+    recv_poller->async([busy]() {
         this_thread::sleep_for(chrono::milliseconds(100));
-        busy = false;
+        *busy = false;
     }, false);
     s_logs->clear();
     source->startSend(args);
-    if (busy) {
+    if (*busy) {
         throw runtime_error("the receiving socket is accessed in another thread when the sending starts, " + name);
     }
     if (weak_token.expired()) {
@@ -731,6 +743,7 @@ void testTalk(bool tcp) {
             }
         });
     };
+    std::shared_ptr<void> counting(nullptr, [&](void *) { recv_poller->sync([&]() { sock->setOnSendResult(nullptr); }); });
     recv_poller->sync(count_send);
     for (int i = 0; i < kFrameCount; ++i) {
         device.send();
@@ -742,7 +755,7 @@ void testTalk(bool tcp) {
     source->endSend(args.ssrc);
     waitFor([&]() { return device.received(source->lastIndex()); }, "the last frame is not received, " + name);
 
-    recv_poller->sync([&]() { sock->setOnSendResult(nullptr); });
+    counting = nullptr;
     if (!in_sock_thread) {
         throw runtime_error("the voice talk is not sent in the thread of the receiving socket, " + name);
     }
@@ -874,6 +887,15 @@ void testTalk(bool tcp) {
         }
         connect();
     }
+
+    // 等待连接释放，否则可能在程序退出时才析构，此时其使用的静态变量已释放
+    // Wait until the connection is released, otherwise it may only be destroyed while the program exits, when the static variables used by it have been
+    // released
+    weak_ptr<Socket> weak_sock = sock;
+    sock = nullptr;
+    server = nullptr;
+    device.disconnect();
+    waitFor([&]() { return weak_sock.expired(); }, "the connection is not released, " + name);
 }
 
 } // namespace
@@ -906,7 +928,9 @@ int main() {
         testTalk(true);
     } catch (const std::exception &ex) {
         cerr << "test_rtp_sender failed: " << ex.what() << endl;
-        return 1;
+        // 其他线程可能仍在运行并使用静态变量，因此直接退出，不析构它们
+        // Other threads may still be running and use the static variables, so exit directly without destroying them
+        std::_Exit(1);
     }
 #endif // defined(ENABLE_RTPPROXY)
     cout << "test_rtp_sender passed" << endl;
