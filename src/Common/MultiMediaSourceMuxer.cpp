@@ -302,6 +302,15 @@ void MultiMediaSourceMuxer::setMediaListener(const std::weak_ptr<MediaSourceEven
     if (_hls) {
         _hls->setListener(self);
     }
+
+    try {
+        // 立即切换到新监听者的归属线程，不必等到有人查询
+        // Switch to the owner thread of the new listener at once, instead of when anyone queries it
+        getOwnerPoller(MediaSource::NullMediaSource());
+    } catch (std::exception &) {
+        // 监听者暂时没有归属线程，例如没有socket的RtpProcess，继续使用之前的
+        // The listener has no owner thread for now, e.g. a RtpProcess without a socket, so keep using the previous one
+    }
 }
 
 void MultiMediaSourceMuxer::setTrackListener(const std::weak_ptr<Listener> &listener) {
@@ -672,33 +681,49 @@ MultiMediaSourceMuxer::RingType::RingReader::Ptr MultiMediaSourceMuxer::getFrame
 }
 
 EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
-    EventPoller::Ptr poller;
-    if (auto listener = getDelegate()) {
+    while (true) {
+        std::shared_ptr<MediaSourceEvent> listener;
+        EventPoller *last;
+        {
+            std::lock_guard<std::mutex> lck(_mtx_listener);
+            listener = _listener.lock();
+            if (!listener) {
+                return _poller;
+            }
+            last = _poller.get();
+        }
+        EventPoller::Ptr poller;
         try {
             poller = listener->getOwnerPoller(sender);
         } catch (MediaSourceEvent::NotImplemented &) {
             // listener未重载getOwnerPoller  [AUTO-TRANSLATED:0ebf2e53]
             // Listener did not reload getOwnerPoller
+            return lastOwnerPoller();
         }
-    }
-    EventPoller::Ptr old;
-    std::shared_ptr<FramePacedSender> paced_sender;
-    {
-        std::lock_guard<std::mutex> lck(_mtx_listener);
-        if (!poller || poller == _poller) {
-            return _poller;
+        if (poller.get() == last) {
+            return poller;
         }
-        old = std::move(_poller);
-        _poller = poller;
-        paced_sender = _paced_sender;
+        EventPoller::Ptr old;
+        std::shared_ptr<FramePacedSender> paced_sender;
+        {
+            std::lock_guard<std::mutex> lck(_mtx_listener);
+            if (_listener.owner_before(listener) || listener.owner_before(_listener)) {
+                // 询问期间监听者已被替换，不能用旧的结果覆盖新监听者的归属线程，因此重新询问
+                // The listener has been replaced while it was asked. Its answer must not overwrite the owner thread of the new listener, so ask again
+                continue;
+            }
+            old = _poller;
+            _poller = poller;
+            paced_sender = _paced_sender;
+        }
+        if (paced_sender) {
+            // 多个线程可能先后变更归属线程，因此重置时再读取一次，而不是使用本次的结果
+            // The owner thread may be changed by several threads one after the other, so read it again when resetting, instead of using this result
+            paced_sender->resetTimer([this]() { return lastOwnerPoller(); });
+        }
+        WarnL << "OwnerPoller changed " << old->getThreadName() << " -> " << poller->getThreadName() << " : " << shortUrl();
+        return poller;
     }
-    WarnL << "OwnerPoller changed " << old->getThreadName() << " -> " << poller->getThreadName() << " : " << shortUrl();
-    if (paced_sender) {
-        // 多个线程可能先后变更归属线程，因此重置时再读取一次，而不是使用本次的结果
-        // The owner thread may be changed by several threads one after the other, so read it again when resetting, instead of using this result
-        paced_sender->resetTimer([this]() { return lastOwnerPoller(); });
-    }
-    return poller;
 }
 
 EventPoller::Ptr MultiMediaSourceMuxer::lastOwnerPoller() const {

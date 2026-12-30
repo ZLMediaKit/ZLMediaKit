@@ -368,10 +368,6 @@ protected:
     // When a publisher continues publishing, the listener is replaced in its thread, while other threads may be reading it, e.g. to switch to
     // the owner thread; only copy or replace when it is locked, and never call external code
     mutable std::mutex _mtx_listener;
-
-private:
-    // 只能通过getDelegate()读取
-    // It can only be read by getDelegate()
     std::weak_ptr<MediaSourceEvent> _listener;
 };
 

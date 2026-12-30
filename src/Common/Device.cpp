@@ -162,13 +162,6 @@ void DevChannel::addTrackCompleted() {
     getOwnerPoller(MediaSource::NullMediaSource())->sync([&]() { MultiMediaSourceMuxer::addTrackCompleted(); });
 }
 
-void DevChannel::setMediaListener(const std::weak_ptr<MediaSourceEvent> &listener) {
-    MultiMediaSourceMuxer::setMediaListener(listener);
-    // 之后的帧立即改为在监听者的归属线程输入
-    // The following frames are input in the owner thread of the listener at once
-    getOwnerPoller(MediaSource::NullMediaSource());
-}
-
 MediaOriginType DevChannel::getOriginType(MediaSource &sender) const {
     return MediaOriginType::device_chn;
 }

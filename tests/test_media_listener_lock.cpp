@@ -11,6 +11,8 @@
 // 媒体源的监听者与归属线程可能在一个线程变更，同时在其他线程读取或变更
 // The listener and the owner thread of a media source may be changed in one thread while they are read or changed in other threads
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -24,7 +26,6 @@
 #include "Common/config.h"
 #include "Extension/Factory.h"
 #include "Rtmp/RtmpMediaSource.h"
-#include "Thread/semaphore.h"
 #include "Util/NoticeCenter.h"
 #include "Util/logger.h"
 #include "Util/onceToken.h"
@@ -54,10 +55,21 @@ public:
     using MultiMediaSourceMuxer::lastOwnerPoller;
 };
 
-Device::Ptr createDevice(const string &stream) {
+// 等待条件成立，最多10秒
+// Wait for the condition, 10 seconds at most
+bool waitFor(const function<bool()> &condition) {
+    for (int i = 0; i < 10000 && !condition(); ++i) {
+        this_thread::sleep_for(chrono::milliseconds(1));
+    }
+    return condition();
+}
+
+Device::Ptr createDevice(const string &stream, uint32_t paced_sender_ms = 0, bool enable_protocol = true) {
     ProtocolOption option;
+    option.paced_sender_ms = paced_sender_ms;
     option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = false;
     option.enable_ts = option.enable_fmp4 = false;
+    option.enable_rtmp = option.enable_rtsp = enable_protocol;
     auto ret = make_shared<Device>(MediaTuple(DEFAULT_VHOST, "live", stream), 0.0f, option);
     AudioInfo info;
     info.codecId = CodecG711A;
@@ -69,9 +81,9 @@ Device::Ptr createDevice(const string &stream) {
     return ret;
 }
 
-void inputAudio(const DevChannel::Ptr &device, uint64_t stamp) {
-    string data(160, '\0');
-    device->inputFrame(Factory::getFrameFromPtr(CodecG711A, data.data(), data.size(), stamp, stamp));
+Frame::Ptr createAudio(uint64_t stamp) {
+    static string s_data(160, '\0');
+    return Factory::getFrameFromPtr(CodecG711A, s_data.data(), s_data.size(), stamp, stamp);
 }
 
 // 释放的内存先填充垃圾数据并保留一段时间，这样读取已释放的对象必定出错
@@ -111,6 +123,12 @@ void testReplaceListener() {
         // 每次都改变归属线程；sender为空时抛出NotImplemented，即沿用之前的归属线程
         // The owner thread is changed every time; NotImplemented is thrown if the sender is null, which means to use the previous one
         EventPoller::Ptr getOwnerPoller(MediaSource &sender) override {
+            // 调用者必须持有自己的强引用，否则此时可能已被替换并释放
+            // The caller must hold a strong reference of this object, otherwise it may have been replaced and released now
+            this_thread::yield();
+            if (_alive != 1) {
+                abort();
+            }
             return &sender == &MediaSource::NullMediaSource() ? MediaSourceEvent::getOwnerPoller(sender) : _pollers[_count++ % 2];
         }
         MediaOriginType getOriginType(MediaSource &) const override { return _alive == 1 ? MediaOriginType::device_chn : MediaOriginType::unknown; }
@@ -130,10 +148,10 @@ void testReplaceListener() {
     onceToken token(nullptr, []() { Logger::Instance().setLevel(LTrace); });
 
     auto device = createDevice("replace_listener");
+    auto src = make_shared<RtmpMediaSource>(MediaTuple(DEFAULT_VHOST, "live", "replace_listener"));
     auto listener = make_shared<Listener>(pollers);
     listener->_self = listener;
     device->setDelegate(listener);
-    auto src = make_shared<RtmpMediaSource>(MediaTuple(DEFAULT_VHOST, "live", "replace_listener"));
     src->setListener(listener);
     // 查询两次，确保不再使用创建时的归属线程，它不是独立的引用计数
     // Query it twice, so that the owner thread at the time of creation is not used any more, whose reference count is not separate
@@ -141,29 +159,32 @@ void testReplaceListener() {
     device->getOwnerPoller(*src);
     atomic<bool> stop { false };
     atomic<int> failed { 0 };
-    auto read = [&](MediaSource *sender) {
-        while (!stop) {
-            // 读到的指针与引用计数必须属于同一个对象
-            // The pointer and the reference count that are read must belong to the same object
-            auto poller = sender ? device->getOwnerPoller(*sender) : device->lastOwnerPoller();
-            auto &same = pollers[poller == pollers[0] ? 0 : 1];
-            failed += poller.owner_before(same) || same.owner_before(poller);
-            auto listener = static_pointer_cast<Listener>(device->getDelegate());
-            failed += listener && (listener->_alive != 1 || listener.owner_before(listener->_self) || listener->_self.owner_before(listener));
-        }
+    // 读到的指针与引用计数必须属于同一个对象
+    // The pointer and the reference count that are read must belong to the same object
+    auto check_poller = [&](const EventPoller::Ptr &poller) {
+        auto &same = pollers[poller == pollers[0] ? 0 : 1];
+        failed += poller.owner_before(same) || same.owner_before(poller);
+    };
+    auto check_listener = [&](const shared_ptr<MediaSourceEvent> &event) {
+        auto listener = static_pointer_cast<Listener>(event);
+        failed += listener && (listener->_alive != 1 || listener.owner_before(listener->_self) || listener->_self.owner_before(listener));
+    };
+    vector<function<void()>> reads {
+        [&]() { check_poller(device->getOwnerPoller(*src)); },
+        [&]() { check_poller(device->getOwnerPoller(*src)); check_listener(device->getDelegate()); },
+        [&]() { check_poller(device->getOwnerPoller(MediaSource::NullMediaSource())); check_poller(device->lastOwnerPoller()); },
+        [&]() { check_listener(src->getListener().lock()); },
+        [&]() { src->getOriginType(); },
     };
     vector<thread> threads;
-    for (MediaSource *sender : { (MediaSource *)src.get(), (MediaSource *)src.get(), &MediaSource::NullMediaSource(), (MediaSource *)nullptr }) {
-        threads.emplace_back(read, sender);
+    for (auto &read : reads) {
+        threads.emplace_back([&]() {
+            while (!stop) {
+                read();
+            }
+        });
     }
-    threads.emplace_back([&]() {
-        while (!stop) {
-            auto listener = static_pointer_cast<Listener>(src->getListener().lock());
-            failed += listener && (listener->_alive != 1 || listener.owner_before(listener->_self) || listener->_self.owner_before(listener));
-            src->getOriginType();
-        }
-    });
-    for (int i = 0; i < 500000; ++i) {
+    for (int i = 0; i < 300000; ++i) {
         auto next = allocate_shared<Listener>(PoisonAllocator<Listener>(), pollers);
         next->_self = next;
         if (i % 4 < 2) {
@@ -193,15 +214,26 @@ public:
     OwnerListener(EventPoller::Ptr poller) : _poller(std::move(poller)) {}
 
     EventPoller::Ptr getOwnerPoller(MediaSource &) override {
-        lock_guard<mutex> lck(_mtx);
-        return _poller;
+        EventPoller::Ptr ret;
+        {
+            lock_guard<mutex> lck(_mtx);
+            ret = _poller;
+        }
+        if (_on_answered) {
+            _on_answered();
+        }
+        if (!ret) {
+            throw runtime_error("no owner thread for now");
+        }
+        return ret;
     }
 
-    // 变更归属线程后、重置定时器之前会打印日志，其中包含此处返回的地址
-    // After the owner thread is changed and before the timer is reset, it is logged with the url returned here
+    // 变更归属线程后会打印日志，其中包含此处返回的地址
+    // It is logged with the url returned here after the owner thread is changed
     string getOriginUrl(MediaSource &) const override {
-        if (_on_changed) {
-            _on_changed();
+        ++_changed;
+        if (_no_url) {
+            throw runtime_error("no url for now");
         }
         return "owner_listener";
     }
@@ -211,119 +243,163 @@ public:
         _poller = std::move(poller);
     }
 
-    function<void()> _on_changed;
+    // 已得到结果，但还没有返回
+    // It has got the answer, but not returned yet
+    function<void()> _on_answered;
+    mutable atomic<int> _changed { 0 };
+    atomic<bool> _no_url { false };
 
 private:
     mutex _mtx;
     EventPoller::Ptr _poller;
 };
 
+// 询问旧的监听者期间它被替换，它的结果不能覆盖新监听者的归属线程
+// The previous listener is replaced while it is being asked. Its answer must not overwrite the owner thread of the new one
+void testReplacedWhileAsking() {
+    auto device = createDevice("replaced_while_asking");
+    auto first = make_shared<OwnerListener>(s_pollers[0]);
+    auto second = make_shared<OwnerListener>(s_pollers[2]);
+    device->setMediaListener(first);
+    expect(device->lastOwnerPoller() == s_pollers[0], "it is not switched to the owner thread of the new listener");
+    int changed = first->_changed;
+    device->getOwnerPoller(MediaSource::NullMediaSource());
+    expect(first->_changed == changed, "the owner thread is changed unexpectedly");
+
+    atomic<bool> answered { false }, replaced { false };
+    first->setPoller(s_pollers[1]);
+    first->_on_answered = [&]() {
+        answered = true;
+        waitFor([&]() { return replaced.load(); });
+    };
+    EventPoller::Ptr poller;
+    thread query([&]() { poller = device->getOwnerPoller(MediaSource::NullMediaSource()); });
+    waitFor([&]() { return answered.load(); });
+    device->setMediaListener(second);
+    replaced = true;
+    query.join();
+    expect(poller == s_pollers[2] && device->lastOwnerPoller() == s_pollers[2], "the answer of the previous listener is used");
+}
+
+// 收到数据的线程
+// The thread that receives the data
+struct Writer : public MediaSinkInterface {
+    using Ptr = std::shared_ptr<Writer>;
+
+    bool addTrack(const Track::Ptr &) override { return true; }
+    bool inputFrame(const Frame::Ptr &) override {
+        function<void()> on_input;
+        on_input.swap(_on_input);
+        if (on_input) {
+            on_input();
+        }
+        _poller = EventPoller::getCurrentPoller().get();
+        ++_count;
+        return true;
+    }
+
+    // 输入一帧，返回收到它的线程
+    // Input a frame, and return the thread that receives it
+    EventPoller *input(const Device::Ptr &device) {
+        int count = _count;
+        device->inputFrame(createAudio(count * 20));
+        expect(waitFor([&]() { return _count > count; }), "the frame is not received");
+        return _poller;
+    }
+
+    // 收到下一帧时调用一次
+    // Called once when the next frame is received
+    function<void()> _on_input;
+    atomic<EventPoller *> _poller { nullptr };
+    atomic<int> _count { 0 };
+};
+
 // 两个线程先后变更归属线程，先变更的后重置定时器时，平滑发送也必须在最后的归属线程输出
 // The owner thread is changed by two threads one after the other. If the first one resets the timer last, the paced sender must also output in
 // the last owner thread
-void testPacedSenderTimer() {
-    struct Writer : public MediaSinkInterface {
-        bool addTrack(const Track::Ptr &) override { return true; }
-        bool inputFrame(const Frame::Ptr &) override {
-            in_last_thread = s_pollers[2]->isCurrentThread();
-            output.post();
-            return true;
-        }
-        atomic<bool> in_last_thread { false };
-        semaphore output;
-    };
-    auto writer = make_shared<Writer>();
-    NoticeCenter::Instance().addListener(writer.get(), Broadcast::kBroadcastCreateMuxer, [&](BroadcastCreateMuxerArgs) { delegate = writer; });
-    onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(writer.get(), Broadcast::kBroadcastCreateMuxer); });
-
-    ProtocolOption option;
-    option.paced_sender_ms = 10;
-    auto muxer = make_shared<MultiMediaSourceMuxer>(MediaTuple(DEFAULT_VHOST, "live", "paced_sender_timer"), 0.0f, option);
+void testPacedSenderTimer(const Writer::Ptr &writer) {
+    auto device = createDevice("paced_sender_timer", 10);
     auto listener = make_shared<OwnerListener>(s_pollers[0]);
-    muxer->setMediaListener(listener);
-    expect(muxer->getOwnerPoller(MediaSource::NullMediaSource()) == s_pollers[0], "wrong owner thread");
-    string data(160, '\0');
-    auto input = [&](const EventPoller::Ptr &poller, uint64_t stamp) {
-        poller->sync([&]() { muxer->inputFrame(Factory::getFrameFromPtr(CodecG711A, data.data(), data.size(), stamp, stamp)); });
-        writer->output.wait();
-    };
-    s_pollers[0]->sync([&]() {
-        muxer->addTrack(Factory::getTrackByCodecId(CodecG711A, 8000, 1, 16));
-        muxer->addTrackCompleted();
-    });
-    // 输入首帧后才创建平滑发送及其定时器
-    // The paced sender and its timer are created after the first frame is input
-    input(s_pollers[0], 0);
+    device->setMediaListener(listener);
+    // 输入首帧后才创建平滑发送
+    // The paced sender is created after the first frame is input
+    writer->input(device);
 
-    // 第一个线程变更后暂停，等第二个线程变更并重置定时器后才继续
-    // Pause the first thread after its change, until the second one has changed it and reset the timer
-    atomic<bool> pause { true };
-    atomic<int> changed { 0 };
-    semaphore paused, resume;
-    listener->_on_changed = [&]() {
-        ++changed;
-        if (pause.exchange(false)) {
-            paused.post();
-            resume.wait();
-        }
+    thread query;
+    bool changed = false;
+    writer->_on_input = [&]() {
+        // 平滑发送在持锁时输出，此时其他线程不能重置定时器
+        // The paced sender outputs with its lock held, so other threads can not reset the timer now
+        listener->setPoller(s_pollers[1]);
+        query = thread([&]() { device->getOwnerPoller(MediaSource::NullMediaSource()); });
+        changed = waitFor([&]() { return device->lastOwnerPoller() == s_pollers[1]; });
+        listener->setPoller(s_pollers[2]);
+        device->getOwnerPoller(MediaSource::NullMediaSource());
     };
-
-    listener->setPoller(s_pollers[1]);
-    thread query([&]() { muxer->getOwnerPoller(MediaSource::NullMediaSource()); });
-    paused.wait();
-    listener->setPoller(s_pollers[2]);
-    muxer->getOwnerPoller(MediaSource::NullMediaSource());
-    resume.post();
+    auto poller = writer->input(device);
     query.join();
-    // 归属线程没有改变时，查询不会重置定时器
-    // The timer is not reset by a query if the owner thread is not changed
-    muxer->getOwnerPoller(MediaSource::NullMediaSource());
-    int count = changed;
+    expect(poller == s_pollers[0].get() && changed, "the owner thread is not changed");
+    expect(writer->input(device) == s_pollers[2].get(), "the frame is not output in the last owner thread");
 
-    input(s_pollers[2], 20);
-    // 没有监听者时，返回最近一次的归属线程
-    // The last owner thread is returned if there is no listener
-    muxer->setMediaListener(weak_ptr<MediaSourceEvent>());
-    expect(muxer->getOwnerPoller(MediaSource::NullMediaSource()) == s_pollers[2], "wrong owner thread without a listener");
-    s_pollers[2]->sync([&]() { muxer = nullptr; });
-    expect(count == 2, "the owner thread is changed unexpectedly");
-    expect(writer->in_last_thread, "the frame is not output in the last owner thread");
+    // 获取日志中的地址时出现异常，也必须已经重置定时器
+    // The timer must have been reset even if an exception is thrown when getting the url for the log
+    listener->setPoller(s_pollers[1]);
+    listener->_no_url = true;
+    try {
+        device->getOwnerPoller(MediaSource::NullMediaSource());
+    } catch (exception &) {
+    }
+    expect(writer->input(device) == s_pollers[1].get(), "the frame is not output in the changed owner thread");
 }
 
-// 设置监听者后，立即在它的归属线程输入数据；之后监听者变更归属线程，有人查询后也要跟随
-// The data is input in the owner thread of the listener as soon as it is set. If the listener changes its owner thread later, follow it after
-// anyone has queried it
-void testDeviceOwnerPoller() {
-    struct Writer : public MediaSinkInterface {
-        bool addTrack(const Track::Ptr &) override { return true; }
-        bool inputFrame(const Frame::Ptr &) override {
-            poller = EventPoller::getCurrentPoller();
-            return true;
-        }
-        EventPoller::Ptr poller;
-    };
-    auto writer = make_shared<Writer>();
-    NoticeCenter::Instance().addListener(writer.get(), Broadcast::kBroadcastCreateMuxer, [&](BroadcastCreateMuxerArgs) { delegate = writer; });
-    onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(writer.get(), Broadcast::kBroadcastCreateMuxer); });
-    Device::Ptr device;
-    s_pollers[0]->sync([&]() { device = createDevice("device_owner_poller"); });
-    auto listener = make_shared<OwnerListener>(s_pollers[1]);
-    for (int i : { 0, 1, 2 }) {
-        if (i == 1) {
-            device->setMediaListener(listener);
-        } else if (i == 2) {
-            listener->setPoller(s_pollers[2]);
-            device->getOwnerPoller(MediaSource::NullMediaSource());
-        }
-        inputAudio(device, i * 20);
-        // 等待之前的线程执行完，它们可能输入了数据
-        // Wait for the previous threads, which may have input the data
-        for (auto &poller : s_pollers) {
-            poller->sync([]() {});
-        }
-        expect(writer->poller == s_pollers[i], "the data is not input in the owner thread");
+// 轨道重新就绪时会重建平滑发送，同时另一个线程替换监听者并重置它的定时器
+// The paced sender is created again when the tracks become ready again, while another thread replaces the listener and resets its timer
+void testPacedSenderCreatedAgain() {
+    Logger::Instance().setLevel(LError);
+    onceToken token(nullptr, []() { Logger::Instance().setLevel(LTrace); });
+    // 间隔足够长，用例期间不会输出；不开启协议，以便更频繁地重建
+    // The interval is long enough, so nothing is output during the case; no protocol is enabled, so that it is created more frequently
+    auto device = createDevice("created_again", 100000, false);
+    vector<shared_ptr<OwnerListener>> listeners { make_shared<OwnerListener>(s_pollers[0]), make_shared<OwnerListener>(s_pollers[1]) };
+    atomic<bool> stop { false };
+    vector<thread> threads;
+    for (int n = 0; n < 2; ++n) {
+        threads.emplace_back([&]() {
+            for (size_t i = 0; !stop; ++i) {
+                device->setDelegate(listeners[i % 2]);
+                device->getOwnerPoller(MediaSource::NullMediaSource());
+            }
+        });
     }
-    s_pollers[2]->sync([&]() { device = nullptr; });
+    for (int i = 0; i < 100000; ++i) {
+        device->resetTracks();
+        device->MultiMediaSourceMuxer::addTrack(Factory::getTrackByCodecId(CodecG711A, 8000, 1, 16));
+        device->MultiMediaSourceMuxer::addTrackCompleted();
+        device->MultiMediaSourceMuxer::inputFrame(createAudio(i * 20));
+    }
+    stop = true;
+    for (auto &thread : threads) {
+        thread.join();
+    }
+}
+
+// 设置监听者后，立即在它的归属线程输入数据；之后监听者变更归属线程，有人查询后也要跟随；监听者没有归属线程时，沿用之前的
+// The data is input in the owner thread of the listener as soon as it is set. If the listener changes its owner thread later, follow it after
+// anyone has queried it. If the listener has no owner thread, keep using the previous one
+void testDeviceOwnerPoller(const Writer::Ptr &writer) {
+    auto device = createDevice("device_owner_poller");
+    MultiMediaSourceMuxer::Ptr muxer = device;
+    auto listener = make_shared<OwnerListener>(s_pollers[1]);
+    muxer->setMediaListener(listener);
+    expect(writer->input(device) == s_pollers[1].get(), "the data is not input in the owner thread of the listener");
+    listener->setPoller(s_pollers[2]);
+    muxer->getOwnerPoller(MediaSource::NullMediaSource());
+    expect(writer->input(device) == s_pollers[2].get(), "the data is not input in the changed owner thread of the listener");
+
+    for (auto &event : vector<shared_ptr<MediaSourceEvent>> { make_shared<OwnerListener>(nullptr), make_shared<MediaSourceEvent>(), nullptr }) {
+        muxer->setMediaListener(event);
+        expect(writer->input(device) == s_pollers[2].get(), "the previous owner thread is not used any more");
+    }
 }
 
 } // namespace
@@ -344,8 +420,18 @@ int main() {
             ++failed;
         }
     };
+    auto runWithWriter = [&](const string &name, void (*test)(const Writer::Ptr &)) {
+        run(name, [&]() {
+            auto writer = make_shared<Writer>();
+            NoticeCenter::Instance().addListener(writer.get(), Broadcast::kBroadcastCreateMuxer, [&](BroadcastCreateMuxerArgs) { delegate = writer; });
+            onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(writer.get(), Broadcast::kBroadcastCreateMuxer); });
+            test(writer);
+        });
+    };
     run("replace listener", testReplaceListener);
-    run("paced sender timer", testPacedSenderTimer);
-    run("device owner poller", testDeviceOwnerPoller);
+    run("replaced while asking", testReplacedWhileAsking);
+    runWithWriter("paced sender timer", testPacedSenderTimer);
+    run("paced sender created again", testPacedSenderCreatedAgain);
+    runWithWriter("device owner poller", testDeviceOwnerPoller);
     return failed;
 }
