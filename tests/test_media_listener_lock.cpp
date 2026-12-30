@@ -531,6 +531,17 @@ void testPacedSenderCreatedAgain() {
             device->getOwnerPoller(MediaSource::NullMediaSource());
         }
     });
+    // 只查询，多数时候归属线程没有变化，因此更频繁地读取平滑发送，未加锁时才容易出错
+    // They only query, and the owner thread is not changed most of the time, so the paced sender is read more frequently, otherwise a missing lock is
+    // hardly detected
+    vector<thread> reads;
+    for (int i = 0; i < 3; ++i) {
+        reads.emplace_back([&]() {
+            while (!stop) {
+                device->getOwnerPoller(MediaSource::NullMediaSource());
+            }
+        });
+    }
     repeat(100000, [&](int i) {
         device->resetTracks();
         device->MultiMediaSourceMuxer::addTrack(Factory::getTrackByCodecId(CodecG711A, 8000, 1, 16));
@@ -540,6 +551,9 @@ void testPacedSenderCreatedAgain() {
     stop = true;
     replace.join();
     query.join();
+    for (auto &read : reads) {
+        read.join();
+    }
     expect(!overwritten, "the new listener is overwritten by the previous one");
 }
 
