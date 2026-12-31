@@ -44,7 +44,7 @@ ZLMediaKit is a general-purpose streaming media server and development framework
 - Supports instruction set platforms such as x86, ARM, RISC-V, MIPS, Loongson and Sunway.
 - Fully supports IPv6 networks.
 - Supports multi-track mode (multiple video or audio tracks in one stream).
-- All protocols support H264, H265, AAC, G711, Opus, MP3, VP8, VP9 and AV1. JPEG, H266, ADPCM, SVAC, G722, G723, G729 and MP2 are partly supported.
+- Supports H264, H265, AAC, G711, Opus, MP3, VP8, VP9 and AV1. JPEG, H266, ADPCM, SVAC, G722, G723, G729 and MP2 are partly supported. Not every protocol supports the same codecs, see the [feature list](https://docs.zlmediakit.com/guide).
 - Excellent experience: see [exclusive features](https://docs.zlmediakit.com/reference/documents/exclusive_features).
 
 ## Supported protocols

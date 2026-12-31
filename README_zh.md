@@ -44,7 +44,7 @@ ZLMediaKit 是通用的流媒体服务器和开发框架，可以用于直播、
 - 支持 x86、ARM、RISC-V、MIPS、龙芯、申威等指令集平台。
 - 全面支持 IPv6 网络。
 - 支持多轨道模式（一个流中有多个视频或音频）。
-- 全协议支持 H264、H265、AAC、G711、Opus、MP3、VP8、VP9、AV1，部分支持 JPEG、H266、ADPCM、SVAC、G722、G723、G729、MP2。
+- 支持 H264、H265、AAC、G711、Opus、MP3、VP8、VP9、AV1，部分支持 JPEG、H266、ADPCM、SVAC、G722、G723、G729、MP2。各协议支持的编码不完全相同，见[功能清单](https://docs.zlmediakit.com/zh/guide)。
 - 极致体验，见[独家特性](https://docs.zlmediakit.com/zh/reference/documents/exclusive_features)。
 
 ## 支持的协议
