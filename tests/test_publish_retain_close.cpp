@@ -1966,6 +1966,11 @@ void testCloseBeforeRegist(int frames) {
     s_poller->sync([&]() {
         ProtocolOption option;
         option.enable_mp4 = false;
+#if !defined(ENABLE_HLS)
+        // 编译时关闭了hls，ts切片的hls不可用，fmp4切片的不受影响
+        // hls is disabled at compile time, so the one with ts segments is not available, the one with fmp4 segments is not affected
+        option.enable_hls = false;
+#endif // !ENABLE_HLS
         option.enable_hls_fmp4 = true;
         option.hls_save_path = hlsPath();
         device = make_shared<DevChannel>(MediaTuple(DEFAULT_VHOST, "live", stream), 0.0f, option);
