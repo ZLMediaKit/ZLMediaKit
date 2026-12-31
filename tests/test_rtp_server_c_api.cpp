@@ -67,7 +67,7 @@ public:
         auto addr = makeAddr(0);
         socklen_t len = sizeof(addr);
         _fd = socket(AF_INET, SOCK_DGRAM, 0);
-        if (bind(_fd, (struct sockaddr *)&addr, len) || getsockname(_fd, (struct sockaddr *)&addr, &len)) {
+        if (::bind(_fd, (struct sockaddr *)&addr, len) || getsockname(_fd, (struct sockaddr *)&addr, &len)) {
             throw runtime_error("create the udp client failed");
         }
         _port = ntohs(addr.sin_port);
