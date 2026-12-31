@@ -19,6 +19,9 @@ using namespace toolkit;
 namespace mediakit {
 
 bool AV1Track::inputFrame(const Frame::Ptr &frame) {
+    if (frame->size() <= frame->prefixSize()) {
+        return false;
+    }
     char *dataPtr = frame->data() + frame->prefixSize();
     // init() appends configuration OBUs and may partially modify its context on
     // failure. Parse into a fresh context; ordinary inter frames have no dimensions.

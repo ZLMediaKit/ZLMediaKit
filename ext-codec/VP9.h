@@ -19,11 +19,10 @@ public:
     }
 
     bool keyFrame() const override {
-        auto ptr = (uint8_t *) this->data() + this->prefixSize();
-        int size = this->size() - this->prefixSize();
-        if (size < 4) {
+        if (this->size() <= this->prefixSize() || this->size() - this->prefixSize() < 4) {
             return false;
         }
+        auto ptr = (uint8_t *) this->data() + this->prefixSize();
         return (*ptr & 0xCC) == 0x80 && ptr[1] == 0x49 && ptr[2] == 0x83 && ptr[3] == 0x42;
     }
     bool configFrame() const override { return false; }

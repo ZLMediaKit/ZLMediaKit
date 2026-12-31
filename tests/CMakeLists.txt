@@ -44,6 +44,7 @@ set(GATING_TESTS
   test_av1_rtmp
   test_dts_generator
   test_amf
+  test_codec_rtmp_bounds
   test_h26x_short_frame
   test_rtp_sei_dts
   test_hls_cookie_data

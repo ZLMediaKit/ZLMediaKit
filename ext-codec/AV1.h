@@ -30,6 +30,9 @@ public:
     }
 
     bool keyFrame() const override {
+        if (this->size() <= this->prefixSize()) {
+            return false;
+        }
         auto ptr = (uint8_t *) this->data() + this->prefixSize();
         return (*ptr & 0x78) >> 3 == 1;
     }

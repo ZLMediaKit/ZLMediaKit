@@ -415,7 +415,7 @@ struct RtmpPacketInfo {
     enum { kEnhancedRtmpHeaderSize = sizeof(RtmpVideoHeaderEnhanced) };
 
     CodecId codec = CodecInvalid;
-    bool is_enhanced;
+    bool is_enhanced = false;
     union {
         struct {
             RtmpFrameType frame_type;

@@ -89,7 +89,7 @@ public:
     }
 
     bool decodeAble() const override {
-        if (this->size() < this->prefixSize() + 3) {
+        if (this->size() <= this->prefixSize() || this->size() - this->prefixSize() < 3) {
             // 至少需要2字节nalu头和1字节slice数据才能判断
             // At least 2 bytes of nalu header and 1 byte of slice data are required
             return false;

@@ -80,11 +80,14 @@ void H265RtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
 
 void H265RtmpDecoder::splitFrame(const uint8_t *data, size_t size, uint32_t dts, uint32_t pts) {
     auto end = data + size;
-    while (data + 4 < end) {
+    while (end - data > 4) {
         uint32_t frame_len = load_be32(data);
         data += 4;
-        if (data + frame_len > end) {
+        if (frame_len > static_cast<size_t>(end - data)) {
             break;
+        }
+        if (frame_len == 0) {
+            continue;
         }
         outputFrame((const char *)data, frame_len, dts, pts);
         data += frame_len;
