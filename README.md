@@ -27,7 +27,7 @@ ZLMediaKit is a general-purpose streaming media server and development framework
 
 ## Project features
 
-- **It has long been a mature commercial server.** The project has been in continuous development since 2017, with more than 4,700 commits and more than 170 contributors so far. The code has passed long and extensive stability and performance tests. Several of the world's large technology companies use it in internal systems and external services, and it has been proven in commercial production for years.
+- **It has long been a mature, commercial-grade server.** The project has been in continuous development since 2017, with more than 4,700 commits and more than 170 contributors so far. The code has passed long and extensive stability and performance tests. Several of the world's large technology companies use it in internal systems and external services, and it has been proven in commercial production for years.
 - **High performance.** It is developed with C++11 and avoids raw pointers, and the code is stable and reliable. It uses multiplexing, multithreading and asynchronous network IO, supports a massive number of client connections, and reaches on the order of 100,000 players and 100 Gb/s of IO bandwidth on a single machine. See [performance testing](https://docs.zlmediakit.com/reference/test/performance_testing).
 - **Instant start, low latency.** Supports instant playback start and very low latency ([within 500 ms, as low as 100 ms](https://docs.zlmediakit.com/reference/test/delay_test)).
 - **Comprehensive protocol support with automatic conversion.** Connects the protocol stacks of live streaming, real-time audio and video, and GB28181, with complete support for both RTMP and RTSP. A stream that comes in over one protocol can be converted to other protocols for playback, recording and relay push. Supports protocol conversion on demand: it starts only when someone is watching, which lowers CPU usage.
@@ -169,7 +169,7 @@ For the detailed features, see the [introduction to the commercial edition](http
 
 ## Usage reporting
 
-The program sends usage information over HTTP to `report.zlmediakit.com` 5 minutes after it starts, and once an hour after that. It is used to count running instances. It contains system, build and version information, the program name, and the entire `[protocol]` section of the configuration file (including the path where recordings are saved). It does not include stream names, playback URLs, secrets or viewer information. Build with `-DDISABLE_REPORT=ON` to turn it off. For a description of each field, see [usage reporting](https://docs.zlmediakit.com/more/usage_report).
+The program sends usage information over HTTP to `report.zlmediakit.com` 5 minutes after it starts, and once an hour after that. It is used to count running instances. It includes system, build and version information, the program name, and the entire `[protocol]` section of the configuration file (including the path where recordings are saved). It does not include stream names, playback URLs, secrets or viewer information. Build with `-DDISABLE_REPORT=ON` to turn it off. For a description of each field, see [usage reporting](https://docs.zlmediakit.com/more/usage_report).
 
 ## Questions, contributing and contact
 
