@@ -613,6 +613,9 @@ void testCloseReplaced(const string &schema) {
     auto closed = findSource(TS_SCHEMA, replaced)->close(true);
     auto left = sourceCount(stream) + sourceCount(replaced);
     resume.post();
+    // 归属线程不再使用这些信号量后才能释放它们
+    // The semaphores can only be released after the owner thread does not use them any more
+    s_other_poller->sync([]() {});
     expect(closed && !left, "the stream is still registered after closing");
     expect(order.size() == schemas().size() && order.back() == schema, "the source of the publisher is not unregistered last");
     waitFor([&]() { return first.closed(); }, "the publisher is not disconnected");
@@ -1265,6 +1268,9 @@ void testCloseHeldSource(bool owner_thread, bool replace, bool enable_vhost) {
         busy.wait();
         close();
         resume.post();
+        // 归属线程不再使用这些信号量后才能释放它们
+        // The semaphores can only be released after the owner thread does not use them any more
+        s_poller->sync([]() {});
     }
     s_poller->sync([&]() { muxer = nullptr; });
     expect(!found, "the source is still registered after closing");
@@ -1846,6 +1852,9 @@ void testCloseFromOtherThread() {
         error = ex.what();
     }
     resume.post();
+    // 归属线程不再使用这些信号量后才能释放它们
+    // The semaphores can only be released after the owner thread does not use them any more
+    s_poller->sync([]() {});
     expect(error.empty(), error);
 
     weak_ptr<MediaSource> old = sources[0];
