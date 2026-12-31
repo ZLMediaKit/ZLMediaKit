@@ -22,6 +22,8 @@
 #include <string>
 #include <thread>
 
+#include <openssl/crypto.h>
+
 #include "Network/Socket.h"
 #include "Poller/EventPoller.h"
 #include "../webrtc/IceTransport.hpp"
@@ -201,6 +203,13 @@ void testGoodResponse(const EventPoller::Ptr &poller) {
 } // namespace
 
 int main() {
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(LIBRESSL_VERSION_NUMBER)
+    // Initialize OpenSSL before the poller pool so its threads exit before OpenSSL cleanup.
+    if (!OPENSSL_init_crypto(OPENSSL_INIT_LOAD_CONFIG, nullptr)) {
+        cerr << "OpenSSL initialization failed" << endl;
+        return EXIT_FAILURE;
+    }
+#endif
     int failed = 0;
     auto run = [&](const function<void()> &test) {
         try {
