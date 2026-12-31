@@ -34,6 +34,7 @@
 #include "Thread/semaphore.h"
 #include "Util/File.h"
 #include "Util/NoticeCenter.h"
+#include "Util/SSLBox.h"
 #include "Util/logger.h"
 #include "Util/onceToken.h"
 #ifdef ENABLE_WEBRTC
@@ -2215,6 +2216,10 @@ int main() {
     // 远大于用例的等待时间，确保WebRTC推流端不是因为超时而释放
     // Much longer than the waiting time of the cases, so that the WebRTC publisher is not released because of the timeout
     mINI::Instance()[Rtc::kTimeOutSec] = 3600;
+    // 必须先于事件线程初始化，这样程序结束时OpenSSL在事件线程退出后才清理，否则这些线程的OpenSSL数据不会释放
+    // It must be initialized before the event threads, so that OpenSSL is cleaned up after they exit when the program ends, otherwise the OpenSSL data
+    // of these threads is not released
+    SSL_Initor::Instance();
 #endif // ENABLE_WEBRTC
     EventPollerPool::setPoolSize(2);
     s_poller = EventPollerPool::Instance().getPoller();
