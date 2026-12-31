@@ -1209,7 +1209,9 @@ void installWebApi() {
         bool force = allArgs["force"].as<bool>();
         for (auto &pr : media_list) {
             auto &media = pr.first;
-            pr.second->async([media, force, complete_token]() { media->close(force); });
+            // 不能立即执行，否则关流抛异常时，此处和外层会各回复一次
+            // It must not be executed at once, otherwise it is replied both here and by the caller if closing throws an exception
+            pr.second->async([media, force, complete_token]() { media->close(force); }, false);
         }
     });
 
