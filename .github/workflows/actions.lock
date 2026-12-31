@@ -11,7 +11,7 @@ workflows:
     '.github/workflows/codeql.yml':
         - 'actions/checkout@v1.2.0'
         - 'actions/checkout@v2.8.0'
-        - 'github/codeql-action@v2'
+        - 'github/codeql-action@v4'
     '.github/workflows/docker.yml':
         - 'actions/checkout@v3'
         - 'docker/build-push-action@ac9327eae2b366085ac7f6a2d02df8aa8ead720a'
@@ -150,9 +150,9 @@ dependencies:
         commit: 'sha1-2b82ce82d56a2a04d2637cd93a637ae1b359c0a7'
         owner_id: 5429470
         repo_id: 288487894
-    'github/codeql-action@v2':
-        ref: 'v2'
-        commit: 'sha1-b8d3b6e8af63cde30bdc382c0bc28114f4346c88'
+    'github/codeql-action@v4':
+        ref: 'v4'
+        commit: 'sha1-536ab0cf61cdc964bbc218ac93b5274e7c297b2c'
         owner_id: 9919
         repo_id: 259445878
     'jwlawson/actions-setup-cmake@v2.2.0':
