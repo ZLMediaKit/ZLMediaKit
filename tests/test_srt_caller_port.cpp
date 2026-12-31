@@ -23,6 +23,7 @@ using namespace toolkit;
 using namespace mediakit;
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
 #if defined(_WIN32)
     // windows下其他socket设置SO_REUSEADDR后总是可以绑定，无法用该方法检查
     // Another socket with SO_REUSEADDR can always be bound on windows, so it can not be checked in this way

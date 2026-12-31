@@ -133,6 +133,7 @@ void testValidMultipleChunksParsed() {
 } // namespace
 
 int main() {
+    toolkit::Logger::Instance().setWriter(std::make_shared<toolkit::AsyncLogWriter>());
     try {
         testOversizedTxtLenRejected();
         testSecondChunkOversizedRejected();

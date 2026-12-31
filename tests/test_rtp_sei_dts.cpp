@@ -123,6 +123,7 @@ void testCodec(const string &name, const string &sei, const string &key, const s
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     try {
         string payload(100, '\xFF');
         testCodec<H264RtpDecoder>("H264", string("\x06\x05\x01\x00\x80", 5), "\x65\x88\x84" + payload, "\x41\x9A\x02" + payload);

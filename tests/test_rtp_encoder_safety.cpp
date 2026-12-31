@@ -305,6 +305,7 @@ void testEncoderExceptionSafety(const char *name, const std::string &nal_header)
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     testMakeRtpBounds();
     testMtuClamping();
     testJpegMinMtuSafety();

@@ -186,6 +186,7 @@ void testQuerySrtTransportZeroKeyAndValidPackets() {
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     try {
         testQuerySrtTransportShortPackets();
         testShortPacketHeaderAccessors();

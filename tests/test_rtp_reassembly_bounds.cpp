@@ -404,6 +404,7 @@ void testAv1FrameReassemblyCap() {
 }//namespace
 
 int main() {
+    toolkit::Logger::Instance().setWriter(std::make_shared<toolkit::AsyncLogWriter>());
     try {
         testH264TimestampMismatch();
         testH265TimestampMismatch();

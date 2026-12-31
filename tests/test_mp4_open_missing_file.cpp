@@ -71,6 +71,7 @@ void test(const string &work_dir) {
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     const string work_dir = exeDir() + "test_mp4_open_missing_file_tmp/";
     int ret = 0;
     File::delete_file(work_dir);

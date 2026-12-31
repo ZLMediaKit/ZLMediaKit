@@ -156,6 +156,7 @@ void testCryptoEnforcement() {
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     try {
         testKeyMaterialLengthValidation();
         testControlPacketValidation();

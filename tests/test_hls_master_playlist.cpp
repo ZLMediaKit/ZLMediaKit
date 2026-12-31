@@ -96,6 +96,7 @@ const string kEmptyMediaPlaylist =
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     // 空主播放列表(#EXT-X-STREAM-INF 后无 URI)必须返回 false 且不抛异常。
     // 旧实现 throw invalid_argument，异常会穿透 parse()/onResponseCompleted() 到网络回调。
     {

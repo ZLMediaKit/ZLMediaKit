@@ -33,6 +33,7 @@ void expect(bool cond, const string &message) {
 } // namespace
 
 int main() {
+    toolkit::Logger::Instance().setWriter(std::make_shared<toolkit::AsyncLogWriter>());
     try {
         // 写入时统一补齐目录分隔符
         expect(HttpFileManager::normalizeCookiePath("/pub") == "/pub/", "directory path should end with '/'");

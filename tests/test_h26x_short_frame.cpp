@@ -147,6 +147,7 @@ void testSplitStartCode() {
 } // namespace
 
 int main() {
+    toolkit::Logger::Instance().setWriter(std::make_shared<toolkit::AsyncLogWriter>());
     testFlagsIgnoreTail(CodecH264);
     testFlagsIgnoreTail(CodecH265);
     testValidFlags();
