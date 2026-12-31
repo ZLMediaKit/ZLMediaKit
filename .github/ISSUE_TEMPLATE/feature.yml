@@ -1,0 +1,24 @@
+name: 功能建议 / Feature request
+description: 建议新功能，或改进已有功能 / Suggest a new feature or an improvement
+title: "[功能请求] "
+labels: ["意见建议"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决什么问题 / What problem it solves
+      description: 你在什么场景下需要它，现在是怎么做的 / When you need it, and what you do today
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: 希望怎么实现 / What you would like
+      description: 期望的效果。涉及接口或配置时，写出你希望的样子 / The result you expect. For an API or a setting, show how you would like it to look
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: 参考资料 / References
+      description: 标准、其他软件的做法，或你能不能提交 PR / Standards, how other software does it, or whether you can send a pull request

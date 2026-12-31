@@ -1,0 +1,41 @@
+name: 编译问题 / Build problem
+description: 编译 ZLMediaKit 时出错 / ZLMediaKit does not compile
+title: "[编译问题] "
+labels: ["编译问题"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Version
+      description: 在源码目录运行 `git rev-parse HEAD` / Run `git rev-parse HEAD` in the source folder
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 编译环境 / Build environment
+      description: 操作系统、CPU 架构、编译器和 CMake 的版本 / Operating system, CPU architecture, and the versions of the compiler and CMake
+      placeholder: Ubuntu 24.04, x86_64, gcc 13.2, CMake 3.28
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: 编译命令 / Build commands
+      description: 从 cmake 开始的全部命令 / Every command, starting from cmake
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 编译日志 / Build log
+      description: 先删掉编译目录，再执行上面的命令，贴上输出。太长时，只贴出错前后的部分，完整日志存成文件，上传到最后一栏 / Delete the build folder, run the commands above again, and paste the output. If it is too long, paste the part around the error and attach the full log to the last field
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: 日志文件和其他信息 / Log files and anything else
+      description: 可以上传编译目录下的 `CMakeCache.txt` / You can attach `CMakeCache.txt` from the build folder
