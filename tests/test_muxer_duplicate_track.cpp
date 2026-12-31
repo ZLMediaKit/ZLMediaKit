@@ -115,6 +115,7 @@ void expectSame(const string &name, const string &once, const string &twice, boo
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     auto path = exeDir() + "test_muxer_duplicate_track_files/";
     int ret = 0;
     try {
