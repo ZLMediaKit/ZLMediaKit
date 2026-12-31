@@ -21,6 +21,7 @@
 #include "Player/MediaPlayer.h"
 #include "Rtmp/RtmpProtocol.h"
 #include "Rtmp/utils.h"
+#include "Util/SSLBox.h"
 #include "Util/base64.h"
 
 using namespace std;
@@ -186,6 +187,10 @@ string play(const EventPoller::Ptr &poller, const string &url, const string &scr
 
 int main() {
     Logger::Instance().setWriter(make_shared<AsyncLogWriter>());
+    // 必须先于事件线程初始化，这样程序结束时OpenSSL在事件线程退出后才清理，否则这些线程的OpenSSL数据不会释放
+    // It must be initialized before the event threads, so that OpenSSL is cleaned up after they exit when the program ends, otherwise the OpenSSL data
+    // of these threads is not released
+    SSL_Initor::Instance();
     // 避免机器卡顿时，音频track因迟迟没有数据而被移除
     // Do not let the audio track be removed for having no data when the machine is stalled
     mINI::Instance()[General::kWaitAudioTrackDataMS] = 10000;
