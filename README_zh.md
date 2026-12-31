@@ -118,7 +118,7 @@
 
 ## 授权协议
 
-自有代码使用 MIT 协议，并要求保留服务中 `title`、`Server`、`User-Agent` 等字段里的 `ZLMediaKit` 字样，详见 [LICENSE](./LICENSE)。
+自有代码使用 [MIT 协议](./LICENSE)，并受 [NOTICE](./NOTICE) 中补充条款约束：须保留服务中 `title`、`Server`、`User-Agent` 等字段里的 `ZLMediaKit` 字样。
 
 项目里有少量第三方代码使用其他协议，商用前请查看[依赖和版权说明](https://docs.zlmediakit.com/zh/reference/resources/dependency)，自行替换或移除。
 

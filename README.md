@@ -118,7 +118,7 @@ The program sends usage information over HTTP to `report.zlmediakit.com` 5 minut
 
 ## License
 
-The project's own code is licensed under the MIT license, with the added requirement that you keep the `ZLMediaKit` name in the `title`, `Server`, `User-Agent` and similar fields of the service. See [LICENSE](./LICENSE) for details.
+The project's own code is licensed under the [MIT license](./LICENSE), subject to the added requirement in [NOTICE](./NOTICE) that you keep the `ZLMediaKit` name in the `title`, `Server`, `User-Agent` and similar fields of the service.
 
 A small amount of third-party code in the project uses other licenses. Before commercial use, check the [dependencies and copyright notes](https://docs.zlmediakit.com/reference/resources/dependency), and replace or remove that code yourself.
 
