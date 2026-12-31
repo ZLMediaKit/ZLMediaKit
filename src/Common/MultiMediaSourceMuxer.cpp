@@ -9,6 +9,7 @@
 */
 
 #include <math.h>
+#include <set>
 #include <unordered_map>
 #include "Common/config.h"
 #include "MultiMediaSourceMuxer.h"
@@ -48,10 +49,12 @@ public:
     // Keep the cache bounded even when publisher timestamps are identical or tightly clustered.
     static constexpr size_t kMaxCacheSize = 25 * 5;
 
-    FramePacedSender(uint32_t paced_sender_ms, OnFrame cb)
-        : _paced_sender_ms(paced_sender_ms), _cb(std::move(cb)) {}
+    FramePacedSender(uint32_t paced_sender_ms, std::function<EventPoller::Ptr()> get_poller, OnFrame cb)
+        : _paced_sender_ms(paced_sender_ms), _get_poller(std::move(get_poller)), _cb(std::move(cb)) {}
 
-    void resetTimer(const EventPoller::Ptr &poller) {
+    // 持锁后才获取定时器所在线程，这样多个线程同时重置时，以最后一次获取的为准
+    // The thread of the timer is got after locking, so the last one that is got takes effect if several threads reset it at the same time
+    void resetTimer() {
         std::lock_guard<std::recursive_mutex> lck(_mtx);
         std::weak_ptr<FramePacedSender> weak_self = shared_from_this();
         _timer = std::make_shared<Timer>(_paced_sender_ms / 1000.0f, [weak_self]() {
@@ -60,23 +63,45 @@ public:
                 return true;
             }
             return false;
-        }, poller);
+        }, _get_poller());
+    }
+
+    // 输出时持锁，因此加锁成功即表示之前的输出已结束
+    // It is locked during the output, so the previous output has finished once it is locked here
+    void waitOutput() {
+        std::lock_guard<std::recursive_mutex> lck(_mtx);
+    }
+
+    // 轨道重置前调用：输出缓存的帧，并恢复到初始状态，定时器不变
+    // Called before the tracks are reset: output the cached frames and restore the initial state, the timer is kept
+    void reset() {
+        std::lock_guard<std::recursive_mutex> lck(_mtx);
+        flushCache(0);
+        _last_dts.clear();
     }
 
     bool inputFrame(const Frame::Ptr &frame) override {
         std::lock_guard<std::recursive_mutex> lck(_mtx);
-        if (!_timer) {
+        if (_last_dts.empty()) {
+            // 归属线程可能在首帧之前切换，此时定时器已存在，因此不能由其判断是否为首帧
+            // The owner thread may be switched before the first frame, the timer exists then, so it does not tell whether this is the first frame
             setCurrentStamp(frame->dts());
-            resetTimer(EventPoller::getCurrentPoller());
+        }
+        if (!_timer) {
+            resetTimer();
         }
         auto &last_dts = _last_dts[frame->getIndex()];
         if (last_dts > frame->dts()) {
             WarnL << "Dts decrease: " << last_dts << "->" << frame->dts()
                   << ", flush paced sender cache: " << _cache.size();
             flushCache(frame->dts());
+            // 输出时可能重置，之前的引用会失效，因此重新获取
+            // It may be reset during the output, and the previous reference is invalid then, so get it again
+            _last_dts[frame->getIndex()] = frame->dts();
+        } else {
+            last_dts = frame->dts();
         }
         _cache.emplace(frame->dts(), Frame::getCacheAbleFrame(frame));
-        last_dts = frame->dts();
         if (_cache.size() > kMaxCacheSize) {
             WarnL << "Force flush paced sender cache: size=" << _cache.size();
             flushCache(frame->dts());
@@ -110,6 +135,13 @@ private:
 
     void onTick() {
         std::lock_guard<std::recursive_mutex> lck(_mtx);
+        auto poller = _get_poller();
+        if (!poller || !poller->isCurrentThread()) {
+            // 复用器已析构；或者归属线程已变更，不能再在之前的线程输出，变更者随后会重置定时器，也可能重置时本次已在等待锁
+            // The muxer is destroyed, or the owner thread is changed, so do not output in the previous thread any more. The one that changed it resets
+            // the timer after that, or has reset it while this was already waiting for the lock
+            return;
+        }
 
         uint64_t wall_ms = _ticker.elapsedTime();
         _ticker.resetTime();
@@ -124,11 +156,8 @@ private:
         _virtual_pos += (uint64_t)(wall_ms * speed);
 
         // Consume frames whose dts ≤ virtual position
-        while (!_cache.empty()) {
-            auto front = _cache.begin();
-            if (front->first > _virtual_pos) break;
-            _cb(front->second);
-            _cache.erase(front);
+        while (!_cache.empty() && _cache.begin()->first <= _virtual_pos) {
+            outputFront();
         }
 
         // Safety flush when buffer grows too deep
@@ -138,11 +167,22 @@ private:
         }
     }
 
+    void outputFront() {
+        // 先移除再输出：输出时可能重置，之前的迭代器会失效；输出抛异常时也只丢弃这一帧，不影响其他缓存的帧、正在输入的帧以及轨道的重置
+        // Remove it before the output. It may be reset during the output, and the previous iterator is invalid then. If the output throws an exception,
+        // only this frame is dropped, the other cached frames, the frame that is being input and resetting the tracks are not affected
+        auto frame = std::move(_cache.begin()->second);
+        _cache.erase(_cache.begin());
+        try {
+            _cb(frame);
+        } catch (std::exception &ex) {
+            WarnL << "Output cached frame failed: " << ex.what();
+        }
+    }
+
     void flushCache(uint64_t dts) {
         while (!_cache.empty()) {
-            auto front = _cache.begin();
-            _cb(front->second);
-            _cache.erase(front);
+            outputFront();
         }
         setCurrentStamp(dts);
     }
@@ -154,6 +194,7 @@ private:
 
 private:
     uint32_t _paced_sender_ms;
+    std::function<EventPoller::Ptr()> _get_poller;
     uint64_t _virtual_pos = 0;
     std::unordered_map<int/*track index*/, uint64_t> _last_dts;
     OnFrame _cb;
@@ -233,7 +274,8 @@ void MultiMediaSourceMuxer::forEachRtpSender(const std::function<void(const std:
     }
 }
 #endif // ENABLE_RTPPROXY
-MultiMediaSourceMuxer::MultiMediaSourceMuxer(const MediaTuple& tuple, float dur_sec, const ProtocolOption &option): _tuple(tuple) {
+MultiMediaSourceMuxer::MultiMediaSourceMuxer(const MediaTuple& tuple, float dur_sec, const ProtocolOption &option)
+    : _tuple(tuple), _origin_stream(tuple.stream) {
     if (!option.stream_replace.empty()) {
         // 支持在on_publish hook中替换stream_id  [AUTO-TRANSLATED:375eb2ff]
         // Support replacing stream_id in on_publish hook
@@ -278,7 +320,14 @@ MultiMediaSourceMuxer::MultiMediaSourceMuxer(const MediaTuple& tuple, float dur_
 
 void MultiMediaSourceMuxer::setMediaListener(const std::weak_ptr<MediaSourceEvent> &listener) {
     setDelegate(listener);
+    interceptEvents();
 
+    // 立即切换到监听者的归属线程，不必等到有人查询
+    // Switch to the owner thread of the listener at once, instead of when anyone queries it
+    getOwnerPoller(MediaSource::NullMediaSource());
+}
+
+void MultiMediaSourceMuxer::interceptEvents() {
     auto self = shared_from_this();
     // 拦截事件  [AUTO-TRANSLATED:100ca068]
     // Intercept events
@@ -318,17 +367,18 @@ int MultiMediaSourceMuxer::totalReaderCount() const {
 }
 
 int MultiMediaSourceMuxer::totalReaderCount(MediaSource &sender) {
-    auto listener = getDelegate();
-    if (!listener) {
-        return totalReaderCount();
+    if (auto listener = getDelegate()) {
+        try {
+            return listener->totalReaderCount(sender);
+        } catch (MediaSourceEvent::NotImplemented &) {
+            // listener未重载totalReaderCount  [AUTO-TRANSLATED:f098007e]
+            // Listener did not reload totalReaderCount
+        }
     }
-    try {
-        return listener->totalReaderCount(sender);
-    } catch (MediaSourceEvent::NotImplemented &) {
-        // listener未重载totalReaderCount  [AUTO-TRANSLATED:f098007e]
-        // Listener did not reload totalReaderCount
-        return totalReaderCount();
-    }
+    // 推流端断开后的保留期间，也要统计原始媒体源的观看者
+    // The viewers of the original source are also counted while it is kept after the publisher is disconnected
+    auto src = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
+    return src ? src->totalReaderCount() : totalReaderCount();
 }
 
 // 此函数可能跨线程调用  [AUTO-TRANSLATED:e8c5f74d]
@@ -633,6 +683,12 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
         // 可能归属线程发生变更  [AUTO-TRANSLATED:2b379e30]
         // The owning thread may change
         strong_self->getOwnerPoller(MediaSource::NullMediaSource())->async([=]() {
+            if (strong_self->_closed) {
+                // 关流时会清空，之后不能再登记。返回后即释放发送者，与关流时已登记的一样，不触发停止发送的事件
+                // The senders are cleared by the closing, so do not record it after that. The sender is released after returning, without the event that
+                // the sending is stopped, the same as those that are recorded when closing
+                return;
+            }
             if (!ssrc_multi_send) {
                 strong_self->_rtp_sender.erase(ssrc);
             }
@@ -670,40 +726,253 @@ MultiMediaSourceMuxer::RingType::RingReader::Ptr MultiMediaSourceMuxer::getFrame
 }
 
 EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
-    auto listener = getDelegate();
-    if (!listener) {
-        return _poller;
-    }
-    try {
-        auto ret = listener->getOwnerPoller(sender);
-        if (ret != _poller) {
-            WarnL << "OwnerPoller changed " << _poller->getThreadName() << " -> " << ret->getThreadName() << " : " << shortUrl();
-            _poller = ret;
-            if (_paced_sender) {
-                _paced_sender->resetTimer(_poller);
+    while (true) {
+        std::shared_ptr<MediaSourceEvent> listener;
+        EventPoller::Ptr poller;
+        EventPoller *last;
+        std::shared_ptr<FramePacedSender> paced_sender;
+        {
+            std::lock_guard<std::mutex> lck(_mtx_listener);
+            if (!_closed) {
+                // 关流后归属线程不再变更，因为正在或即将在该线程清空，因此不再询问监听者
+                // The owner thread is not changed any more after closing, because the objects are being cleared in it, or will be soon, so the listener is
+                // not asked any more
+                listener = _listener.lock();
+            }
+            if (!listener) {
+                poller = _poller;
+            }
+            last = _poller.get();
+            paced_sender = _paced_sender;
+        }
+        if (listener) {
+            try {
+                poller = listener->getOwnerPoller(sender);
+            } catch (MediaSourceEvent::NotImplemented &) {
+                // listener未重载getOwnerPoller  [AUTO-TRANSLATED:0ebf2e53]
+                // Listener did not reload getOwnerPoller
+            } catch (std::exception &ex) {
+                // listener暂时无法确定归属线程，使用之前的归属线程，否则关流会中途失败且不会再执行一次
+                // The listener can not tell its owner thread for now. Use the previous one, otherwise closing the stream would fail halfway, and it is
+                // not executed again
+                WarnL << "Exception occurred: " << ex.what();
+            }
+            if (!poller) {
+                // 监听者没有归属线程，使用之前的
+                // The listener has no owner thread, so use the previous one
+                poller = lastOwnerPoller();
+                last = poller.get();
             }
         }
-        return ret;
-    } catch (MediaSourceEvent::NotImplemented &) {
-        // listener未重载getOwnerPoller  [AUTO-TRANSLATED:0ebf2e53]
-        // Listener did not reload getOwnerPoller
-        return _poller;
+        if (poller.get() == last) {
+            if (paced_sender && poller->isCurrentThread()) {
+                // 可能刚被其他线程变更为当前线程，返回后即可使用复用器，因此先等待之前的线程输出结束
+                // Another thread may have just changed it to the current thread, which can use the muxer after this returns, so wait for the
+                // output in the previous thread to finish first
+                paced_sender->waitOutput();
+            }
+            return poller;
+        }
+        EventPoller::Ptr old;
+        {
+            std::lock_guard<std::mutex> lck(_mtx_listener);
+            if (_closed || _listener.owner_before(listener) || listener.owner_before(_listener)) {
+                // 询问期间已关流；或者监听者已被替换，不能用旧的结果覆盖新监听者的归属线程，因此重新询问
+                // The stream has been closed while the listener was asked, or the listener has been replaced. Its answer must not overwrite the owner
+                // thread of the new listener, so ask again
+                continue;
+            }
+            old = _poller;
+            _poller = poller;
+            // 询问期间可能刚创建
+            // It may have just been created while the listener was asked
+            paced_sender = _paced_sender;
+        }
+        if (paced_sender) {
+            // 多个线程可能先后变更归属线程，因此重置时再读取一次，而不是使用本次的结果
+            // The owner thread may be changed by several threads one after the other, so read it again when resetting, instead of using this result
+            paced_sender->resetTimer();
+        }
+        WarnL << "OwnerPoller changed " << old->getThreadName() << " -> " << poller->getThreadName() << " : " << _tuple.shortUrl();
+        return poller;
+    }
+}
+
+EventPoller::Ptr MultiMediaSourceMuxer::lastOwnerPoller() const {
+    std::lock_guard<std::mutex> lck(_mtx_listener);
+    return _poller;
+}
+
+std::vector<MediaSource::Ptr> MultiMediaSourceMuxer::getSources() const {
+    std::vector<MediaSource::Ptr> ret, last;
+    auto origin = dynamic_pointer_cast<MediaSource>(_track_listener.lock());
+    // 推流端只检查自己协议的名字，因此可以推流的协议最后才注销，以免新的推流端被接受后，因为其他协议的名字还被占用而注册失败
+    // A publisher only checks the name of its own protocol, so the protocols that can be published with are unregistered last. Otherwise a new publisher
+    // would be accepted, and then fail to register because the names of the other protocols are still in use
+    for (auto schema : { FMP4_SCHEMA, TS_SCHEMA, HLS_SCHEMA, HLS_FMP4_SCHEMA, RTMP_SCHEMA, RTSP_SCHEMA }) {
+        // 目前推流所用的协议是最后一个，因为重新推流时最常用同一协议
+        // The protocol of the current publisher is the last one, because the stream is usually published again with the same protocol
+        auto &list = origin && origin->getSchema() == schema ? last : ret;
+        // 直接代理的源不经过本对象，仍使用替换前的名字
+        // The source that is proxied directly does not pass through this object, so it still uses the name before being replaced
+        for (auto &stream : std::set<std::string> { _tuple.stream, _origin_stream }) {
+            auto src = MediaSource::find(schema, _tuple.vhost, _tuple.app, stream);
+            try {
+                if (src && src->getMuxer().get() == this) {
+                    list.emplace_back(std::move(src));
+                }
+            } catch (std::exception &) {
+                // 同名的另一个源，其监听者已释放
+                // Another source with the same name, whose listener has been released
+            }
+        }
+    }
+    // 推流端的源不一定已注册，但在注销完之前都不能释放，否则同时关流的其他线程不知道推流协议
+    // The source of the publisher may not be registered, but it must not be released before all of them are unregistered, otherwise another thread that
+    // closes the stream at the same time does not know the protocol of the publisher
+    last.emplace_back(std::move(origin));
+    ret.insert(ret.end(), last.begin(), last.end());
+    return ret;
+}
+
+void MultiMediaSourceMuxer::unregistSources(const std::vector<MediaSource::Ptr> &sources) {
+    for (auto &src : sources) {
+        try {
+            if (src) {
+                src->unregist();
+            }
+        } catch (std::exception &ex) {
+            WarnL << "Exception occurred: " << ex.what();
+        }
+    }
+}
+
+template <typename T>
+static void forbidRegist(const std::shared_ptr<T> &muxer) {
+    if (muxer) {
+        muxer->getMediaSource()->forbidRegist();
     }
 }
 
 bool MultiMediaSourceMuxer::close(MediaSource &sender) {
-    MediaSourceEventInterceptor::close(sender);
-    _rtmp = nullptr;
-    _rtsp = nullptr;
-    _fmp4 = nullptr;
-    _ts = nullptr;
-    _mp4 = nullptr;
-    _hls = nullptr;
-    _hls_fmp4 = nullptr;
+    EventPoller::Ptr poller;
+    std::weak_ptr<MediaSourceEvent> listener;
+    std::shared_ptr<FramePacedSender> paced_sender;
+    std::shared_ptr<std::shared_ptr<void>> retained;
+    while (true) {
+        // 每次使用新的变量，这样之前的监听者的弱引用不会在持锁时释放
+        // A new variable is used each time, so the weak reference of the previous listener is not released when it is locked
+        std::weak_ptr<MediaSourceEvent> current;
+        {
+            std::lock_guard<std::mutex> lck(_mtx_listener);
+            current = _listener;
+        }
+        poller = getOwnerPoller(sender);
+        std::unique_lock<std::mutex> lck(_mtx_listener);
+        if (_closed) {
+            // 已经关流，不重复通知监听者。另一个线程可能还没有注销完，因此返回前同样要注销所有协议
+            // It has been closed, do not tell the listener again. The other thread may not have unregistered all protocols yet, so unregister them
+            // before returning here, too
+            lck.unlock();
+            unregistSources(getSources());
+            return true;
+        }
+        if (poller != _poller || _listener.owner_before(current) || current.owner_before(_listener)) {
+            // 查询期间被另一个推流端接管，由它的线程关流
+            // Another publisher has taken over during the query, so close it in the thread of that publisher
+            continue;
+        }
+        // 归属线程和需要通知的监听者从此固定。如果推流端刚取得所有权、还没有设置监听者，它设置后会发现已关流，不会继续推流
+        // The owner thread and the listener to be told are fixed from now on. If a publisher has just got the ownership and not set the listener yet,
+        // it finds that the stream is closed after setting it, and does not continue publishing
+        _closed = true;
+        listener = current;
+        paced_sender = _paced_sender;
+        retained = _retained.lock();
+        break;
+    }
+
+    // 监听者和以下对象都在归属线程使用，必须在归属线程关闭和清空；当前线程可能不是归属线程，例如刚被另一个线程的推流端接管
+    // The listener and the following objects are used in the owner thread, so they must be closed and cleared in it; the current thread
+    // may not be the owner thread, e.g. when a publisher in another thread has just taken over
+    auto strong_self = shared_from_this();
+    MediaSource::Ptr strong_sender;
+    try {
+        strong_sender = sender.shared_from_this();
+    } catch (std::bad_weak_ptr &) {
+        // sender正在析构，例如在其注销事件里关流
+        // The sender is being destroyed, e.g. the stream is closed in its unregistration event
+    }
+    if (!poller->isCurrentThread()) {
+        // 返回后可能立即创建同名的流，因此先注销所有协议，否则新流会因为协议已存在而注册失败
+        // A stream with the same name may be created right after returning, so unregister all protocols first, otherwise the new stream fails
+        // to register them because they already exist
+        unregistSources(getSources());
+    }
+    poller->async([strong_self, strong_sender, listener, paced_sender, retained]() {
+        if (paced_sender) {
+            // 归属线程可能刚变更为当前线程，因此先等待之前的线程输出结束
+            // The owner thread may have just been changed to the current one, so wait for the output in the previous thread to finish first
+            paced_sender->waitOutput();
+        }
+        // 监听者被通知后可能立即释放源，因此先取出并持有，注销后才释放。源在注销前不再被引用时，如果同名的新流刚好注册，它的注销事件会丢失
+        // The listener may release a source as soon as it is told, so get and hold them first, and release them after they are unregistered. If a source is
+        // not referenced any more before that, its unregistration event is lost in case a new stream with the same name is registered at that moment
+        auto sources = strong_self->getSources();
+        try {
+            if (auto strong_listener = listener.lock()) {
+                strong_listener->close(strong_sender ? *strong_sender : MediaSource::NullMediaSource());
+            }
+        } catch (std::exception &ex) {
+            // 已标记为关流，不会再执行一次，因此监听者抛异常时仍要清空
+            // It is marked as closed and this is not executed again, so the objects are still cleared if the listener throws an exception
+            WarnL << "Exception occurred: " << ex.what();
+        }
+        unregistSources(sources);
+        // 以下协议在析构时会写入缓存的数据，如果尚未注册则会在那时注册，可能与返回后创建的同名流冲突；fmp4在写入数据前就已注册
+        // The following protocols write their cached data when they are destroyed. If they are not registered yet, they would be registered at
+        // that time, which may conflict with a stream with the same name that is created after returning. fmp4 is registered before writing any
+        // data
+        forbidRegist(strong_self->_rtmp);
+        forbidRegist(strong_self->_rtsp);
+        forbidRegist(strong_self->_ts);
+        forbidRegist(strong_self->_hls);
+        forbidRegist(strong_self->_hls_fmp4);
+        strong_self->_rtmp = nullptr;
+        strong_self->_rtsp = nullptr;
+        strong_self->_fmp4 = nullptr;
+        strong_self->_ts = nullptr;
+        strong_self->_mp4 = nullptr;
+        strong_self->_hls = nullptr;
+        strong_self->_hls_fmp4 = nullptr;
 #if defined(ENABLE_RTPPROXY)
-    _rtp_sender.clear();
+        strong_self->_rtp_sender.clear();
 #endif // ENABLE_RTPPROXY
+        // 推流端断开后保留的媒体源也要释放，否则观看它的播放器会一直等到保留到期
+        // The source kept after the publisher is disconnected is also released, otherwise its viewers would wait until the time is up
+        if (retained) {
+            retained->reset();
+        }
+    });
     return true;
+}
+
+void MultiMediaSourceMuxer::retainSource(const EventPoller::Ptr &poller, uint32_t ms) {
+    std::shared_ptr<void> src = _track_listener.lock();
+    std::shared_ptr<std::shared_ptr<void>> retained;
+    {
+        std::lock_guard<std::mutex> lck(_mtx_listener);
+        if (_closed) {
+            return;
+        }
+        // 多次断开时共用，全部到期后才释放
+        // It is shared if the publisher is disconnected several times, and released after the time of all of them is up
+        retained = _retained.lock();
+        if (!retained) {
+            _retained = retained = std::make_shared<std::shared_ptr<void>>(std::move(src));
+        }
+    }
+    poller->doDelayTask(ms, [retained]() { return 0; });
 }
 
 std::shared_ptr<MultiMediaSourceMuxer> MultiMediaSourceMuxer::getMuxer(MediaSource &sender) const {
@@ -742,16 +1011,26 @@ bool MultiMediaSourceMuxer::onTrackReady(const Track::Ptr &track) {
 void MultiMediaSourceMuxer::onAllTrackReady() {
     CHECK(!_create_in_poller || getOwnerPoller(MediaSource::NullMediaSource())->isCurrentThread());
 
-    if (_option.paced_sender_ms) {
+    if (_option.paced_sender_ms && !_paced_sender) {
         std::weak_ptr<MultiMediaSourceMuxer> weak_self = shared_from_this();
-        _paced_sender = std::make_shared<FramePacedSender>(_option.paced_sender_ms, [weak_self](const Frame::Ptr &frame) {
+        auto get_poller = [weak_self]() {
+            auto strong_self = weak_self.lock();
+            return strong_self ? strong_self->lastOwnerPoller() : nullptr;
+        };
+        auto paced_sender = std::make_shared<FramePacedSender>(_option.paced_sender_ms, get_poller, [weak_self](const Frame::Ptr &frame) {
             if (auto strong_self = weak_self.lock()) {
                 strong_self->onTrackFrame_l(frame);
             }
         });
+        // 其他线程可能正在变更归属线程。轨道重新就绪时不再创建，因此其他线程不会持有旧的
+        // Another thread may be changing the owner thread. It is not created again when the tracks become ready again, so no other thread holds an old one
+        std::lock_guard<std::mutex> lck(_mtx_listener);
+        _paced_sender = std::move(paced_sender);
     }
 
-    setMediaListener(getDelegate());
+    // 监听者不变，不要重新设置，否则可能覆盖其他线程刚设置的
+    // The listener is not changed, so do not set it again, otherwise the one just set by another thread may be overwritten
+    interceptEvents();
 
     if (_rtmp) {
         _rtmp->addTrackCompleted();
@@ -834,6 +1113,11 @@ void MultiMediaSourceMuxer::createGopCacheIfNeed() {
 }
 
 void MultiMediaSourceMuxer::resetTracks() {
+    if (_paced_sender) {
+        // 缓存的帧属于之前的轨道，必须在重置封装器之前输出
+        // The cached frames belong to the previous tracks, so they must be output before the muxers are reset
+        _paced_sender->reset();
+    }
     MediaSink::resetTracks();
 
     if (_rtmp) {

@@ -94,10 +94,27 @@ MediaSource::~MediaSource() {
     }
 }
 
+// 没有复用器时返回空
+// Returns nullptr if there is no muxer
+static MultiMediaSourceMuxer::Ptr findMuxer(const MediaSource &src) {
+    try {
+        return src.getMuxer();
+    } catch (std::exception &) {
+        return nullptr;
+    }
+}
+
+// 媒体源关流后可能还没有释放，不能再注册或被接管
+// The source may not be released yet after being closed; it can not be registered or taken over again
+static bool isClosed(const MediaSource &src) {
+    auto muxer = findMuxer(src);
+    return muxer && muxer->isClosed();
+}
+
 std::shared_ptr<void> MediaSource::getOwnership() {
-    if (_owned.test_and_set()) {
-        // 已经被所有  [AUTO-TRANSLATED:bab937dc]
-        // Already owned by all
+    if (_owned.test_and_set() || isClosed(*this)) {
+        // 已经被所有或已经关流  [AUTO-TRANSLATED:bab937dc]
+        // Already owned by all or closed
         return nullptr;
     }
     weak_ptr<MediaSource> weak_self = shared_from_this();
@@ -132,7 +149,7 @@ uint64_t MediaSource::getAliveSecond() const {
 }
 
 vector<Track::Ptr> MediaSource::getTracks(bool ready) const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return vector<Track::Ptr>();
     }
@@ -146,15 +163,25 @@ vector<Track::Ptr> MediaSource::getTracks(bool ready) const {
 }
 
 void MediaSource::setListener(const std::weak_ptr<MediaSourceEvent> &listener){
-    _listener = listener;
+    // 旧的监听者在解锁后才释放
+    // The old listener is released after unlocking
+    auto old = listener;
+    std::lock_guard<std::mutex> lck(_mtx_listener);
+    _listener.swap(old);
 }
 
 std::weak_ptr<MediaSourceEvent> MediaSource::getListener() const {
+    std::lock_guard<std::mutex> lck(_mtx_listener);
     return _listener;
 }
 
+std::shared_ptr<MediaSourceEvent> MediaSource::lockListener() const {
+    std::lock_guard<std::mutex> lck(_mtx_listener);
+    return _listener.lock();
+}
+
 int MediaSource::totalReaderCount(){
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if(!listener){
         return readerCount();
     }
@@ -162,7 +189,7 @@ int MediaSource::totalReaderCount(){
 }
 
 MediaOriginType MediaSource::getOriginType() const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return MediaOriginType::unknown;
     }
@@ -170,7 +197,7 @@ MediaOriginType MediaSource::getOriginType() const {
 }
 
 string MediaSource::getOriginUrl() const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return getUrl();
     }
@@ -182,7 +209,7 @@ string MediaSource::getOriginUrl() const {
 }
 
 std::shared_ptr<SockInfo> MediaSource::getOriginSock() const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return nullptr;
     }
@@ -190,7 +217,7 @@ std::shared_ptr<SockInfo> MediaSource::getOriginSock() const {
 }
 
 bool MediaSource::seekTo(uint32_t stamp) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if(!listener){
         return false;
     }
@@ -198,7 +225,7 @@ bool MediaSource::seekTo(uint32_t stamp) {
 }
 
 bool MediaSource::pause(bool pause) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return false;
     }
@@ -206,7 +233,7 @@ bool MediaSource::pause(bool pause) {
 }
 
 bool MediaSource::speed(float speed) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return false;
     }
@@ -214,7 +241,7 @@ bool MediaSource::speed(float speed) {
 }
 
 bool MediaSource::close(bool force) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return false;
     }
@@ -227,7 +254,7 @@ bool MediaSource::close(bool force) {
 }
 
 float MediaSource::getLossRate(mediakit::TrackType type) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return -1;
     }
@@ -236,7 +263,7 @@ float MediaSource::getLossRate(mediakit::TrackType type) {
 
 toolkit::EventPoller::Ptr MediaSource::getOwnerPoller() {
     toolkit::EventPoller::Ptr ret;
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (listener) {
         return listener->getOwnerPoller(*this);
     }
@@ -244,7 +271,7 @@ toolkit::EventPoller::Ptr MediaSource::getOwnerPoller() {
 }
 
 std::shared_ptr<MultiMediaSourceMuxer> MediaSource::getMuxer() const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (listener) {
         return listener->getMuxer(const_cast<MediaSource &>(*this));
     }
@@ -252,7 +279,7 @@ std::shared_ptr<MultiMediaSourceMuxer> MediaSource::getMuxer() const {
 }
 
 std::shared_ptr<RtpProcess> MediaSource::getRtpProcess() const {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     return listener ? listener->getRtpProcess(const_cast<MediaSource&>(*this)) : nullptr;
 }
 
@@ -264,7 +291,7 @@ void MediaSource::onReaderChanged(int size) {
             if (!strong_self) {
                 return;
             }
-            auto listener = strong_self->_listener.lock();
+            auto listener = strong_self->lockListener();
             if (listener) {
                 listener->onReaderChanged(*strong_self, size);
             }
@@ -282,7 +309,7 @@ void MediaSource::onReaderChanged(int size) {
 }
 
 bool MediaSource::setupRecord(Recorder::type type, bool start, const string &custom_path, size_t max_second){
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         WarnL << "未设置MediaSource的事件监听者，setupRecord失败:" << getUrl();
         return false;
@@ -291,7 +318,7 @@ bool MediaSource::setupRecord(Recorder::type type, bool start, const string &cus
 }
 
 bool MediaSource::isRecording(Recorder::type type){
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if(!listener){
         return false;
     }
@@ -299,7 +326,7 @@ bool MediaSource::isRecording(Recorder::type type){
 }
 
 void MediaSource::startSendRtp(const MediaSourceEvent::SendRtpArgs &args, const std::function<void(uint16_t, const toolkit::SockException &)> cb) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         cb(0, SockException(Err_other, "尚未设置事件监听器"));
         return;
@@ -308,7 +335,7 @@ void MediaSource::startSendRtp(const MediaSourceEvent::SendRtpArgs &args, const 
 }
 
 bool MediaSource::stopSendRtp(const string &ssrc) {
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (!listener) {
         return false;
     }
@@ -554,7 +581,7 @@ MediaSource::Ptr MediaSource::find(const string &vhost, const string &app, const
 }
 
 void MediaSource::emitEvent(bool regist){
-    auto listener = _listener.lock();
+    auto listener = lockListener();
     if (listener) {
         // 触发回调  [AUTO-TRANSLATED:08ea452d]
         // Trigger callback
@@ -567,12 +594,23 @@ void MediaSource::emitEvent(bool regist){
 }
 
 void MediaSource::regist() {
+    // 查到的可能是同名的另一个源，解锁后才释放，原因与unregist相同
+    // Another source with the same name may be found. It is released after unlocking, for the same reason as in unregist
+    MediaSource::Ptr src;
+    // 查询复用器会调用监听者，因此不能持锁
+    // The listener is called to get the muxer, so do not hold the lock
+    auto muxer = findMuxer(*this);
     {
         // 减小互斥锁临界区  [AUTO-TRANSLATED:1309d309]
         // Reduce mutex lock critical area
         lock_guard<recursive_mutex> lock(s_media_source_mtx);
+        if (_forbid_regist || (muxer && muxer->isClosed())) {
+            // 归属线程收到关流通知前，可能还在写入数据
+            // The owner thread may still be writing data before it is told to close the stream
+            return;
+        }
         auto &ref = s_media_source_map[_schema][_tuple.vhost][_tuple.app][_tuple.stream];
-        auto src = ref.lock();
+        src = ref.lock();
         if (src) {
             if (src.get() == this) {
                 return;
@@ -587,19 +625,19 @@ void MediaSource::regist() {
 }
 
 template<typename MAP, typename First, typename ...KeyTypes>
-static bool erase_media_source(bool &hit, const MediaSource *thiz, MAP &map, const First &first, const KeyTypes &...keys) {
+static bool erase_media_source(bool &hit, MediaSource::Ptr &src, const MediaSource *thiz, MAP &map, const First &first, const KeyTypes &...keys) {
     auto it = map.find(first);
-    if (it != map.end() && erase_media_source(hit, thiz, it->second, keys...)) {
+    if (it != map.end() && erase_media_source(hit, src, thiz, it->second, keys...)) {
         map.erase(it);
     }
     return map.empty();
 }
 
 template<typename MAP, typename First>
-static bool erase_media_source(bool &hit, const MediaSource *thiz, MAP &map, const First &first) {
+static bool erase_media_source(bool &hit, MediaSource::Ptr &src, const MediaSource *thiz, MAP &map, const First &first) {
     auto it = map.find(first);
     if (it != map.end()) {
-        auto src = it->second.lock();
+        src = it->second.lock();
         if (!src || src.get() == thiz) {
             // 对象已经销毁或者对象就是自己，那么移除之  [AUTO-TRANSLATED:1b9a11d1]
             // If the object has been destroyed or the object is itself, then remove it
@@ -614,11 +652,15 @@ static bool erase_media_source(bool &hit, const MediaSource *thiz, MAP &map, con
 // Unregister the source
 bool MediaSource::unregist() {
     bool ret = false;
+    // 查到的可能是同名的另一个源，其他线程可能同时释放它，因此解锁后才释放；否则它会在查表期间析构，重入本函数并修改正在使用的表
+    // Another source with the same name may be found, and another thread may release it at the same time, so it is released after unlocking;
+    // otherwise it would be destroyed while the table is being searched, enter this function again and change the table that is being used
+    MediaSource::Ptr src;
     {
         // 减小互斥锁临界区  [AUTO-TRANSLATED:1309d309]
         // Reduce mutex lock critical area
         lock_guard<recursive_mutex> lock(s_media_source_mtx);
-        erase_media_source(ret, this, s_media_source_map, _schema, _tuple.vhost, _tuple.app, _tuple.stream);
+        erase_media_source(ret, src, this, s_media_source_map, _schema, _tuple.vhost, _tuple.app, _tuple.stream);
     }
 
     if (ret) {
@@ -787,7 +829,7 @@ string MediaSourceEvent::getOriginUrl(MediaSource &sender) const {
 }
 
 MediaOriginType MediaSourceEventInterceptor::getOriginType(MediaSource &sender) const {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getOriginType(sender);
     }
@@ -795,7 +837,7 @@ MediaOriginType MediaSourceEventInterceptor::getOriginType(MediaSource &sender) 
 }
 
 string MediaSourceEventInterceptor::getOriginUrl(MediaSource &sender) const {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getOriginUrl(sender);
     }
@@ -807,7 +849,7 @@ string MediaSourceEventInterceptor::getOriginUrl(MediaSource &sender) const {
 }
 
 std::shared_ptr<SockInfo> MediaSourceEventInterceptor::getOriginSock(MediaSource &sender) const {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getOriginSock(sender);
     }
@@ -815,7 +857,7 @@ std::shared_ptr<SockInfo> MediaSourceEventInterceptor::getOriginSock(MediaSource
 }
 
 bool MediaSourceEventInterceptor::seekTo(MediaSource &sender, uint32_t stamp) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::seekTo(sender, stamp);
     }
@@ -823,7 +865,7 @@ bool MediaSourceEventInterceptor::seekTo(MediaSource &sender, uint32_t stamp) {
 }
 
 bool MediaSourceEventInterceptor::pause(MediaSource &sender, bool pause) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::pause(sender, pause);
     }
@@ -831,7 +873,7 @@ bool MediaSourceEventInterceptor::pause(MediaSource &sender, bool pause) {
 }
 
 bool MediaSourceEventInterceptor::speed(MediaSource &sender, float speed) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::speed(sender, speed);
     }
@@ -839,7 +881,7 @@ bool MediaSourceEventInterceptor::speed(MediaSource &sender, float speed) {
 }
 
 bool MediaSourceEventInterceptor::close(MediaSource &sender) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::close(sender);
     }
@@ -847,7 +889,7 @@ bool MediaSourceEventInterceptor::close(MediaSource &sender) {
 }
 
 int MediaSourceEventInterceptor::totalReaderCount(MediaSource &sender) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::totalReaderCount(sender);
     }
@@ -855,7 +897,7 @@ int MediaSourceEventInterceptor::totalReaderCount(MediaSource &sender) {
 }
 
 void MediaSourceEventInterceptor::onReaderChanged(MediaSource &sender, int size) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::onReaderChanged(sender, size);
     }
@@ -863,7 +905,7 @@ void MediaSourceEventInterceptor::onReaderChanged(MediaSource &sender, int size)
 }
 
 void MediaSourceEventInterceptor::onRegist(MediaSource &sender, bool regist) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::onRegist(sender, regist);
     }
@@ -871,7 +913,7 @@ void MediaSourceEventInterceptor::onRegist(MediaSource &sender, bool regist) {
 }
 
 float MediaSourceEventInterceptor::getLossRate(MediaSource &sender, TrackType type) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getLossRate(sender, type);
     }
@@ -879,7 +921,7 @@ float MediaSourceEventInterceptor::getLossRate(MediaSource &sender, TrackType ty
 }
 
 toolkit::EventPoller::Ptr MediaSourceEventInterceptor::getOwnerPoller(MediaSource &sender) {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getOwnerPoller(sender);
     }
@@ -887,7 +929,7 @@ toolkit::EventPoller::Ptr MediaSourceEventInterceptor::getOwnerPoller(MediaSourc
 }
 
 std::shared_ptr<MultiMediaSourceMuxer> MediaSourceEventInterceptor::getMuxer(MediaSource &sender) const {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getMuxer(sender);
     }
@@ -895,7 +937,7 @@ std::shared_ptr<MultiMediaSourceMuxer> MediaSourceEventInterceptor::getMuxer(Med
 }
 
 std::shared_ptr<RtpProcess> MediaSourceEventInterceptor::getRtpProcess(MediaSource &sender) const {
-    auto listener = _listener.lock();
+    auto listener = getDelegate();
     if (!listener) {
         return MediaSourceEvent::getRtpProcess(sender);
     }
@@ -906,10 +948,15 @@ void MediaSourceEventInterceptor::setDelegate(const std::weak_ptr<MediaSourceEve
     if (listener.lock().get() == this) {
         throw std::invalid_argument("can not set self as a delegate");
     }
-    _listener = listener;
+    // 旧的监听者在解锁后才释放
+    // The old listener is released after unlocking
+    auto old = listener;
+    std::lock_guard<std::mutex> lck(_mtx_listener);
+    _listener.swap(old);
 }
 
 std::shared_ptr<MediaSourceEvent> MediaSourceEventInterceptor::getDelegate() const {
+    std::lock_guard<std::mutex> lck(_mtx_listener);
     return _listener.lock();
 }
 

@@ -12,6 +12,7 @@
 #define ZLMEDIAKIT_MULTIMEDIASOURCEMUXER_H
 
 #include <atomic>
+#include <mutex>
 #include "Common/Stamp.h"
 #include "Common/MediaSource.h"
 #include "Common/MediaSink.h"
@@ -190,6 +191,19 @@ public:
 
     const ProtocolOption &getOption() const;
     const MediaTuple &getMediaTuple() const;
+    bool isClosed() const { return _closed; }
+
+    /**
+     * 推流端断开后，保留媒体源一段时间以便断连续推；期间关流则立即释放，其观众随之断开
+     * @param poller 定时器所在线程
+     * @param ms 保留时间
+     * Keep the source for a while after the publisher is disconnected, so that it can continue publishing. If the stream is closed in the meantime,
+     * the source is released at once, and its viewers are disconnected
+     * @param poller The thread of the timer
+     * @param ms The time to keep it
+     */
+    void retainSource(const toolkit::EventPoller::Ptr &poller, uint32_t ms);
+
     std::string shortUrl() const;
 #if defined(ENABLE_RTPPROXY)
     void forEachRtpSender(const std::function<void(const std::string &ssrc, const RtpSender &sender)> &cb) const;
@@ -231,7 +245,16 @@ protected:
     bool onTrackFrame(const Frame::Ptr &frame) override;
     bool onTrackFrame_l(const Frame::Ptr &frame);
 
+    // 最近一次获取到的归属线程，不询问监听者
+    // The owner thread that was got last time, without asking the listener
+    toolkit::EventPoller::Ptr lastOwnerPoller() const;
+
 private:
+    void interceptEvents();
+    // 获取本对象已注册的源，推流协议的在最后；关流后不会再有新的源注册
+    // Get the registered sources of this object, the one of the protocol of the publisher is the last. No source is registered any more after closing
+    std::vector<MediaSource::Ptr> getSources() const;
+    static void unregistSources(const std::vector<MediaSource::Ptr> &sources);
     void createGopCacheIfNeed();
     std::shared_ptr<MediaSinkInterface> makeRecorder(Recorder::type type);
 
@@ -239,10 +262,18 @@ private:
     bool _is_enable = false;
     bool _create_in_poller = false;
     bool _video_key_pos = false;
+    std::atomic<bool> _closed { false };
+    // 推流端断开后保留的媒体源，由定时任务持有，关流时清空；使用_mtx_listener保护
+    // The source that is kept after the publisher is disconnected, which is held by the delayed tasks and cleared when the stream is closed. It is
+    // protected by _mtx_listener
+    std::weak_ptr<std::shared_ptr<void>> _retained;
     float _dur_sec;
     std::function<void(const Frame::Ptr &frame)> _on_frame;
     std::shared_ptr<class FramePacedSender> _paced_sender;
     MediaTuple _tuple;
+    // 被stream_replace替换前的名字
+    // The name before it is replaced by stream_replace
+    std::string _origin_stream;
     ProtocolOption _option;
     toolkit::Ticker _last_check;
     std::unordered_map<int, Stamp> _stamps;

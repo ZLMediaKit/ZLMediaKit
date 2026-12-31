@@ -162,7 +162,13 @@ void RtmpMediaSourceImp::setListener(const std::weak_ptr<MediaSourceEvent> &list
     if (_muxer) {
         // _muxer对象不能处理的事件再给listener处理  [AUTO-TRANSLATED:47858305]
         // Events that the _muxer object cannot handle are then handled by the listener
-        _muxer->setMediaListener(listener);
+        // 只替换_muxer的监听者。各协议的监听者始终是_muxer，创建时已设置；此时旧的归属线程可能正在关流并清空它们，因此不能访问
+        // Only replace the listener of _muxer. The listener of each protocol is always _muxer, which is set when it is created. They can not be
+        // accessed here, because the previous owner thread may be closing the stream and clearing them
+        _muxer->setDelegate(listener);
+        // 立即切换到新监听者的归属线程，例如平滑发送的定时器，不必等到有人查询
+        // Switch to the owner thread of the new listener at once, e.g. the timer of the paced sender, instead of when anyone queries it
+        _muxer->getOwnerPoller(*this);
     } else {
         // 未创建_muxer对象，事件全部给listener处理  [AUTO-TRANSLATED:54efbd82]
         // If the _muxer object is not created, all events are handled by the listener

@@ -41,9 +41,9 @@ void RtmpSession::onError(const SockException& err) {
     if (_push_src && _continue_push_ms && err.getErrCode() != Err_shutdown) {
         //取消所有权
         _push_src_ownership = nullptr;
-        //延时10秒注销流
-        auto push_src = std::move(_push_src);
-        getPoller()->doDelayTask(_continue_push_ms, [push_src]() { return 0; });
+        //延时注销流，期间关流则立即注销
+        _push_src->getMuxer()->retainSource(getPoller(), _continue_push_ms);
+        _push_src = nullptr;
     }
 }
 
@@ -169,6 +169,12 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
                 //获取推流源所有权失败
                 break;
             }
+            rtmp_src->setListener(static_pointer_cast<RtmpSession>(shared_from_this()));
+            if (rtmp_src->getMuxer()->isClosed()) {
+                //设置监听者前刚好被关流，关流时无法通知本对象断开，因此不能继续推流
+                //It was closed right before the listener is set, so this object could not be told to disconnect, and can not continue publishing
+                break;
+            }
             _push_src = std::move(rtmp_src);
             _push_src_ownership = std::move(ownership);
             push_failed = false;
@@ -217,7 +223,15 @@ void RtmpSession::onCmd_publish(AMFDecoder &dec) {
             if (!strong_self) {
                 return;
             }
-            on_res(err, option);
+            try {
+                on_res(err, option);
+            } catch (std::exception &ex) {
+                //鉴权异步返回时，事件循环只会打印异常而不会断开连接。继续抛出，这样同步返回时不再处理后续的请求
+                //If the authentication result is returned asynchronously, the event loop only logs the exception and does not close the connection.
+                //Throw it again, so that the following requests are not handled if it is returned synchronously
+                strong_self->shutdown(SockException(Err_shutdown, ex.what()));
+                throw;
+            }
         });
     };
     auto flag = NOTICE_EMIT(BroadcastMediaPublishArgs, Broadcast::kBroadcastMediaPublish, MediaOriginType::rtmp_push, _media_info, invoker, *this);
