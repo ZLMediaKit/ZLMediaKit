@@ -59,6 +59,8 @@ workflows:
         - 'jwlawson/actions-setup-cmake@v2.2.0'
         - 'lukka/run-cmake@v3'
         - 'lukka/run-vcpkg@v7'
+    '.github/workflows/memory_check.yml':
+        - 'actions/checkout@v4.4.0'
     '.github/workflows/style.yml':
         - 'actions/checkout@v2.8.0'
     '.github/workflows/windows.yml':
