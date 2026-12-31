@@ -27,6 +27,7 @@
 #include "Network/Socket.h"
 #include "Rtp/RtpServer.h"
 #include "Rtsp/Rtsp.h"
+#include "Util/logger.h"
 
 using namespace std;
 using namespace toolkit;
@@ -151,6 +152,9 @@ void testConnect() {
 #endif // defined(ENABLE_RTPPROXY)
 
 int main() {
+    // 多个线程会同时写日志，默认的同步写入不是线程安全的
+    // Logs are written by several threads at the same time, which is not thread safe with the default synchronous writing
+    Logger::Instance().setWriter(make_shared<AsyncLogWriter>());
 #if defined(ENABLE_RTPPROXY)
     try {
         mINI::Instance()[RtpProxy::kPortRange] = kPortRange;
@@ -158,6 +162,11 @@ int main() {
         testPortPool();
         testReceive();
         testConnect();
+        // 退出前等待socket销毁；任务在同一批全部执行后才释放，因此等待两次，确保事件线程不再持有它们
+        // Wait for the sockets to be destroyed before exiting. The tasks are only released after all of the same batch are executed, so wait
+        // twice to make sure that the event threads do not hold them any more
+        waitSocketsDestroyed();
+        waitSocketsDestroyed();
     } catch (const std::exception &ex) {
         cerr << "test_rtp_server_port_pool failed: " << ex.what() << endl;
         return 1;
