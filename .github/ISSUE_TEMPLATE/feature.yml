@@ -1,6 +1,6 @@
 name: 功能建议 / Feature request
 description: 建议新功能，或改进已有功能 / Suggest a new feature or an improvement
-title: "[功能请求] "
+title: "[FEATURE] "
 labels: ["意见建议"]
 body:
   - type: textarea
