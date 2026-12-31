@@ -146,6 +146,9 @@ set<string> receiveStreams(const function<mk_rtp_server()> &create, size_t expec
 }
 
 void test() {
+    // 异步写日志，多个线程会同时写日志，默认的同步写入不是线程安全的
+    // It writes the logs asynchronously. They are written by several threads at the same time, which is not thread safe by default
+    mk_env_init2(0, 0, 0, nullptr, 0, 0, nullptr, 0, nullptr, nullptr);
     // 避开系统为对外连接分配的随机端口
     // Avoid the random ports that the system allocates for outgoing connections
     mk_set_option("rtp_proxy.port_range", "20000-20200");
