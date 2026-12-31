@@ -17,35 +17,26 @@ English | [简体中文](./README_zh.md)
 [![](https://github.com/ZLMediaKit/ZLMediaKit/actions/workflows/docker.yml/badge.svg)](https://hub.docker.com/r/zlmediakit/zlmediakit/tags)
 [![](https://img.shields.io/docker/pulls/zlmediakit/zlmediakit)](https://hub.docker.com/r/zlmediakit/zlmediakit/tags)
 
+ZLMediaKit is a general-purpose streaming media server and development framework. It can be used for live streaming, video on demand, real-time audio and video, streaming media distribution and relay, IoT, video surveillance and other scenarios. It is not limited to any industry. You can use it in these ways:
+
+- **Commercial-grade streaming media server.** No development needed: deploy [MediaServer](https://github.com/ZLMediaKit/ZLMediaKit/tree/master/server) directly and integrate it with your own application through the [RESTful API](https://docs.zlmediakit.com/guide/media_server/restful_api) and [Web Hook](https://docs.zlmediakit.com/guide/media_server/web_hook_api). You do not need to write C/C++.
+- **Cross-platform streaming media solution for mobile and embedded systems.** Embed it in your program as an SDK through the standard [C API](https://github.com/ZLMediaKit/ZLMediaKit/tree/master/api/include), which can also be called from other languages.
+- **SDK for building your own network applications.** Use C/C++ to add business logic and functions. See the [test programs](https://github.com/ZLMediaKit/ZLMediaKit/tree/master/tests) and [how it works](https://docs.zlmediakit.com/reference/architecture).
+
 **[Documentation](https://docs.zlmediakit.com/)** | [Installation guide](https://docs.zlmediakit.com/tutorial) | [RESTful API](https://docs.zlmediakit.com/guide/media_server/restful_api) | [Web Hook](https://docs.zlmediakit.com/guide/media_server/web_hook_api) | [How it works](https://docs.zlmediakit.com/reference/architecture)
-
-## Project positioning
-
-ZLMediaKit is a general-purpose streaming media server and development framework. It can be used for live streaming, video on demand, real-time audio and video, streaming media distribution and relay, IoT, video surveillance and other scenarios. It is not limited to any industry.
-
-- Commercial-grade streaming media server.
-- Cross-platform streaming media solution for mobile and embedded systems.
-- SDK for building your own network applications.
 
 ## Project features
 
 - **It has long been a mature commercial server.** The project has been in continuous development since 2017, with more than 4,700 commits and more than 170 contributors so far. The code has passed long and extensive stability and performance tests. Several of the world's large technology companies use it in internal systems and external services, and it has been proven in commercial production for years.
-- Developed with C++11 and avoids raw pointers. The code is stable and reliable, with high performance.
-- Supports multiple protocols (RTMP, RTSP, HLS, DASH, HTTP-FLV, WebSocket-FLV, HTTP-TS, WebSocket-TS, HTTP-fMP4, WebSocket-fMP4, WebRTC, SRT, MP4, GB28181) and conversion between them.
-- Developed with multiplexing, multithreading and asynchronous network IO. It has high concurrency performance and supports a massive number of client connections.
-- Extreme performance: on the order of 100,000 players and 100 Gb/s of IO bandwidth on a single machine. See [performance testing](https://docs.zlmediakit.com/reference/test/performance_testing).
-- Supports instant playback start and very low latency ([within 500 ms, as low as 100 ms](https://docs.zlmediakit.com/reference/test/delay_test)).
-- Connects the protocol stacks of live streaming, real-time audio and video, and GB28181, with complete support for both RTMP and RTSP.
-- Provides a complete [MediaServer](https://github.com/ZLMediaKit/ZLMediaKit/tree/master/server) server that you can deploy directly as a commercial server without any development.
-- Provides a complete [RESTful API](https://docs.zlmediakit.com/guide/media_server/restful_api) and [Web Hook](https://docs.zlmediakit.com/guide/media_server/web_hook_api) that support rich business logic.
-- Provides a complete standard [C API](https://github.com/ZLMediaKit/ZLMediaKit/tree/master/api/include) that you can use as an SDK or call from other languages.
-- Full-featured, including clustering, on-demand protocol conversion, on-demand push and pull, playing before pushing, and resuming a push after a disconnect.
-- Supports all platforms: Linux, macOS, iOS, Android and Windows.
-- Supports instruction set platforms such as x86, ARM, RISC-V, MIPS, Loongson and Sunway.
-- Fully supports IPv6 networks.
-- Supports multi-track mode (multiple video or audio tracks in one stream).
-- Supports H264, H265, AAC, G711, Opus, MP3, VP8, VP9 and AV1. JPEG, H266, ADPCM, SVAC, G722, G723, G729 and MP2 are partly supported. Not every protocol supports the same codecs, see the [feature list](https://docs.zlmediakit.com/guide).
-- Excellent experience: see [exclusive features](https://docs.zlmediakit.com/reference/documents/exclusive_features).
+- **High performance.** It is developed with C++11 and avoids raw pointers, and the code is stable and reliable. It uses multiplexing, multithreading and asynchronous network IO, supports a massive number of client connections, and reaches on the order of 100,000 players and 100 Gb/s of IO bandwidth on a single machine. See [performance testing](https://docs.zlmediakit.com/reference/test/performance_testing).
+- **Instant start, low latency.** Supports instant playback start and very low latency ([within 500 ms, as low as 100 ms](https://docs.zlmediakit.com/reference/test/delay_test)).
+- **Comprehensive protocol support with automatic conversion.** Connects the protocol stacks of live streaming, real-time audio and video, and GB28181, with complete support for both RTMP and RTSP. A stream that comes in over one protocol can be converted to other protocols for playback, recording and relay push. Supports protocol conversion on demand: it starts only when someone is watching, which lowers CPU usage.
+- **Full-featured WebRTC.** **Supports single port, multithreading and client network connection migration (the only one in open source)**, with excellent NACK and jitter buffer algorithms and outstanding resistance to packet loss. Supports WHIP, WHEP, simulcast, datachannel and P2P.
+- **Easy to integrate with your application.** There are RESTful APIs for operations such as pull, relay push, recording, snapshots and kicking clients off. Events such as push and playback authentication, streams going online and offline, traffic statistics and nobody watching are all reported to your application server through Web Hooks.
+- **Suited to long-running online services.** If an RTSP, RTMP or WebRTC push disconnects abnormally, the publisher can reconnect within the timeout, and players do not notice. Supports push and pull on demand: viewers can start playback first and wait for the stream to come online, so that playback is more likely to succeed when a stream is pushed only at the moment it is needed; pulling stops automatically when nobody is watching. Supports cluster deployment in origin pull mode.
+- **All platforms.** Supports Linux, macOS, iOS, Android and Windows, and instruction sets such as x86, ARM, RISC-V, MIPS, Loongson and Sunway. Fully supports IPv6 networks.
+
+For more of what sets it apart from similar projects, see [exclusive features](https://docs.zlmediakit.com/reference/documents/exclusive_features).
 
 ## Supported protocols
 
@@ -105,57 +96,24 @@ flowchart TD
 | WebSocket (FLV, TS, fMP4) | | | ✅ | |
 | GB28181, RTP (PS, TS, ES; ehome is receive only) | ✅ | ✅ TCP active mode | | ✅ |
 
-Formats that are not in the table can be connected through an FFmpeg pull proxy.
+- **Codecs:** H264, H265, AAC, G711, Opus, MP3, VP8, VP9 and AV1 are supported. JPEG, H266, ADPCM, SVAC, G722, G723, G729 and MP2 are partly supported. Not every protocol supports the same codecs, see the [feature list](https://docs.zlmediakit.com/guide).
+- **Multiple tracks:** one stream can contain multiple video or audio tracks.
+- **Other formats:** formats that are not in the table can be connected through an FFmpeg pull proxy.
 
 ## Main functions
 
-- **RTMP and FLV**
-  - Supports [RTMP-H265](https://github.com/ksvc/FFmpeg/wiki), [RTMP-OPUS](https://docs.zlmediakit.com/reference/resources/rtmp_support_for_h265_and_opus) and [enhanced-rtmp](https://github.com/veovera/enhanced-rtmp) (H265, VP8, VP9, AV1, Opus)
-  - Supports HTTP[S]-FLV and WebSocket-FLV live streaming, and can also pull HTTP[S]-FLV
-  - The pull proxy can generate silent audio
-- **HLS and DASH**
-  - Generates both TS and fMP4 segments, with a built-in HTTP file server
-  - Uses cookie tracking to treat HLS playback like a long connection, which makes on-demand HLS pull, playback statistics and similar functions possible
-  - Can pull HLS and convert it to RTSP, RTMP, MP4 and others
-- **WebRTC**
-  - Supports push and playback, conversion to and from other protocols, and the WHIP and WHEP protocols
-  - **Supports single port, multithreading and client network connection migration (the only one in open source)**
-  - Excellent NACK and jitter buffer algorithms with outstanding resistance to packet loss. Supports RTX and NACK packet loss retransmission in both uplink and downlink
-  - Supports TWCC dynamic bitrate adjustment, REMB, PLI, SR and RR RTCP, and RTP extension parsing
-  - Supports GOP buffering, so playback starts instantly
-  - Supports simulcast push, datachannel, WebRTC over TCP and two-way echo test
-  - [Supports ice-full, pulling and pushing as a WebRTC client, and P2P mode](./webrtc/USAGE.md)
-- **[SRT](https://docs.zlmediakit.com/guide/protocol/srt)**
-  - As a server, supports push and playback (TS container); as a client, can also pull and push
-- **RTSP**
-  - Supports the four transport modes RTP over UDP, RTP over TCP, RTP over HTTP and RTP multicast. Push supports UDP and TCP
-  - Server and client fully support Basic and Digest login authentication, with a fully asynchronous and configurable authentication interface
-  - The pull proxy can generate silent audio
-  - Supports devices such as Amazon Echo Show
-- **Recording and VOD**
-  - Supports recording to MP4, HLS and FLV (FLV through the C API)
-  - MP4 files can be played on demand over RTSP, RTMP, HTTP-FLV, WebSocket-FLV, HTTP-TS, HTTP-fMP4 and WebRTC, with seek
-- **HTTP and WebSocket**
-  - The server supports directory indexes, file download, form submission, cross-origin access, cookies and authentication for file access. You can use it as a web backend development framework
-  - The client provides a file downloader (with resume support), an API requester and a file uploader
-  - Supports WebSocket server and client
-- **Cluster**
-  - Supports cluster deployment in origin pull mode. Origin pull supports RTSP, RTMP, HLS, HTTP-TS and HTTP-FLV, and edge servers support HLS
-  - Supports multiple origin servers, pulled in round robin
-- **Business and operations**
-  - Supports a rich set of Web Hook events, such as traffic statistics and push and pull authentication
-  - Supports on-demand pull, and stops pulling automatically when nobody is watching. Supports playing before pushing, so that playback is more likely to succeed when a stream is pushed only at the moment it is needed
-  - Supports demuxing and protocol conversion on demand: they start only when someone is watching, which lowers CPU usage
-  - If an RTSP, RTMP or WebRTC push disconnects abnormally, the publisher can reconnect within the timeout and continue pushing, and players do not notice
-  - Supports an FFmpeg pull proxy for streams of any format, and an HTTP API that generates and returns real-time snapshots
-  - Supports hot reloading of the configuration file and SSL certificates
-  - Supports virtual hosts, which can isolate different domain names
-- **GB28181 and RTP**
-  - Supports PS, TS, ES and ehome push over UDP and TCP, converted to RTSP, RTMP, HLS and other protocols
-  - Supports pushing streams of other protocols out as ES, PS or TS, over UDP or TCP, in active and passive modes, and provides the corresponding RESTful API
-  - Supports GB28181 active pull mode and two-way voice talk
+- **Recording and VOD:** records to MP4, HLS and FLV (FLV through the C API). MP4 files can be played on demand over RTSP, RTMP, HTTP-FLV, WebSocket-FLV, HTTP-TS, HTTP-fMP4 and WebRTC, with seek.
+- **RTMP and FLV:** supports [enhanced-rtmp](https://github.com/veovera/enhanced-rtmp) (H265, VP8, VP9, AV1, Opus), and also the [RTMP-H265](https://github.com/ksvc/FFmpeg/wiki) and [RTMP-OPUS](https://docs.zlmediakit.com/reference/resources/rtmp_support_for_h265_and_opus) extensions.
+- **HLS and DASH:** generates both TS and fMP4 segments, with a built-in HTTP file server. Uses cookie tracking to treat HLS playback like a long connection, so that on-demand pull, playback statistics and similar functions also work with HLS.
+- **WebRTC:** supports RTX and NACK packet loss retransmission in both uplink and downlink, adjusts the bitrate dynamically with TWCC, uses GOP buffering for instant playback start, and supports WebRTC over TCP. Supports ice-full, and can [pull and push as a client, with P2P mode](./webrtc/USAGE.md).
+- **RTSP:** supports the four transport modes RTP over UDP, RTP over TCP, RTP over HTTP and RTP multicast (push supports UDP and TCP). Server and client both support Basic and Digest login authentication.
+- **[SRT](https://docs.zlmediakit.com/guide/protocol/srt):** as a server, supports push and playback (TS container); as a client, can also pull and push.
+- **GB28181 and RTP:** receives PS, TS, ES and ehome push over UDP and TCP, and can also push streams of other protocols out as PS, TS or ES, in active and passive modes. Supports active pull mode and two-way voice talk.
+- **Cluster:** origin pull supports RTSP, RTMP, HLS, HTTP-TS and HTTP-FLV, and edge servers support HLS. Multiple origin servers are supported, pulled in round robin.
+- **HTTP and WebSocket:** the built-in HTTP server supports file download, cross-origin access, cookies and authentication for file access, and can be used as a web backend development framework. There are also a WebSocket server and client, and an HTTP downloader with resume support.
+- **Operations:** supports hot reloading of the configuration file and SSL certificates, real-time snapshots, generating silent audio for pulled streams, and isolating different domain names with virtual hosts.
 
-For the complete list and the codecs supported by each protocol, see the [feature list](https://docs.zlmediakit.com/guide).
+For the complete list, see the [feature list](https://docs.zlmediakit.com/guide).
 
 ## Quick start
 
@@ -188,62 +146,20 @@ You can also use other protocols for playback. For example, open one of these ad
 
 For more addresses, see the [playback URL rules](https://docs.zlmediakit.com/guide/media_server/play_url_rules). To play over WebRTC, set `rtc.externIP` first. See [how to use WebRTC](https://docs.zlmediakit.com/guide/protocol/webrtc/webrtc_compilation_and_use).
 
-## How to use
-
-You can use ZLMediaKit in three ways:
-
-1. As a standalone streaming media server. If you do not want to do C/C++ development, see the [RESTful API](https://docs.zlmediakit.com/guide/media_server/restful_api) and [Web Hook](https://docs.zlmediakit.com/guide/media_server/web_hook_api).
-2. As an SDK, through the C API. See the [header files](https://github.com/ZLMediaKit/ZLMediaKit/tree/master/api/include).
-3. If you want to do C/C++ development to add business logic and functions, see the [test programs](https://github.com/ZLMediaKit/ZLMediaKit/tree/master/tests) and [how it works](https://docs.zlmediakit.com/reference/architecture).
-
 ## Download and install
 
-### Docker images
-
-The images are built and pushed automatically by GitHub Actions and stay up to date with the code on the master branch. x86_64 and ARM64 are supported.
-
-Besides the `master` image above, there is an image with the [PyMKUI](https://github.com/ZLMediaKit/pymkui) admin system enabled, which provides a web management interface:
-
-```bash
-docker run -id -p 1935:1935 -p 8080:80 -p 8443:443 -p 8554:554 -p 10000:10000 -p 10000:10000/udp -p 8000:8000 -p 8000:8000/udp -p 9000:9000/udp zlmediakit/zlmediakit:master_py
-```
-
-You can also build the image from the Dockerfile:
-
-```bash
-bash build_docker_images.sh -t build -m Release
-```
-
-### Binaries
-
-GitHub Actions builds, packages and uploads the binaries automatically. Download the latest SDK libraries and executables from [issue #483](https://github.com/ZLMediaKit/ZLMediaKit/issues/483).
-
-### Build from source
-
-**Before you build, be sure to read the [installation guide](https://docs.zlmediakit.com/tutorial) carefully and follow it.** You can also [install with vcpkg](https://docs.zlmediakit.com/guide/install/install_zlmediakit_using_vcpkg).
+- **Docker:** the images are built and pushed automatically by GitHub Actions and stay up to date with the code on the master branch. x86_64 and ARM64 are supported. If you need a web management interface, replace `zlmediakit:master` in the command above with `zlmediakit:master_py`, which has the [PyMKUI](https://github.com/ZLMediaKit/pymkui) admin system enabled. You can also build the image yourself: `bash build_docker_images.sh -t build -m Release`.
+- **Binaries:** GitHub Actions builds, packages and uploads them automatically. Download the latest SDK libraries and executables from [issue #483](https://github.com/ZLMediaKit/ZLMediaKit/issues/483).
+- **vcpkg:** see [install with vcpkg](https://docs.zlmediakit.com/guide/install/install_zlmediakit_using_vcpkg).
+- **Build from source:** **Before you build, be sure to read the [installation guide](https://docs.zlmediakit.com/tutorial) carefully and follow it.**
 
 ## Who uses it
 
-ZLMediaKit has been recognized by many companies and individual developers. According to the author's incomplete count, its users include several of the world's large technology companies, well-known internet giants, leading cloud service providers in China, several well-known AI unicorns, and a large number of small and medium-sized companies. Many of them use it in internal systems that cannot be made public.
-
-The ones that can be checked in public sources are:
-
-- Chip and development board vendors: examples or documentation from [Rockchip](https://github.com/airockchip/rknn-toolkit2), [D-Robotics](https://github.com/D-Robotics/rdk_doc) and [Canaan](https://github.com/kendryte/k230_rtos_docs)
-- 3D engines: [osgverse](https://github.com/xarray/osgverse)
-- IoT platforms: [FastBee](https://github.com/beecue/FastBee)
-- GB28181 platforms: [wvp-GB28181-pro](https://github.com/648540858/wvp-GB28181-pro), [AKStream](https://github.com/chatop2020/AKStream), [srs-sip](https://github.com/ossrs/srs-sip)
-
-For the sources, see the [use cases](https://docs.zlmediakit.com/more/use_cases). You are welcome to leave your company name and a description of your project in [issue #511](https://github.com/ZLMediaKit/ZLMediaKit/issues/511) to endorse this project. Thank you for your support!
+ZLMediaKit is a general-purpose streaming media server and development framework, and its users come from all kinds of industries. According to the author's incomplete count, they include several of the world's large technology companies, well-known internet giants, leading cloud service providers in China, several well-known AI unicorns, and many small and medium-sized companies and individual developers. Quite a few companies use it in internal systems, which they cannot make public. For details, see the [use cases](https://docs.zlmediakit.com/more/use_cases).
 
 ## Related projects
 
-- Players: [h265web.js](https://github.com/numberwolf/h265web.js), [jessibuca](https://github.com/langhuihui/jessibuca), [wsPlayer](https://github.com/v354412101/wsPlayer), [WebRTC-Vue-Demo](https://github.com/Heartbreaker16/ZLMediaKit-WebRTC-Vue-Demo), [Android RTCPlayer](https://github.com/leo94666/RTCPlayer)
-- Web management sites: [PyMKUI](https://github.com/ZLMediaKit/pymkui) (official), [zlm_webassist](https://github.com/1002victor/zlm_webassist), [AKStreamNVR](https://github.com/langmansh/AKStreamNVR), [StreamUI](https://github.com/lmk123568/StreamUI), [Voglander](https://github.com/lunasaw/voglander)
-- SDKs: [Spring Boot starter](https://github.com/lunasaw/zlm-spring-boot-starter), [Java](https://github.com/lidaofu-hub/j_zlm_sdk), [C#](https://github.com/malegend/ZLMediaKit.Autogen), [metaRTC](https://github.com/metartc/metaRTC)
-- Operations: [ZLMediaKit_exporter](https://github.com/guohuachan/ZLMediaKit_exporter) (Prometheus)
-- GB28181 and video management platforms: [wvp-GB28181-pro](https://github.com/648540858/wvp-GB28181-pro), [AKStream](https://github.com/chatop2020/AKStream), [gosip](https://github.com/panjjo/gosip), [Quanshi video surveillance system](https://github.com/2929004360/ruoyi-qs-nvr)
-
-For a description of each project, see [related projects](https://docs.zlmediakit.com/more/collaborative_projects).
+There are already many projects that can be used together with ZLMediaKit, for example the players [h265web.js](https://github.com/numberwolf/h265web.js) and [jessibuca](https://github.com/langhuihui/jessibuca); the official web management site [PyMKUI](https://github.com/ZLMediaKit/pymkui); SDKs for [Java](https://github.com/lidaofu-hub/j_zlm_sdk), [C#](https://github.com/malegend/ZLMediaKit.Autogen) and [Spring Boot](https://github.com/lunasaw/zlm-spring-boot-starter); the Prometheus monitoring tool [ZLMediaKit_exporter](https://github.com/guohuachan/ZLMediaKit_exporter); and the GB28181 platforms [wvp-GB28181-pro](https://github.com/648540858/wvp-GB28181-pro) and [AKStream](https://github.com/chatop2020/AKStream). For the complete list and a description of each project, see [related projects](https://docs.zlmediakit.com/more/collaborative_projects).
 
 ## Commercial edition (closed source)
 
@@ -253,30 +169,14 @@ For the detailed features, see the [introduction to the commercial edition](http
 
 ## Usage reporting
 
-The program sends usage information over HTTP to `report.zlmediakit.com` 5 minutes after it starts, and once an hour after that. It is used to count running instances.
+The program sends usage information over HTTP to `report.zlmediakit.com` 5 minutes after it starts, and once an hour after that. It is used to count running instances. It contains system, build and version information, the program name, and the entire `[protocol]` section of the configuration file (including the path where recordings are saved). It does not include stream names, playback URLs, secrets or viewer information. Build with `-DDISABLE_REPORT=ON` to turn it off. For a description of each field, see [usage reporting](https://docs.zlmediakit.com/more/usage_report).
 
-- **Sent:** operating system, CPU architecture, compiler, C++ standard version and build type, software version (with git commit, branch name and build time), program name, start time, features enabled at build time, a random string, and the entire `[protocol]` section of the configuration file, which includes the path where recordings are saved. The server can also see the source IP address.
-- **Not sent:** stream names, playback URLs, secrets and viewer information.
-- **To turn it off:** build with `-DDISABLE_REPORT=ON`.
+## Questions, contributing and contact
 
-## How to ask questions
-
-1. First read the [documentation](https://docs.zlmediakit.com/) and the [FAQ](https://docs.zlmediakit.com/guide/faq), and search the existing issues if necessary.
-2. If the problem is still not solved, open an [issue](https://github.com/ZLMediaKit/ZLMediaKit/issues/new/choose). For questions about usage, you can also talk with other users in [Discussions](https://github.com/ZLMediaKit/ZLMediaKit/discussions).
-3. If you need faster and more attentive technical support, you can join the paid [Knowledge Planet](https://github.com/ZLMediaKit/ZLMediaKit/issues/2364), a Chinese community.
-
-Please [report security vulnerabilities privately](https://github.com/ZLMediaKit/ZLMediaKit/security/advisories/new), not in public. If you want to contribute code, see [contributing](https://docs.zlmediakit.com/contributing).
-
-## Contact
-
-- Email: <1213642868@qq.com> (questions about this project or about streaming media belong in issues; we do not answer them by email)
-- Follow the WeChat Official Account to get the latest news:
-
-  <img width="200" alt="WeChat Official Account QR code" src="https://user-images.githubusercontent.com/11495632/232451702-4c50bc72-84d8-4c94-af2b-57290088ba7a.png">
-
-- You can also choose to join the paid Knowledge Planet, a Chinese community, to ask questions, get materials and join the WeChat technical group:
-
-  <img width="300" alt="Knowledge Planet QR code" src="https://user-images.githubusercontent.com/11495632/231946329-aa8517b0-3cf5-49cf-8c75-a93ed58cb9d2.png">
+- **Questions:** first read the [documentation](https://docs.zlmediakit.com/) and the [FAQ](https://docs.zlmediakit.com/guide/faq), and search the existing issues if necessary. If the problem is still not solved, open an [issue](https://github.com/ZLMediaKit/ZLMediaKit/issues/new/choose). For questions about usage, you can also talk with other users in [Discussions](https://github.com/ZLMediaKit/ZLMediaKit/discussions).
+- **Security vulnerabilities:** please [report them privately](https://github.com/ZLMediaKit/ZLMediaKit/security/advisories/new), not in public.
+- **Contributing code:** see [contributing](https://docs.zlmediakit.com/contributing).
+- **Contact:** if you need faster and more attentive technical support, you can choose to join [Knowledge Planet (a paid Chinese community)](https://github.com/ZLMediaKit/ZLMediaKit/issues/2364). For the email address and the QR codes of the WeChat official account and Knowledge Planet, see [contact us](https://docs.zlmediakit.com/more/contact).
 
 ## License
 
