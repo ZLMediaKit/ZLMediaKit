@@ -72,6 +72,14 @@ public:
         std::lock_guard<std::recursive_mutex> lck(_mtx);
     }
 
+    // 轨道重置前调用：输出缓存的帧，并恢复到初始状态，定时器不变
+    // Called before the tracks are reset: output the cached frames and restore the initial state, the timer is kept
+    void reset() {
+        std::lock_guard<std::recursive_mutex> lck(_mtx);
+        flushCache(0);
+        _last_dts.clear();
+    }
+
     bool inputFrame(const Frame::Ptr &frame) override {
         std::lock_guard<std::recursive_mutex> lck(_mtx);
         if (_last_dts.empty()) {
@@ -87,9 +95,13 @@ public:
             WarnL << "Dts decrease: " << last_dts << "->" << frame->dts()
                   << ", flush paced sender cache: " << _cache.size();
             flushCache(frame->dts());
+            // 输出时可能重置，之前的引用会失效，因此重新获取
+            // It may be reset during the output, and the previous reference is invalid then, so get it again
+            _last_dts[frame->getIndex()] = frame->dts();
+        } else {
+            last_dts = frame->dts();
         }
         _cache.emplace(frame->dts(), Frame::getCacheAbleFrame(frame));
-        last_dts = frame->dts();
         if (_cache.size() > kMaxCacheSize) {
             WarnL << "Force flush paced sender cache: size=" << _cache.size();
             flushCache(frame->dts());
@@ -144,11 +156,8 @@ private:
         _virtual_pos += (uint64_t)(wall_ms * speed);
 
         // Consume frames whose dts ≤ virtual position
-        while (!_cache.empty()) {
-            auto front = _cache.begin();
-            if (front->first > _virtual_pos) break;
-            _cb(front->second);
-            _cache.erase(front);
+        while (!_cache.empty() && _cache.begin()->first <= _virtual_pos) {
+            outputFront();
         }
 
         // Safety flush when buffer grows too deep
@@ -158,11 +167,22 @@ private:
         }
     }
 
+    void outputFront() {
+        // 先移除再输出：输出时可能重置，之前的迭代器会失效；输出抛异常时也只丢弃这一帧，不影响其他缓存的帧、正在输入的帧以及轨道的重置
+        // Remove it before the output. It may be reset during the output, and the previous iterator is invalid then. If the output throws an exception,
+        // only this frame is dropped, the other cached frames, the frame that is being input and resetting the tracks are not affected
+        auto frame = std::move(_cache.begin()->second);
+        _cache.erase(_cache.begin());
+        try {
+            _cb(frame);
+        } catch (std::exception &ex) {
+            WarnL << "Output cached frame failed: " << ex.what();
+        }
+    }
+
     void flushCache(uint64_t dts) {
         while (!_cache.empty()) {
-            auto front = _cache.begin();
-            _cb(front->second);
-            _cache.erase(front);
+            outputFront();
         }
         setCurrentStamp(dts);
     }
@@ -754,10 +774,6 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
             return poller;
         }
         EventPoller::Ptr old;
-        // 询问期间平滑发送可能已重建，旧的在解锁后才释放，因为释放它缓存的帧时可能执行用户回调
-        // The paced sender may have been created again while the listener was asked. The old one is released after unlocking, because a user callback may
-        // be executed when its cached frames are released
-        std::shared_ptr<FramePacedSender> current_sender;
         {
             std::lock_guard<std::mutex> lck(_mtx_listener);
             if (_closed || _listener.owner_before(listener) || listener.owner_before(_listener)) {
@@ -768,12 +784,14 @@ EventPoller::Ptr MultiMediaSourceMuxer::getOwnerPoller(MediaSource &sender) {
             }
             old = _poller;
             _poller = poller;
-            current_sender = _paced_sender;
+            // 询问期间可能刚创建
+            // It may have just been created while the listener was asked
+            paced_sender = _paced_sender;
         }
-        if (current_sender) {
+        if (paced_sender) {
             // 多个线程可能先后变更归属线程，因此重置时再读取一次，而不是使用本次的结果
             // The owner thread may be changed by several threads one after the other, so read it again when resetting, instead of using this result
-            current_sender->resetTimer();
+            paced_sender->resetTimer();
         }
         WarnL << "OwnerPoller changed " << old->getThreadName() << " -> " << poller->getThreadName() << " : " << _tuple.shortUrl();
         return poller;
@@ -993,7 +1011,7 @@ bool MultiMediaSourceMuxer::onTrackReady(const Track::Ptr &track) {
 void MultiMediaSourceMuxer::onAllTrackReady() {
     CHECK(!_create_in_poller || getOwnerPoller(MediaSource::NullMediaSource())->isCurrentThread());
 
-    if (_option.paced_sender_ms) {
+    if (_option.paced_sender_ms && !_paced_sender) {
         std::weak_ptr<MultiMediaSourceMuxer> weak_self = shared_from_this();
         auto get_poller = [weak_self]() {
             auto strong_self = weak_self.lock();
@@ -1004,10 +1022,10 @@ void MultiMediaSourceMuxer::onAllTrackReady() {
                 strong_self->onTrackFrame_l(frame);
             }
         });
-        // 其他线程可能正在变更归属线程；旧的在解锁后才释放
-        // Another thread may be changing the owner thread; the old one is released after unlocking
+        // 其他线程可能正在变更归属线程。轨道重新就绪时不再创建，因此其他线程不会持有旧的
+        // Another thread may be changing the owner thread. It is not created again when the tracks become ready again, so no other thread holds an old one
         std::lock_guard<std::mutex> lck(_mtx_listener);
-        _paced_sender.swap(paced_sender);
+        _paced_sender = std::move(paced_sender);
     }
 
     // 监听者不变，不要重新设置，否则可能覆盖其他线程刚设置的
@@ -1095,6 +1113,11 @@ void MultiMediaSourceMuxer::createGopCacheIfNeed() {
 }
 
 void MultiMediaSourceMuxer::resetTracks() {
+    if (_paced_sender) {
+        // 缓存的帧属于之前的轨道，必须在重置封装器之前输出
+        // The cached frames belong to the previous tracks, so they must be output before the muxers are reset
+        _paced_sender->reset();
+    }
     MediaSink::resetTracks();
 
     if (_rtmp) {
