@@ -1172,12 +1172,11 @@ void installWebApi() {
     // Batch actively close the stream, including closing the pull stream and push stream
     // 测试url http://127.0.0.1/index/api/close_streams?schema=rtsp&vhost=__defaultVhost__&app=live&stream=obs&force=1  [AUTO-TRANSLATED:786933db]
     // Test url http://127.0.0.1/index/api/close_streams?schema=rtsp&vhost=__defaultVhost__&app=live&stream=obs&force=1
-    api_regist("/index/api/close_streams",[](API_ARGS_MAP){
+    api_regist("/index/api/close_streams",[](API_ARGS_MAP_ASYNC){
         CHECK_SECRET();
         // 筛选命中个数  [AUTO-TRANSLATED:6db1e8c7]
         // Filter hit count
         int count_hit = 0;
-        int count_closed = 0;
         string skip_reason;
         list<pair<MediaSource::Ptr, EventPoller::Ptr>> media_list;
         MediaSource::for_each_media([&](const MediaSource::Ptr &media) {
@@ -1194,12 +1193,7 @@ void installWebApi() {
             }
         }, allArgs["schema"], allArgs["vhost"], allArgs["app"], allArgs["stream"]);
 
-        bool force = allArgs["force"].as<bool>();
-        for (auto &pr : media_list) {
-            auto &media = pr.first;
-            pr.second->async([media, force]() { media->close(force); });
-            ++count_closed;
-        }
+        int count_closed = media_list.size();
         if (count_closed < count_hit) {
             // 每个请求只打印一行，避免同时关流时刷屏
             // Only one line for each request, to avoid flooding the log when streams are closed by several requests at the same time
@@ -1207,6 +1201,16 @@ void installWebApi() {
         }
         val["count_hit"] = count_hit;
         val["count_closed"] = count_closed;
+
+        // 与close_stream一样，关闭后才回复；否则收到回复后立即重推(例如on_publish钩子先关流再放行)，可能因旧流还在而被拒绝
+        // Reply after they are closed, like close_stream. Otherwise, publishing again right after the reply, e.g. when the on_publish hook closes
+        // the previous stream before it allows the publisher, may be refused because the old stream still exists
+        auto complete_token = std::make_shared<onceToken>(nullptr, [val, headerOut, invoker]() { invoker(200, headerOut, val.toStyledString()); });
+        bool force = allArgs["force"].as<bool>();
+        for (auto &pr : media_list) {
+            auto &media = pr.first;
+            pr.second->async([media, force, complete_token]() { media->close(force); });
+        }
     });
 
     // 获取所有Session列表信息  [AUTO-TRANSLATED:e785052d]
