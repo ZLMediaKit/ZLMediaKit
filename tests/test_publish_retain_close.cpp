@@ -838,7 +838,7 @@ struct CloseWhenQueried : public MediaSourceEventInterceptor {
             _ok = src->close(true);
             return muxer;
         }
-        return shared_ptr<MultiMediaSourceMuxer>(muxer.get(), [this, muxer, src](MultiMediaSourceMuxer *) {
+        auto token = make_shared<onceToken>(nullptr, [this, muxer, src]() {
             if (_time == CloseTime::kClearLater) {
                 auto resume = make_shared<semaphore>();
                 s_poller->async([resume]() { resume->wait(); });
@@ -851,6 +851,10 @@ struct CloseWhenQueried : public MediaSourceEventInterceptor {
             // Wait for the closing to be finished in the thread of the previous publisher
             s_poller->sync([]() {});
         });
+        // 不能直接用裸指针创建，否则在gcc 4.8等旧版本上会改写复用器的弱引用，之后shared_from_this会抛异常
+        // It must not be created from the raw pointer, which replaces the weak reference of the muxer with old versions like gcc 4.8, so
+        // shared_from_this throws an exception after that
+        return shared_ptr<MultiMediaSourceMuxer>(token, muxer.get());
     }
     CloseTime _time = CloseTime::kBeforeListening;
     mutable atomic<int> _count { 0 };
