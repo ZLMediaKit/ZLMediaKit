@@ -13,7 +13,7 @@ On Windows, use `cmake --build . --config Debug` and `ctest -C Debug --output-on
 
 The WebRTC tests are skipped without an error if CMake does not find libsrtp. Check its output.
 
-For every change to parsing, callbacks or object lifetime, also look for memory errors. Commit first, or the copy below does not contain your change (read [pull-request.md](pull-request.md) before you commit). Then run this from the source root:
+CI runs all tests a second time with AddressSanitizer. For every change to parsing, callbacks or object lifetime, do the same before you open a pull request. Commit first, or the copy below does not contain your change (read [pull-request.md](pull-request.md) before you commit). Then run this from the source root:
 
 ```bash
 git worktree add --detach ../ZLMediaKit-asan && cd ../ZLMediaKit-asan
@@ -35,6 +35,8 @@ git worktree remove --force ../ZLMediaKit-asan
 - Every bug fix and every new branch needs a test.
 - Run the test on the code without your change. It must fail there.
 - Create `tests/test_<name>.cpp` and run `cmake ..` again. Return 0 from `main` on success and another value on failure.
+- Call `Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());` first in `main`. Without a writer, log lines from several threads can crash the test or show up as leaks. Do not do it in a static object, which crashes at exit.
+- If only another thread uses OpenSSL, call `SSL_Initor::Instance();` in `main` first. Otherwise a leak is reported.
 - Add the name to `GATING_TESTS` in `tests/CMakeLists.txt`, or CI does not run it.
 - If the test needs WebRTC or SRT, also add it to the matching filter in the same file.
 - No internet access, command line arguments or external files.
