@@ -168,6 +168,10 @@ int main() {
     pthread_sigmask(SIG_BLOCK, &term, &old);
     process.run("/bin/sh -c 'exec sleep 60'", "");
     pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    // 从这里开始才有其他线程写日志；不提前设置，以免在此之前启动子进程时已有多个线程
+    // Other threads write logs only from here on. It is not set earlier, so that there is a single thread when the child processes above are
+    // started
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     Ticker ticker;
     process.kill(10 * 1000);
     expect(ticker.elapsedTime() < 5000, "it returns at once if the process is not killed by force");
