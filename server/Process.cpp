@@ -19,11 +19,15 @@
 #include <windows.h>
 #endif
 
+#include <atomic>
+#include <cerrno>
 #include <csignal>
+#include <cstring>
 #include <stdexcept>
 #include "Process.h"
 #include "Util/File.h"
 #include "Util/util.h"
+#include "Util/TimeTicker.h"
 #include "Util/logger.h"
 #include "Util/uv_errno.h"
 #include "Poller/EventPoller.h"
@@ -128,14 +132,28 @@ void Process::run(const string &cmd, string log_file) {
         // Redirect child process logs to /dev/null if no log file is specified.
         log_file = "NUL";
     } else {
-        log_file = StrPrinter << log_file << "." << getCurrentMillisecond();
+        // 同一毫秒内可能启动多个进程，所以再加上序号，否则它们会互相覆盖同一文件中的日志
+        // Several processes may be started in the same millisecond, so also add an index. Otherwise they overwrite the logs of each other
+        // in the same file
+        static std::atomic<unsigned> s_index(0);
+        log_file = StrPrinter << log_file << "." << getCurrentMillisecond() << "." << ++s_index;
     }
 
     // 重定向shell日志至文件  [AUTO-TRANSLATED:3480502b]
     // Redirect shell logs to file.
     auto fp = File::create_file(log_file, "ab");
     if (!fp) {
-        fprintf(stderr, "open log file %s failed:%d(%s)\r\n", log_file.data(), get_uv_error(), get_uv_errmsg());
+        // 打开文件失败的原因在errno中，get_uv_errmsg在windows下取的是GetLastError，可能是之前残留的错误
+        // The reason why a file can not be opened is in errno. get_uv_errmsg uses GetLastError on Windows, which may be an older error
+        int open_err = errno;
+        fprintf(stderr, "open log file %s failed:%d(%s)\r\n", log_file.data(), open_err, strerror(open_err));
+        // 不记录日志，但仍然启动子进程
+        // Do not write a log, but still start the child process
+        fp = File::create_file("NUL", "ab");
+        if (!fp) {
+            open_err = errno;
+            throw std::runtime_error(StrPrinter << "open log file failed, cmd: " << cmd << ",err:" << strerror(open_err));
+        }
     } else {
         auto log_fd = (HANDLE)(_get_osfhandle(_fileno(fp)));
         // dup to stdout and stderr.
@@ -148,16 +166,29 @@ void Process::run(const string &cmd, string log_file) {
     }
 
     LPTSTR lpDir = const_cast<char *>(cmd.data());
-    if (CreateProcess(NULL, lpDir, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-        // 下面两行关闭句柄，解除本进程和新进程的关系，不然有可能 不小心调用TerminateProcess函数关掉子进程  [AUTO-TRANSLATED:d50fada2]
-        // The following two lines close the handle and break the relationship between the current process and the new process. Otherwise, the TerminateProcess function may accidentally close the child process.
-        CloseHandle(pi.hThread);
+    // 写完日志开头后才让子进程运行，否则它的输出可能在日志开头之前
+    // The child process does not run until the header of the log is written, otherwise its output may be before the header
+    if (CreateProcess(NULL, lpDir, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
         _pid = pi.dwProcessId;
         _handle = pi.hProcess;
         fprintf(fp, "\r\n\r\n#### pid=%d,cmd=%s #####\r\n\r\n", _pid, cmd.data());
         InfoL << "start child process " << _pid << ", log file:" << log_file;
+        fflush(fp);
+        if (ResumeThread(pi.hThread) == (DWORD)-1) {
+            // 不能让它一直挂起，所以结束它，与异常退出的进程一样处理
+            // It must not stay suspended, so terminate it. Then it is handled like a process that exits with an error
+            WarnL << "resume child process fail: " << get_uv_errmsg();
+            TerminateProcess(pi.hProcess, 1);
+        }
+        // 线程句柄不再使用；进程句柄用于等待和结束子进程，在kill中关闭
+        // The handle of the thread is not used any more. The one of the process is used to wait for it and to terminate it, and is closed in kill
+        CloseHandle(pi.hThread);
     } else {
-        WarnL << "start child process fail: " << get_uv_errmsg();
+        // 与其他系统一样抛异常，调用者才能立即得知启动失败及其原因
+        // Throw as on the other systems, so that the caller knows at once that it is not started and why
+        string err = StrPrinter << "start child process failed, cmd: " << cmd << ",err:" << get_uv_errmsg();
+        fclose(fp);
+        throw std::runtime_error(err);
     }
     fclose(fp);
 #else
@@ -192,6 +223,7 @@ void Process::run(const string &cmd, string log_file) {
     }
     InfoL << "start child process " << _pid << ", log file:" << log_file;
 #endif // _WIN32
+    _log_file = log_file;
 }
 
 /**
@@ -243,7 +275,12 @@ static bool s_wait(pid_t pid, void *handle, int *exit_code_ptr, bool block) {
     return false;
 #else
     int status = 0;
-    pid_t p = waitpid(pid, &status, block ? 0 : WNOHANG);
+    pid_t p;
+    do {
+        // 被信号打断时重试，此时不代表子进程已经退出
+        // Try again if it is interrupted by a signal, which does not mean that the child process has exited
+        p = waitpid(pid, &status, block ? 0 : WNOHANG);
+    } while (p < 0 && errno == EINTR);
     // 被信号杀死时不能当作正常退出，与shell一致返回128+信号值
     // It is not a normal exit if the process is killed by a signal, return 128 + signal number as shell does
     int exit_code = WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
@@ -318,6 +355,17 @@ static void s_kill(pid_t pid, void *handle, int max_delay, bool force) {
         signalCtrl(pid, CTRL_C_EVENT);
     }
 #else
+    if (force && max_delay > 0) {
+        // 先通知它正常退出，以便它通知拉流的服务器释放会话等，超时后再强制关闭
+        // Ask it to exit normally first, so that it can tell the server it pulls from to release the session, and force close it
+        // after the timeout
+        ::kill(pid, SIGTERM);
+        for (Ticker ticker; ticker.elapsedTime() < (uint64_t)max_delay; usleep(5 * 1000)) {
+            if (!s_wait(pid, handle, nullptr, false)) {
+                return;
+            }
+        }
+    }
     if (::kill(pid, force ? SIGKILL : SIGTERM) == -1) {
         // 进程可能已经退出了  [AUTO-TRANSLATED:682a8b61]
         // The process may have already exited.
@@ -351,9 +399,8 @@ static void s_kill(pid_t pid, void *handle, int max_delay, bool force) {
 }
 
 void Process::kill(int max_delay, bool force) {
-    if (_pid <= 0) {
-        return;
-    }
+    // 子进程不存在或已被回收时，s_kill不做任何事，但下面的资源仍需释放
+    // s_kill does nothing if there is no child process or it is already reaped, but the resources below still have to be released
     s_kill(_pid, _handle, max_delay, force);
     _pid = -1;
 #ifdef _WIN32
@@ -376,9 +423,19 @@ Process::~Process() {
 Process::Process() {}
 
 bool Process::wait(bool block) {
-    return s_wait(_pid, _handle, &_exit_code, block);
+    if (s_wait(_pid, _handle, &_exit_code, block)) {
+        return true;
+    }
+    // 子进程已被回收，其pid可能被系统分配给其他进程，不能再使用
+    // The child process is reaped, its pid may be reused by another process, so it must not be used any more
+    _pid = -1;
+    return false;
 }
 
 int Process::exit_code() {
     return _exit_code;
+}
+
+const string &Process::log_file() const {
+    return _log_file;
 }

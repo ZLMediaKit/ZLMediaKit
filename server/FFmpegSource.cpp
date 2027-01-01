@@ -449,6 +449,26 @@ static bool makeSnapAsync(const string &play_url, const string &save_path, float
 
 #endif
 
+// 获取本次截图的FFmpeg日志，失败时返回给api调用者
+// Get the FFmpeg log of this snapshot, which is returned to the caller of the api if it fails
+static string loadSnapLog(const string &log_file) {
+    auto fp = fopen(log_file.data(), "rb");
+    if (!fp) {
+        return "";
+    }
+    // 日志大小没有上限，失败的原因通常在末尾，所以只读取末尾的64KB；文件小于64KB时fseek失败，从头开始读取
+    // The size of the log is not limited, and the reason of the failure is usually at the end, so only read the last 64KB. fseek fails if
+    // the file is smaller, then it is read from the beginning
+    string log(64 * 1024, '\0');
+    fseek(fp, -(long)log.size(), SEEK_END);
+    log.resize(fread(&log[0], 1, log.size(), fp));
+    fclose(fp);
+    // 日志以追加方式写入，pid重复时文件中还有以前其他进程的日志，不能返回
+    // The log is written in append mode. If the pid is reused, the file also has the logs of other processes before, which must not be returned
+    auto pos = log.rfind("\r\n#### pid=");
+    return pos == string::npos ? log : log.substr(pos);
+}
+
 void FFmpegSnap::makeSnap(bool async, const string &play_url, const string &save_path, float timeout_sec, const onSnap &cb) {
 #if defined(ENABLE_FFMPEG)
     if (async) {
@@ -475,29 +495,38 @@ void FFmpegSnap::makeSnap(bool async, const string &play_url, const string &save
 
         std::shared_ptr<Process> process = std::make_shared<Process>();
         auto log_file = ffmpeg_log.empty() ? ffmpeg_log : File::absolutePath("", ffmpeg_log);
-        process->run(cmd, log_file);
+        try {
+            process->run(cmd, log_file);
+        } catch (std::exception &ex) {
+            // 启动子进程失败时也必须执行回调，否则api调用者得不到回复
+            // The callback must also be called if the child process can not be started, otherwise the caller of the api never gets a response
+            WarnL << ex.what();
+            cb(false, ex.what());
+            return;
+        }
 
-        // 定时器延时应该减去后台任务启动的延时  [AUTO-TRANSLATED:7d224687]
-        // The timer delay should be reduced by the delay of the background task startup
-        auto delayTask = EventPollerPool::Instance().getPoller()->doDelayTask(
-            (uint64_t)(timeout_sec * 1000 - elapsed_ms), [process, cb, log_file, save_path]() {
-                if (process->wait(false)) {
-                    // FFmpeg进程还在运行，超时就关闭它  [AUTO-TRANSLATED:bd907d0c]
-                    // The FFmpeg process is still running, close it if it times out
-                    process->kill(2000);
-                }
-                return 0;
-            });
-
+        string err;
         // 等待FFmpeg进程退出  [AUTO-TRANSLATED:0a179187]
         // Wait for the FFmpeg process to exit
-        process->wait(true);
-        // FFmpeg进程退出了可以取消定时器了  [AUTO-TRANSLATED:c8a4b513]
-        // The FFmpeg process has exited, the timer can be canceled
-        delayTask->cancel();
+        // 只能在本线程操作process，如果子进程被其他线程回收，可能获取不到退出代码，其pid也可能已经属于其他进程
+        // Only use process in this thread. If the child process is reaped by another thread, the exit code may not be available,
+        // and its pid may already belong to another process
+        while (process->wait(false)) {
+            // 超时时间包含后台任务启动的延时
+            // The delay of the background task startup is included in the timeout
+            if (ticker.elapsedTime() >= timeout_sec * 1000) {
+                // FFmpeg进程还在运行，超时就关闭它，等它退出后才能执行回调，否则它可能还在写截图文件
+                // The FFmpeg process is still running, close it if it times out. The callback must be called after it exits, otherwise it
+                // may still write the picture
+                process->kill(2000, true);
+                err = "make snap timeout\r\n";
+                break;
+            }
+            usleep(5 * 1000);
+        }
         // 执行回调函数  [AUTO-TRANSLATED:7309a900]
         // Execute the callback function
         bool success = process->exit_code() == 0 && File::fileSize(save_path);
-        cb(success, (!success && !log_file.empty()) ? File::loadFile(log_file) : "");
+        cb(success, success ? "" : err + loadSnapLog(process->log_file()));
     });
 }
