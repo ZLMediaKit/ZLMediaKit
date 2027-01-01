@@ -148,7 +148,11 @@ For more addresses, see the [playback URL rules](https://docs.zlmediakit.com/gui
 
 ## Download and install
 
-- **Docker:** the images are built and pushed automatically by GitHub Actions and stay up to date with the code on the master branch. x86_64 and ARM64 are supported. If you need a web management interface, replace `zlmediakit:master` in the command above with `zlmediakit:master_py`, which has the [PyMKUI](https://github.com/ZLMediaKit/pymkui) admin system enabled. You can also build the image yourself: `bash build_docker_images.sh -t build -m Release`.
+- **Docker:** the images are built and pushed automatically by GitHub Actions and stay up to date with the code on the master branch. x86_64 and ARM64 are supported. Published tags:
+  - `master` (and the matching branch/version tags): full image with FFmpeg CLI and debugging tools (`vim`, `curl`, `wget`, `gdb`).
+  - `master-slim` (tag suffix `-slim`): minimal runtime image without FFmpeg CLI or debugging tools; FFmpeg-dependent APIs such as `addFFmpegSource` are unavailable.
+  - `master_py` (tag suffix `_py`): has the [PyMKUI](https://github.com/ZLMediaKit/pymkui) admin system enabled.
+  You can also build the image yourself: `bash build_docker_images.sh -t build -m Release`.
 - **Binaries:** GitHub Actions builds, packages and uploads them automatically. Download the latest SDK libraries and executables from [issue #483](https://github.com/ZLMediaKit/ZLMediaKit/issues/483).
 - **vcpkg:** see [install with vcpkg](https://docs.zlmediakit.com/guide/install/install_zlmediakit_using_vcpkg).
 - **Build from source:** **Before you build, be sure to read the [installation guide](https://docs.zlmediakit.com/tutorial) carefully and follow it.**

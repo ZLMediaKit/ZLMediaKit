@@ -1,5 +1,10 @@
 name: Docker
 
+# 发布的镜像标签（docker.io/zlmediakit/zlmediakit，由 metadata-action 生成）：
+# - <tag>：runtime-full，完整版，含 ffmpeg CLI 与 vim/curl/wget/gdb
+# - <tag>-slim：runtime-slim，精简版，仅运行依赖，无 ffmpeg CLI 与调试工具
+# PyMKUI 变体由 docker_py.yml 以 <tag>_py 发布
+
 on:
   push:
     branches:
@@ -62,6 +67,15 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
+      # 精简版镜像（无 ffmpeg CLI）的标签：在原标签后追加 -slim
+      - name: Extract slim Docker metadata
+        id: meta-slim
+        uses: docker/metadata-action@98669ae865ea3cffbcbaa878cf57c20bbf1c6c38
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            suffix=-slim
+
       # Build and push Docker image with Buildx (don't push on PR)
       # https://github.com/docker/build-push-action
       - name: Build and push Docker image
@@ -74,6 +88,24 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: MODEL=Release
+          target: runtime-full
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64,linux/arm64
+
+      # 精简版镜像复用上面构建阶段的缓存，只重新组装 runtime-slim
+      - name: Build and push slim Docker image
+        if: github.event_name != 'pull_request' && github.ref != 'refs/heads/feature/test'
+        id: build-and-push-slim
+        uses: docker/build-push-action@ac9327eae2b366085ac7f6a2d02df8aa8ead720a
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta-slim.outputs.tags }}
+          labels: ${{ steps.meta-slim.outputs.labels }}
+          build-args: MODEL=Release
+          target: runtime-slim
+          cache-from: type=gha
           platforms: linux/amd64,linux/arm64
 
       # Sign the resulting Docker image digest except on PRs.

@@ -108,7 +108,11 @@ ZLMediaKit 是通用的流媒体服务器和开发框架，可以用于直播、
 
 ## 下载和安装
 
-- **Docker：** 镜像由 GitHub Actions 自动编译推送，跟 master 分支的代码保持最新，支持 x86_64 和 ARM64。需要 Web 管理界面的话，把上面命令里的 `zlmediakit:master` 换成 `zlmediakit:master_py`，它开启了 [PyMKUI](https://github.com/ZLMediaKit/pymkui) 后台管理系统。也可以自己编译镜像：`bash build_docker_images.sh -t build -m Release`。
+- **Docker：** 镜像由 GitHub Actions 自动编译推送，跟 master 分支的代码保持最新，支持 x86_64 和 ARM64。发布标签：
+  - `master`（以及对应的分支/版本标签）：完整版，含 FFmpeg CLI 与调试工具（`vim`、`curl`、`wget`、`gdb`）。
+  - `master-slim`（标签后缀 `-slim`）：精简版运行镜像，不含 FFmpeg CLI 与调试工具，`addFFmpegSource` 等依赖 FFmpeg CLI 的接口不可用。
+  - `master_py`（标签后缀 `_py`）：开启了 [PyMKUI](https://github.com/ZLMediaKit/pymkui) 后台管理系统。
+  也可以自己编译镜像：`bash build_docker_images.sh -t build -m Release`。
 - **编译好的程序：** GitHub Actions 会自动编译、打包和上传，请在 [issue #483](https://github.com/ZLMediaKit/ZLMediaKit/issues/483) 下载最新的 SDK 库文件和可执行文件。
 - **vcpkg：** 见[用 vcpkg 安装](https://docs.zlmediakit.com/zh/guide/install/install_zlmediakit_using_vcpkg)。
 - **自己编译：** **编译前务必仔细参考[安装教程](https://docs.zlmediakit.com/zh/tutorial)操作。**
