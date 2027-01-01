@@ -165,8 +165,18 @@ private:
 
 std::shared_ptr<MediaSinkInterface> MultiMediaSourceMuxer::makeRecorder(Recorder::type type) {
     auto recorder = Recorder::createRecorder(type, getMediaTuple(), _option);
+    // 流注册后track可能还未全部就绪，此时只添加已就绪的track，其余的与一开始就创建的录制器一样，由onTrackReady和onAllTrackReady处理，
+    // 否则会缺少后就绪的track，或多出一直没有数据的track
+    // The tracks may not be all ready after the stream is registered, so only add the ready ones here, the rest is done by onTrackReady and
+    // onAllTrackReady, the same as a recorder created at the beginning; otherwise the tracks that are ready later are missing, or there are extra
+    // tracks that never have data
     for (auto &track : getTracks()) {
-        recorder->addTrack(track);
+        if (_ready_tracks.count(track->getIndex())) {
+            recorder->addTrack(track);
+        }
+    }
+    if (!_track_completed) {
+        return recorder;
     }
     recorder->addTrackCompleted();
     if (_ring) {
@@ -427,6 +437,11 @@ std::string MultiMediaSourceMuxer::startRecord(const std::string &file_path, int
 #if !defined(ENABLE_MP4)
     throw std::invalid_argument("mp4相关功能未打开，请开启ENABLE_MP4宏后编译再测试");
 #else
+    if (!_track_completed) {
+        // 重连或提前创建gop缓存后，track可能还未全部就绪
+        // The tracks may not be all ready after a reconnection, or if the gop cache is created in advance
+        throw std::runtime_error("tracks are not ready, start record event video failed");
+    }
     if (!_ring) {
         throw std::runtime_error("frame gop cache disabled, start record event video failed");
     }
@@ -589,7 +604,6 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
     auto ring = _ring;
     auto ssrc = args.ssrc;
     auto ssrc_multi_send = args.ssrc_multi_send;
-    auto tracks = getTracks(false);
     auto poller = getOwnerPoller(MediaSource::NullMediaSource());
     auto rtp_sender = std::make_shared<RtpSender>(poller);
     // es只能发送一个音频，其他方式发送全部音频
@@ -610,20 +624,31 @@ void MultiMediaSourceMuxer::startSendRtp(const MediaSourceEvent::SendRtpArgs &ar
         }
     });
 
-    rtp_sender->startSend(*this, args, [ssrc,ssrc_multi_send, weak_self, rtp_sender, cb, tracks, ring, poller, first_audio_index](uint16_t local_port, const SockException &ex) mutable {
+    rtp_sender->startSend(*this, args, [ssrc,ssrc_multi_send, weak_self, rtp_sender, cb, ring, poller, first_audio_index](uint16_t local_port, const SockException &ex) mutable {
         cb(local_port, ex);
         auto strong_self = weak_self.lock();
         if (!strong_self || ex) {
             return;
         }
 
-        for (auto &track : tracks) {
-            rtp_sender->addTrack(track);
-        }
-        rtp_sender->addTrackCompleted();
-
         auto reader = ring->attach(poller);
-        reader->setReadCB([rtp_sender, first_audio_index](const Frame::Ptr &frame) {
+        bool track_added = false;
+        reader->setReadCB([weak_self, rtp_sender, first_audio_index, track_added](const Frame::Ptr &frame) mutable {
+            if (!track_added) {
+                // 流注册后track可能还未全部就绪，因此收到首帧后再获取
+                // The tracks may not be all ready after the stream is registered, so get them after the first frame is received
+                auto strong_self = weak_self.lock();
+                if (!strong_self || !strong_self->isAllTrackReady()) {
+                    // 所有track就绪后才输出帧，因此这是重连前缓存的帧，忽略之
+                    // The frames are only output after all the tracks are ready, so this one is cached before the reconnection, ignore it
+                    return;
+                }
+                for (auto &track : strong_self->getTracks(false)) {
+                    rtp_sender->addTrack(track);
+                }
+                rtp_sender->addTrackCompleted();
+                track_added = true;
+            }
             if (first_audio_index && frame->getTrackType() == TrackAudio && frame->getIndex() != *first_audio_index) {
                 return;
             }
@@ -733,6 +758,7 @@ bool MultiMediaSourceMuxer::onTrackReady(const Track::Ptr &track) {
     if (_mp4) {
         ret = _mp4->addTrack(track) ? true : ret;
     }
+    _ready_tracks.emplace(track->getIndex());
     if (_delegate) {
         _delegate->addTrack(track);
     }
@@ -774,6 +800,9 @@ void MultiMediaSourceMuxer::onAllTrackReady() {
     if (_hls_fmp4) {
         _hls_fmp4->addTrackCompleted();
     }
+    // 之后的回调中可能开始录制，由makeRecorder完成
+    // The recording may be started in the callbacks below, and it is completed by makeRecorder
+    _track_completed = true;
 
     auto listener = _track_listener.lock();
     if (listener) {
@@ -835,6 +864,8 @@ void MultiMediaSourceMuxer::createGopCacheIfNeed() {
 
 void MultiMediaSourceMuxer::resetTracks() {
     MediaSink::resetTracks();
+    _ready_tracks.clear();
+    _track_completed = false;
 
     if (_rtmp) {
         _rtmp->resetTracks();
