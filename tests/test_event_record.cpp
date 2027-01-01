@@ -146,6 +146,7 @@ void testRecord(const string &save_path, bool have_reader, int forward_ms, int f
 #endif // ENABLE_MP4
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
 #ifdef ENABLE_MP4
     auto path = exeDir() + "test_event_record_files/";
     int ret = 0;
