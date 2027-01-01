@@ -13,6 +13,7 @@
 #include "srt/SrtTransport.hpp"
 #include "Common/config.h"
 #include "Common/Parser.h"
+#include "Util/uv_errno.h"
 #include <algorithm>
 #include <random>
 
@@ -65,7 +66,6 @@ void SrtUrl::parse(const string &strUrl) {
 SrtCaller::SrtCaller(const toolkit::EventPoller::Ptr &poller) {
     _poller = poller ? std::move(poller) : EventPollerPool::Instance().getPoller();
     _start_timestamp = SteadyClock::now();
-    _socket_id       = generateSocketId();
 
     /* _init_seq_number = generateInitSeq(); */
     _init_seq_number = 0;
@@ -86,10 +86,41 @@ void SrtCaller::onConnect() {
     //DebugL;
 
     _socket = Socket::createSocket(_poller, false);
-    // 随机端口不能开启端口复用，否则系统可能分配其他socket正在使用的端口，导致互相收走对方的数据
-    // Port reuse must be disabled for a random port, otherwise the system may allocate a port used by another socket, and they
-    // would receive the data of each other
-    _socket->bindUdpSock(0, _url._addr.ss_family == AF_INET ? "0.0.0.0" : "::", false);
+    try {
+        // 取随机数可能需要临时打开系统的随机设备文件，文件描述符耗尽时会抛异常。所以不能在构造函数中执行，否则失败时无法回调；
+        // 并且要在绑定端口(打开socket)之前执行，这样只剩一个文件描述符时仍然可以成功
+        // Getting random numbers may have to open the random device of the system for a moment, and throws if the file descriptors
+        // are used up. So it is not done in the constructor, where the failure can not be reported, and it is done before binding
+        // the port, which opens the socket, so that it still succeeds with a single file descriptor left
+        _socket_id = generateSocketId();
+        auto passphrase = getPassphrase();
+        if (!passphrase.empty()) {
+            _crypto = std::make_shared<SRT::Crypto>(passphrase);
+        }
+
+        // 随机端口不能开启端口复用，否则系统可能分配其他socket正在使用的端口，导致互相收走对方的数据
+        // Port reuse must be disabled for a random port, otherwise the system may allocate a port used by another socket, and they
+        // would receive the data of each other
+        if (!_socket->bindUdpSock(0, _url._addr.ss_family == AF_INET ? "0.0.0.0" : "::", false)) {
+            throw std::runtime_error(StrPrinter << "open udp socket failed: " << get_uv_errmsg(true));
+        }
+    } catch (std::exception &e) {
+        // 端口或文件描述符耗尽时会失败，此时应立即回调，否则要等到握手超时
+        // It fails if the ports or the file descriptors are used up. Report it at once instead of waiting for the handshake timeout
+        SockException ex(Err_other, e.what());
+        // 本函数可能在play/publish中同步执行，而回调中可能释放播放器或推流器，所以要延后到play/publish返回之后；
+        // 使用握手定时器，teardown或者重新连接时会一并取消
+        // This function may be executed synchronously by play/publish, and the player or the pusher may be released in the callback, so
+        // delay it until play/publish returns. The handshake timer is used, which is cancelled on teardown or reconnecting
+        weak_ptr<SrtCaller> weak_self = shared_from_this();
+        _handleshake_timer = std::make_shared<Timer>(0.0f, [weak_self, ex]() {
+            if (auto strong_self = weak_self.lock()) {
+                strong_self->onResult(ex);
+            }
+            return false;
+        }, getPoller());
+        return;
+    }
     _socket->bindPeerAddr((struct sockaddr *)&_url._addr, 0, true);
 
     weak_ptr<SrtCaller> weak_self = shared_from_this();
@@ -265,10 +296,6 @@ void SrtCaller::doHandshake() {
         createTimerForCheckAlive();
     }
 
-    if (!getPassphrase().empty()) {
-        _crypto = std::make_shared<SRT::Crypto>(getPassphrase());
-    }
- 
     sendHandshakeInduction();
     return;
 }
@@ -1053,12 +1080,7 @@ std::string SrtCaller::generateStreamId() {
 
 uint32_t SrtCaller::generateSocketId() {
     // 生成一个 32 位的随机整数
-    std::random_device rd;
-    std::mt19937 mt(rd());
-    std::uniform_int_distribution<uint32_t> dist(0, UINT32_MAX);
-    uint32_t id = dist(mt);
-
-    return id;
+    return static_cast<uint32_t>(makeRandNum());
 }
 
 int32_t SrtCaller::generateInitSeq() {

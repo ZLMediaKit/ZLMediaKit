@@ -12,6 +12,7 @@
 #include <random>
 #include <algorithm>
 #include <mutex>
+#include <unordered_set>
 #include "json/json.h"
 #include "Util/onceToken.h"
 #include "Network/UdpClient.h"
@@ -469,7 +470,13 @@ SocketHelper::Ptr IceTransport::createSocket(CandidateTuple::TransportType type,
     if (type != CandidateTuple::TransportType::UDP) {
         throw std::invalid_argument("not support transport type: TCP");
     }
-    return createUdpSocket(peer_host, peer_port, local_ip, local_port);
+    auto socket = createUdpSocket(peer_host, peer_port, local_ip, local_port);
+    if (!socket->getSock()->alive()) {
+        // 端口或文件描述符耗尽时会失败，不能把端口为0的地址作为候选地址
+        // It fails if the ports or the file descriptors are used up. An address with port 0 must not be used as a candidate
+        throw std::runtime_error("open udp socket failed: " + local_ip);
+    }
+    return socket;
 }
 
 SocketHelper::Ptr IceTransport::createUdpSocket(const std::string &peer_host, uint16_t peer_port, const std::string &local_ip, uint16_t local_port) {
@@ -525,8 +532,18 @@ public:
             return nullptr;
         }
 
+        // 端口归还时放在队列末尾，取的时候从最早归还的四分之一中随机取一个。
+        // 不能从全部端口中随机取：UdpServer关闭会话后的3秒内会丢弃来自同一地址的数据，刚归还的端口马上再使用时，经它转发的数据会被丢弃。
+        // 也不能总是取最早归还的：绑定失败的端口马上归还，正常的端口要用完才归还，被占用的端口会逐渐聚集在一起
+        // A port is returned to the end of the queue, and a random one of the quarter which was returned first is taken.
+        // It must not be a random one of all the ports: UdpServer drops the data from the address of a session for 3 seconds after it is
+        // closed, so the data relayed by a port which was just returned would be dropped if the port were used again at once.
+        // It must not always be the first one either: a port is returned at once if binding it fails, but only after the allocation ends if
+        // it succeeds, so the ports in use by other sockets would gather in the queue
+        std::swap(_port_pool.front(), _port_pool[_rng() % ((_port_pool.size() + 3) / 4)]);
         auto pos = _port_pool.front();
         _port_pool.pop_front();
+        _used_ports.emplace(pos);
         InfoL << "got port from pool:" << pos;
 
         weak_ptr<PortManager> weak_self = this->shared_from_this();
@@ -538,6 +555,7 @@ public:
             }
 
             lock_guard<recursive_mutex> lck(strong_self->_pool_mtx);
+            strong_self->_used_ports.erase(pos);
             if (pos >= strong_self->_min_port && pos < strong_self->_max_port) {
                 InfoL << "return port:" << pos << " to pool";
                 // 回收端口号
@@ -581,70 +599,29 @@ private:
 
         InfoL << "setPortRange from [" << _min_port << "-" << _max_port << "] to [" << min_port << "-" << max_port << "]";
 
-        // 修改：直接使用端口值，不再除以2
-        uint16_t start_pos = min_port;
-        uint16_t end_pos = max_port;
-        std::mt19937 rng(std::random_device {}());
+        // RFC 8656建议中继端口随机分配，所以种子使用系统的随机数；linux取随机数需要打开文件，文件描述符耗尽时会抛异常，
+        // 此时改用当前时间，否则分配中继端口时不会回复客户端
+        // RFC 8656 recommends assigning the relay ports at random, so the seed is a random number of the system. A file has to be
+        // opened to get it on linux, which throws if the file descriptors are used up. The current time is used in this case,
+        // otherwise the client allocating a relay port would get no response
+        uint32_t seed;
+        try {
+            seed = static_cast<uint32_t>(makeRandNum());
+        } catch (std::exception &ex) {
+            WarnL << ex.what();
+            seed = static_cast<uint32_t>(getCurrentMicrosecond(true));
+        }
+        _rng.seed(seed);
 
-        //新指定的端口范围和原端口范围不交集,直接清除并重新增加
-        if (max_port <= _min_port || min_port >= _max_port) {
-            _port_pool.clear();
-        } else {
- 
-            //存在交集，先把交集范围内还未被分配的端口保留
-            deque<uint16_t> port_pool;
-            for (; !_port_pool.empty(); _port_pool.pop_front()) {
-                auto pos = _port_pool.front();
-
-                if (pos >= start_pos && pos < end_pos) {
-                    port_pool.emplace_back(pos);
-                }
-            }
-            _port_pool.swap(port_pool);
-
-            if (_min_port <= min_port && _max_port < max_port) {
-                // <_min_port|--------|********************|_max_port>
-                //           <min_port|********************|++++++++|max_port|
-
-                start_pos = _max_port + 1;
-                end_pos = max_port;
-
-            } else if (_max_port >= max_port && _min_port > min_port) {
-                // <min_port|++++++++|********************|max_port>
-                //         <_min_port|********************|--------|_max_port|
-
-                start_pos = min_port;
-                end_pos = _min_port;
-            } else if (min_port < _min_port && max_port > _max_port) {
-                // <min_port|++++++++|********************|++++++++|max_port|
-                //         <_min_port|********************|_max_port|
-
-                start_pos = min_port;
-                end_pos = _min_port;
-
-                auto it = _port_pool.begin();
-                while (start_pos < end_pos) {
-                    // 随机端口排序，防止重启后导致分配的端口重复
-                    _port_pool.insert(it, start_pos++);
-                    it = _port_pool.begin() + (rng() % (1 + _port_pool.size()));
-                }
-
-                start_pos = _max_port + 1;
-                end_pos = max_port;
-
-            } else {
-                //           <min_port|********************|max_port|
-                // <_min_port|--------|********************|--------|_max_port|
-                end_pos = start_pos;
+        // 仍被占用的端口不能放入，归还时才放入
+        // The ports still in use must not be put into the pool until they are returned
+        _port_pool.clear();
+        for (auto pos = min_port; pos < max_port; ++pos) {
+            if (!_used_ports.count(pos)) {
+                _port_pool.emplace_back(pos);
             }
         }
-
-        auto it = _port_pool.begin();
-        while (start_pos < end_pos) {
-            // 随机端口排序，防止重启后导致分配的端口重复
-            _port_pool.insert(it, start_pos++);
-            it = _port_pool.begin() + (rng() % (1 + _port_pool.size()));
-        }
+        std::shuffle(_port_pool.begin(), _port_pool.end(), _rng);
 
         InfoL << "now idle port num: " << _port_pool.size();
 
@@ -658,6 +635,8 @@ private:
     uint16_t _max_port = 0;
     recursive_mutex _pool_mtx;
     deque<uint16_t> _port_pool;
+    std::unordered_set<uint16_t> _used_ports;
+    std::mt19937 _rng;
 };
 
 static std::mutex s_relayed_session_mutex;
@@ -1042,12 +1021,6 @@ SocketHelper::Ptr IceServer::allocateRelayed(const Pair::Ptr& pair) {
         return relayed_it->second.second->_socket;
     }
 
-    auto port = PortManager<0>::Instance().getSinglePort();
-    if (!port) {
-        WarnL << "No available TURN relay port";
-        return nullptr;
-    }
-
     std::string local_ip;
 
     GET_CONFIG_FUNC(std::vector<std::string>, interfaces, Rtc::kInterfaces, [](string str) {
@@ -1093,7 +1066,26 @@ SocketHelper::Ptr IceServer::allocateRelayed(const Pair::Ptr& pair) {
         }
     }
 
-    auto socket = createRelayedUdpSocket(pair->get_peer_ip(), pair->get_peer_port(), local_ip, *port);
+    // 端口池中的端口可能已被其他socket占用(例如系统分配的随机端口)，需更换端口重试；端口归还后放在队列末尾，重试时不会又取到同一个
+    // A port of the pool may be in use by another socket, such as a random port allocated by the system, so try another one. A port is
+    // returned to the end of the queue, so it is not taken again by the next tries
+    std::shared_ptr<uint16_t> port;
+    SocketHelper::Ptr socket;
+    for (int try_count = 0; try_count < 3 && !socket; ++try_count) {
+        port = PortManager<0>::Instance().getSinglePort();
+        if (!port) {
+            break;
+        }
+        socket = createRelayedUdpSocket(pair->get_peer_ip(), pair->get_peer_port(), local_ip, *port);
+        if (!socket->getSock()->alive()) {
+            socket = nullptr;
+        }
+    }
+    if (!socket) {
+        WarnL << "No available TURN relay port, local ip: " << local_ip;
+        return nullptr;
+    }
+
     auto relayed_pair = std::make_shared<Pair>(socket);
     weak_ptr<IceServer> weak_self = static_pointer_cast<IceServer>(shared_from_this());
     _relayed_pairs.emplace(peer_addr, std::make_pair(std::move(port), relayed_pair));

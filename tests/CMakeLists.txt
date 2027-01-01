@@ -79,6 +79,7 @@ set(GATING_TESTS
   test_stun_attribute_bounds
   test_ice_agent_response
   test_webrtc_regression
+  test_turn_allocation
   test_webrtc_username_bounds)
 
 foreach(TEST_SRC ${TEST_SRC_LIST})
