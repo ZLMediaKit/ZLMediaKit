@@ -94,6 +94,12 @@ public:
      */
     void setOnClose(std::function<void(const toolkit::SockException &ex)> on_close);
 
+    /**
+     * 获取所属线程，不随源流的归属线程变更
+     * Get the thread it belongs to, which does not change with the owning thread of the source
+     */
+    const toolkit::EventPoller::Ptr &getPoller() const { return _poller; }
+
     size_t getSendSpeed() const;
     size_t getRecvSpeed() const;
     size_t getRecvTotalBytes() const;

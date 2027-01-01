@@ -29,8 +29,21 @@ RtpSender::RtpSender(EventPoller::Ptr poller) {
 }
 
 RtpSender::~RtpSender() {
+    if (_args.con_type != MediaSourceEvent::SendRtpArgs::kVoiceTalk) {
+        // 其他方式切换线程发送时需要强引用，析构时已不能发送；文件读完时的最后一帧由MultiMediaSourceMuxer::flush()发送
+        // The other modes need a strong reference to switch the thread for sending, which is not possible in the destructor any more; the last frame of
+        // a file is sent by MultiMediaSourceMuxer::flush()
+        return;
+    }
     try {
-        flush();
+        auto raw = dynamic_pointer_cast<RtpCacheRaw>(_interface);
+        if (raw) {
+            // 可能已用相同ssrc发送其他流，不发送打包器缓存的最后一帧
+            // Another stream may already be sent with the same ssrc, so the last frame cached by the packer is not sent
+            raw->RtpCache::flush();
+        } else {
+            flush();
+        }
     } catch (std::exception &ex) {
         WarnL << "Exception occurred: " << ex.what();
     }

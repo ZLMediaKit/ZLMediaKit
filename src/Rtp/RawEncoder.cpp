@@ -68,6 +68,12 @@ bool RawEncoderImp::inputFrame(const Frame::Ptr &frame) {
     return true;
 }
 
+void RawEncoderImp::flush() {
+    if (_rtp_encoder) {
+        _rtp_encoder->flush();
+    }
+}
+
 RtpCodec::Ptr RawEncoderImp::createRtpEncoder(const Track::Ptr &track) {
     GET_CONFIG(uint32_t, audio_mtu, Rtp::kAudioMtuSize);
     GET_CONFIG(uint32_t, video_mtu, Rtp::kVideoMtuSize);

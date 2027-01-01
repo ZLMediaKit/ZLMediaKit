@@ -190,13 +190,30 @@ bool MP4Reader::readSample() {
     }
 
     GET_CONFIG(bool, file_repeat, Record::kFileRepeat);
-    if (eof && (file_repeat || _file_repeat)) {
+    auto repeat = file_repeat || _file_repeat;
+    if (eof && repeat) {
         // 需要从头开始看  [AUTO-TRANSLATED:5b563a35]
         // Need to start from the beginning
         seekTo(0);
         return true;
     }
 
+    // 预读一帧，以便在输出最后一帧时就知道文件已读完；否则下次才知道，那时可能已用相同ssrc发送其他流。不支持的数据没有返回帧，需继续读取
+    // Read one frame ahead, so that the end of the file is known when the last frame is output; otherwise it is only known the next time, and another
+    // stream may already be sent with the same ssrc by then. No frame is returned for unsupported data, so go on reading
+    bool last = eof;
+    while (!last && _probe_frames.empty()) {
+        auto frame = readFrame(last);
+        if (frame) {
+            _probe_frames.emplace_back(Frame::getCacheAbleFrame(frame));
+        }
+    }
+    if (last && !repeat && _muxer) {
+        // 发送rtp转发尚未收到与缓存的数据，发送完才关闭源流；本对象之后可能立即销毁
+        // Send the data that the rtp senders have not received yet or cached, the source is only closed after it is sent; this object may be destroyed right
+        // after that
+        _muxer->flush();
+    }
     return !eof;
 }
 
@@ -230,6 +247,9 @@ void MP4Reader::startReadMP4(uint64_t sample_ms, bool ref_self, bool file_repeat
         _muxer->setMediaListener(strong_self);
     }
 
+    // 定时器在其他线程读取，因此先设置
+    // It is read by the timer in another thread, so set it first
+    _file_repeat = file_repeat;
     auto timer_sec = (sample_ms ? sample_ms : sampleMS) / 1000.0f;
 
     // 启动定时器  [AUTO-TRANSLATED:0b93ed77]
@@ -237,14 +257,7 @@ void MP4Reader::startReadMP4(uint64_t sample_ms, bool ref_self, bool file_repeat
     if (ref_self) {
         _timer = std::make_shared<Timer>(timer_sec, [strong_self]() {
             lock_guard<recursive_mutex> lck(strong_self->_mtx);
-            if (strong_self->readSample()) {
-                return true;
-            }
-            // 最后读取的帧还在异步分发，等其完成后再销毁，防止通过rtp发送时丢失文件末尾的数据
-            // The last frames read are still being dispatched asynchronously, destroy it after that, to avoid losing the data at the end of the
-            // file when sending by rtp
-            strong_self->_poller->async([strong_self]() {}, false);
-            return false;
+            return strong_self->readSample();
         }, _poller);
     } else {
         weak_ptr<MP4Reader> weak_self = strong_self;
@@ -257,8 +270,6 @@ void MP4Reader::startReadMP4(uint64_t sample_ms, bool ref_self, bool file_repeat
             return strong_self->readSample();
         }, _poller);
     }
-
-    _file_repeat = file_repeat;
 }
 
 const MultiMP4Demuxer::Ptr &MP4Reader::getDemuxer() const {

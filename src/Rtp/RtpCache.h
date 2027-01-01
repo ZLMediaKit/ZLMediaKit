@@ -24,6 +24,10 @@ public:
     using onFlushed = std::function<void(std::shared_ptr<toolkit::List<toolkit::Buffer::Ptr> >)>;
     RtpCache(onFlushed cb);
 
+    // 只输出合并写缓存，不包括打包器缓存的最后一帧
+    // Only output the merge cache, without the last frame cached by the packer
+    using PacketCache<toolkit::Buffer>::flush;
+
 protected:
     /**
      * 输入rtp(目的是为了合并写)

@@ -197,6 +197,13 @@ public:
 
     void addProbe(uint32_t probe_ms, const std::function<void(const std::list<FrameInfo> &info_list)> &cb);
 
+    /**
+     * 发送rtp发送者尚未收到与缓存的数据，须在归属线程执行，发送完之前本对象不会销毁；只在文件读完时调用，源流以其他方式结束时，可能已用相同ssrc发送其他流
+     * Send the data that the rtp senders have not received yet or cached, it must be called in the owning thread, and this object is not destroyed before it
+     * is sent. It is only called when a file is read to the end; when the source ends in another way, another stream may already be sent with the same ssrc
+     */
+    void flush() override;
+
 protected:
     /////////////////////////////////MediaSink override/////////////////////////////////
 
