@@ -119,6 +119,9 @@ int main() {
             testBusyPort(is_udp, 1);
         }
         testAvailableAtOnce();
+        // 退出前等待事件线程执行完剩余的任务，否则它们可能访问已销毁的全局对象
+        // Wait for the event threads to finish the remaining tasks before the exit, otherwise they may access global objects that are destroyed
+        waitSocketsClosed();
     } catch (const std::exception &ex) {
         cerr << "test_rtp_server_random_port failed: " << ex.what() << endl;
         return 1;
