@@ -1,0 +1,13 @@
+# 版本控制与本地图谱/工具产物
+.git
+.gitmodules_github
+.engram
+.agents
+
+# 本地构建产物与预编译二进制（构建阶段在镜像内重新生成）
+build
+release
+
+# 编辑器与系统杂项
+.DS_Store
+*.swp
