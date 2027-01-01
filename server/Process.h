@@ -36,9 +36,6 @@ private:
     int _exit_code = -1;
     pid_t _pid = -1;
     void *_handle = nullptr;
-#if (defined(__linux) || defined(__linux__))
-    void *_process_stack = nullptr;
-#endif
 };
 
 

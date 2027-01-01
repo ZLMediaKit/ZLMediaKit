@@ -56,6 +56,7 @@ set(GATING_TESTS
   test_media_source_tracks
   test_mp4_vod_path_limit
   test_muxer_duplicate_track
+  test_process_run
   test_rtcp_xr_bounds
   test_player_proxy_multi_track
   test_process_exit_code
