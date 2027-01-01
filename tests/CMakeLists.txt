@@ -71,6 +71,7 @@ set(GATING_TESTS
   test_rtsp_play_track
   test_session_media_info
   test_rtp_server_c_api
+  test_rtsp_play_range
   test_srt_caller_port
   test_srt_crypto_bounds
   test_srt_packet_bounds

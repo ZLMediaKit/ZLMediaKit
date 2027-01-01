@@ -294,6 +294,9 @@ private:
     };
 
     RtpTrackInfo _rtp_info[2];
+    // 点播源是否支持seek
+    // Whether the vod source can be seeked
+    bool _seekable = false;
     std::function<bool(const RtspMediaSource::RingDataType &pack, bool is_key)> _on_send_rtp;
 };
 

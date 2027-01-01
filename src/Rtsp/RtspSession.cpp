@@ -480,6 +480,9 @@ void RtspSession::onAuthSuccess() {
             return;
         }
         // 找到了相应的rtsp流
+        // 还没有回复的PLAY使用的是之前的track，不再处理
+        // PLAY which is not replied yet uses the previous tracks, do not handle it any more
+        strong_self->_on_send_rtp = nullptr;
         SdpParser parser(rtsp_src->getSdp());
         strong_self->_sdp_track = parser.getAvailableTrack();
         strong_self->_duration = parser.getTrack(TrackTitle)->_duration;
@@ -888,6 +891,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
             if (play_src->seekTo((uint32_t)iStartTime)) {
                 InfoP(this) << "rtsp seekTo(ms):" << iStartTime;
                 use_gop = false;
+                _seekable = true;
             }
         }
     }
@@ -912,6 +916,9 @@ void RtspSession::handleReq_Play(const Parser &parser) {
     }
     size_t rtp_cout = 0;
     std::vector<RtspMediaSource::RingDataType> send_rtp_cache;
+    // 各track在本次PLAY之后的第一个rtp的信息
+    // The info of the first rtp packet of each track after this PLAY
+    std::vector<RtpTrackInfo> new_info(_sdp_track.size());
     _on_send_rtp = [=](const RtspMediaSource::RingDataType &pack, bool is_key) mutable {
         if (!use_gop) {
             // seek后关闭gop缓存，需要等待下一个关键帧才能开始发送seek后的数据
@@ -923,22 +930,51 @@ void RtspSession::handleReq_Play(const Parser &parser) {
 
         rtp_cout += pack->size();
         send_rtp_cache.emplace_back(pack);
+        // 已收到的媒体时长，据此决定还要等待没有rtp的track多久，该track在此位置可能没有数据
+        // The duration of the received media, it decides how long to wait for a track still without rtp packets, which may have no data at this
+        // position
+        int64_t received_ms = 0;
         pack->for_each([&](const RtpPacket::Ptr &rtp) mutable {
-            if (inited_tracks.count(rtp->type)) {
-                auto &rtp_info = _rtp_info[getTrackIndexByTrackType(rtp->type)];
+            auto &rtp_info = new_info[getTrackIndexByTrackType(rtp->type)];
+            if (!rtp_info) {
                 rtp_info.ssrc = rtp->getSSRC();
                 rtp_info.seq = rtp->getSeq();
                 rtp_info.time_stamp = rtp->getStamp();
                 rtp_info.time_stamp_ms = rtp->getStampMS(false);
                 inited_tracks.erase(rtp->type);
             }
+            received_ms = (int32_t)(rtp->getStamp() - rtp_info.time_stamp) * (int64_t)1000 / rtp->sample_rate;
         });
-        if (!inited_tracks.empty() && rtp_cout < 512) {
+        // 点播时单个关键帧就可能超过512个rtp，而其他track的rtp在其后，所以先收到500毫秒的媒体；
+        // mp4文件按存储位置读取，各track一般相差不超过1秒，所以能seek的源收到2秒后不再等待
+        // A single key frame of a vod may have more than 512 rtp packets, and the packets of the other track are after it, so receive 500 ms of
+        // media first; a mp4 file is read in the order of storage, and its tracks are usually not more than 1 second apart, so do not wait any more
+        // after receiving 2 seconds if the source can be seeked
+        size_t max_count = _duration > 0.1 && received_ms < 500 ? 8192 : 512;
+        bool no_data = pack->empty() || (_seekable && received_ms >= 2000);
+        if (!inited_tracks.empty() && rtp_cout < max_count && !no_data) {
             // 限制rtp缓存个数，防止内存溢出
             return true;
         }
         if (!inited_tracks.empty()) {
             WarnL << "get rtp track info failed: " << getTrackString(*inited_tracks.begin());
+        }
+
+        auto start_ms = UINT64_MAX;
+        for (size_t i = 0; i < new_info.size(); ++i) {
+            if (new_info[i]) {
+                _rtp_info[i] = new_info[i];
+                start_ms = (std::min)(start_ms, new_info[i].time_stamp_ms);
+            }
+        }
+        for (size_t i = 0; _seekable && start_ms != UINT64_MAX && i < new_info.size(); ++i) {
+            if (!new_info[i]) {
+                // 没有rtp的track，其信息还是本次PLAY之前的；能seek的源，时间戳就是文件中的位置，所以使用起始位置
+                // The info of a track without rtp packets is older than this PLAY; the timestamp is the position in the file if the source can
+                // be seeked, so use the start position
+                _rtp_info[i].time_stamp = (uint32_t)(start_ms * _sdp_track[i]->_samplerate / 1000);
+                _rtp_info[i].time_stamp_ms = start_ms;
+            }
         }
 
         _StrPrinter rtp_info;
@@ -958,10 +994,18 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         if (_duration > 0.1) {
             // vlc在播放rtsp点播时，range设置异常(还是直播样式)，我们返回正确的时长
             auto time_stamp_ms = UINT64_MAX;
-            for (auto &info : _rtp_info) {
-                if (info && info.time_stamp_ms < time_stamp_ms) {
+            for (size_t i = 0; i < _sdp_track.size(); ++i) {
+                // 只使用已SETUP且位置已知的track
+                // Only use the tracks which are set up and whose position is known
+                auto &info = _rtp_info[i];
+                if (_sdp_track[i]->_inited && info && info.time_stamp_ms < time_stamp_ms) {
                     time_stamp_ms = info.time_stamp_ms;
                 }
+            }
+            if (time_stamp_ms == UINT64_MAX) {
+                // 都未知，与RTP-Info中的rtptime一致
+                // None of them is known, be consistent with rtptime in RTP-Info
+                time_stamp_ms = 0;
             }
             // 点播
             res_header.emplace("Range", StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << time_stamp_ms / 1000.0f << '-' << _duration);
@@ -993,6 +1037,12 @@ void RtspSession::handleReq_Play(const Parser &parser) {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
                 return;
+            }
+            if (strong_self->_on_send_rtp && strong_self->_duration > 0.1) {
+                // 点播已经结束，不会再有rtp，用空的rtp列表表示不再等待，先回复PLAY
+                // The vod is ended and there are no more rtp packets, an empty list means not to wait any more, reply to PLAY first
+                strong_self->_on_send_rtp(std::make_shared<toolkit::List<RtpPacket::Ptr> >(), true);
+                strong_self->_on_send_rtp = nullptr;
             }
             strong_self->shutdown(SockException(Err_shutdown, "rtsp ring buffer detached"));
         });
