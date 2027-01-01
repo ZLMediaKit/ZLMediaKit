@@ -60,6 +60,7 @@ static void testRead(size_t total, size_t read_size) {
 }
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     try {
         testRead(0, 1024);
         testRead(1, 1024);

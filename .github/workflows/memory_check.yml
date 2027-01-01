@@ -1,0 +1,42 @@
+name: Memory_Check
+
+on: [push, pull_request]
+
+jobs:
+  asan:
+
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@v4.4.0
+      with:
+        persist-credentials: false
+
+    - name: 下载submodule源码
+      run: mv -f .gitmodules_github .gitmodules && git submodule sync && git submodule update --init
+
+    - name: 下载 SRTP
+      uses: actions/checkout@v4.4.0
+      with:
+        repository: cisco/libsrtp
+        fetch-depth: 1
+        ref: v2.7.0
+        path: 3rdpart/libsrtp
+        persist-credentials: false
+
+    - name: 编译 SRTP
+      working-directory: 3rdpart/libsrtp
+      run: ./configure --enable-openssl && make -j $(nproc) && sudo make install
+
+    # MediaServer and the C API are built by the other workflows; only the tests run here.
+    # The WebRTC tests are skipped without an error if SRTP is missing, so it is required
+    - name: 编译测试程序
+      run: |
+        cmake -B build -DCMAKE_BUILD_TYPE=Debug -DENABLE_ASAN=ON -DENABLE_SERVER=OFF -DENABLE_API=OFF \
+          -DCMAKE_REQUIRE_FIND_PACKAGE_SRTP=ON
+        cmake --build build -j $(nproc)
+
+    - name: 运行测试
+      run: ctest --test-dir build --output-on-failure

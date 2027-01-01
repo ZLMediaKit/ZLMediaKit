@@ -1,0 +1,62 @@
+name: Bug 反馈 / Bug report
+description: ZLMediaKit 本身的问题 / Something in ZLMediaKit does not work as it should
+title: "[BUG] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        使用问题请到 [Discussions](https://github.com/ZLMediaKit/ZLMediaKit/discussions)。安全漏洞请[私下报告](https://github.com/ZLMediaKit/ZLMediaKit/security/advisories/new)，不要在这里公开。
+
+        For questions about usage, go to [Discussions](https://github.com/ZLMediaKit/ZLMediaKit/discussions). [Report security problems privately](https://github.com/ZLMediaKit/ZLMediaKit/security/advisories/new), not here.
+  - type: textarea
+    id: problem
+    attributes:
+      label: 现象 / What happened
+      description: 用了什么功能，看到什么，本来应该怎样 / What you used, what you saw, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      description: 写出推流或拉流的命令、API 请求和播放地址，去掉密码 / Include the push or pull command, API requests and play URLs, without passwords
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Version
+      description: 运行 `./MediaServer -v`，填 git hash 那一行；或在源码目录运行 `git rev-parse HEAD` / Run `./MediaServer -v` and copy the git hash, or run `git rev-parse HEAD` in the source folder
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境 / Environment
+      description: 操作系统、CPU 架构，是否用 Docker / Operating system, CPU architecture, and whether you use Docker
+      placeholder: Ubuntu 24.04, x86_64, Docker
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / Logs
+      description: 从启动到出现问题的日志，去掉密码。太长时，只贴出错前后的部分，完整日志存成文件，上传到最后一栏。如果崩溃了，附上调用栈 / The log from startup until the problem, without passwords. If it is too long, paste the part around the error and attach the full log to the last field. For a crash, add the backtrace
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: 改过的配置 / Changed settings
+      description: 只贴改过的部分，去掉 secret 和密码 / Only what you changed, without the secret and passwords
+      render: ini
+  - type: textarea
+    id: more
+    attributes:
+      label: 截图、日志文件和其他信息 / Screenshots, log files and anything else
