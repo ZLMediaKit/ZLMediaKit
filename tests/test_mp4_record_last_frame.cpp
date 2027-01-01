@@ -141,15 +141,17 @@ void testRecorder(const string &path, Stop stop, const string &name) {
 
 // 事件录制，之前已输入10帧
 // Event recording, 10 frames are input before it
-void testEvent(const string &path, int back_ms, int forward_ms, int last) {
+void testEvent(const string &save_path, int back_ms, int forward_ms, int last) {
     struct Listener : public MediaSourceEvent {
         EventPoller::Ptr getOwnerPoller(MediaSource &) override { return poller; }
         EventPoller::Ptr poller = EventPollerPool::Instance().getPoller();
     };
     auto listener = std::make_shared<Listener>();
     MultiMediaSourceMuxer::Ptr muxer;
+    string path;
     listener->poller->sync([&]() {
         ProtocolOption option;
+        option.mp4_save_path = save_path;
         option.enable_rtsp = option.enable_rtmp = option.enable_ts = option.enable_fmp4 = false;
         option.enable_hls = option.enable_hls_fmp4 = option.enable_mp4 = false;
         option.add_mute_audio = false;
@@ -161,7 +163,7 @@ void testEvent(const string &path, int back_ms, int forward_ms, int last) {
         for (int i = 0; i < 10; ++i) {
             muxer->inputFrame(makeFrame(i));
         }
-        muxer->startRecord(path, back_ms, forward_ms);
+        path = muxer->startRecord("test.mp4", back_ms, forward_ms);
     });
     listener->poller->sync([&]() {
         for (int i = 10; i < 20; ++i) {
@@ -192,11 +194,11 @@ void testAll(const string &path, bool fmp4) {
     testRecorder(path, kReset, type + "reset tracks");
     testRecorder(path, kDestroy, type + "stop");
     testRecorder(path, kDestroyAfterConfig, type + "stop after sps and pps");
-    testEvent(path + "event_1.mp4", 10 * 1000, 0, 9);
-    testEvent(path + "event_2.mp4", 0, 1500, 15);
+    testEvent(path + "event_1", 10 * 1000, 0, 9);
+    testEvent(path + "event_2", 0, 1500, 15);
     // 只录制早于第6帧的画面
     // Only the pictures before the frame 6 are recorded
-    testEvent(path + "event_3.mp4", 10 * 1000, -300, 5);
+    testEvent(path + "event_3", 10 * 1000, -300, 5);
 }
 
 } // namespace
