@@ -78,7 +78,10 @@
 
 ## 下载和安装
 
-- **Docker：** `zlmediakit/zlmediakit:master` 跟随 master 分支更新。`zlmediakit/zlmediakit:master_py` 另外带有 Web 管理界面 [PyMKUI](https://github.com/ZLMediaKit/pymkui)。
+- **Docker：** CI 发布到 `zlmediakit/zlmediakit` 的标签如下：
+  - `master`（以及对应的分支/版本标签）：跟随 master 分支更新；完整版，含 FFmpeg CLI 与调试工具（`vim`、`curl`、`wget`、`gdb`）。
+  - `master-slim`（对应标签加 `-slim` 后缀）：精简版运行镜像，不含 FFmpeg CLI 与调试工具，`addFFmpegSource` 等依赖 FFmpeg CLI 的接口不可用。
+  - `master_py`（对应标签加 `_py` 后缀）：另外带有 Web 管理界面 [PyMKUI](https://github.com/ZLMediaKit/pymkui)。
 - **编译好的程序：** 在 [issue #483](https://github.com/ZLMediaKit/ZLMediaKit/issues/483) 下载服务器和 SDK。
 - **vcpkg：** 见[用 vcpkg 安装](https://docs.zlmediakit.com/zh/guide/install/install_zlmediakit_using_vcpkg)。
 - **自己编译：** 见[安装教程](https://docs.zlmediakit.com/zh/tutorial)。

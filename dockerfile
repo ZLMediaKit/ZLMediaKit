@@ -51,28 +51,21 @@ WORKDIR /opt/media/ZLMediaKit/build
 RUN cmake -DENABLE_PYTHON=true -DCMAKE_BUILD_TYPE=${MODEL} -DENABLE_WEBRTC=true -DENABLE_FFMPEG=true -DENABLE_TESTS=false -DENABLE_API=false .. && \
     make -j $(nproc)
 
-FROM ubuntu:24.04
+FROM ubuntu:24.04 AS runtime-base
 ARG MODEL=Release
 
 # ADD sources.list /etc/apt/sources.list
 
+# 运行期只保留实际依赖：TLS 库与嵌入式 Python 解释器
+# （python3 不包含共享库，libpython3.12t64 提供 libpython3.12.so.1.0）
 RUN apt-get update && \
          DEBIAN_FRONTEND="noninteractive" \
          apt-get install -y --no-install-recommends \
-         vim \
-         wget \
          ca-certificates \
          tzdata \
-         curl \
-         libssl-dev \
-         ffmpeg \
-         gcc \
-         g++ \
+         libssl3t64 \
          python3 \
-         python3-dev \
-         python3-venv \
-         python3-pip \
-         gdb && \
+         libpython3.12t64 && \
          apt-get autoremove -y && \
          apt-get clean -y && \
     rm -rf /var/lib/apt/lists/*
@@ -88,3 +81,20 @@ COPY --from=build /opt/media/ZLMediaKit/release/linux/${MODEL}/config.ini /opt/m
 COPY --from=build /opt/media/ZLMediaKit/www/ /opt/media/bin/www/
 ENV PATH=/opt/media/bin:$PATH
 CMD ["./MediaServer","-s", "default.pem", "-c", "../conf/config.ini", "-l","0"]
+
+# 精简版：不含 ffmpeg CLI，addFFmpegSource 等外部 ffmpeg 接口不可用
+FROM runtime-base AS runtime-slim
+
+# 完整版（默认 target）：保留 ffmpeg CLI 与常用调试工具，功能与旧镜像一致
+FROM runtime-base AS runtime-full
+RUN apt-get update && \
+         DEBIAN_FRONTEND="noninteractive" \
+         apt-get install -y --no-install-recommends \
+         ffmpeg \
+         vim \
+         curl \
+         wget \
+         gdb && \
+         apt-get autoremove -y && \
+         apt-get clean -y && \
+    rm -rf /var/lib/apt/lists/*

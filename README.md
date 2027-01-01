@@ -78,7 +78,10 @@ For more addresses, see the [playback URL rules](https://docs.zlmediakit.com/gui
 
 ## Download and install
 
-- **Docker:** `zlmediakit/zlmediakit:master` follows the master branch. `zlmediakit/zlmediakit:master_py` also includes the web management UI [PyMKUI](https://github.com/ZLMediaKit/pymkui).
+- **Docker:** CI publishes the following tags to `zlmediakit/zlmediakit`:
+  - `master` (and the matching branch/version tags): follows the master branch; full image with FFmpeg CLI and debugging tools (`vim`, `curl`, `wget`, `gdb`).
+  - `master-slim` (same tag with `-slim` suffix): minimal runtime image without FFmpeg CLI or debugging tools; FFmpeg-dependent APIs such as `addFFmpegSource` are unavailable.
+  - `master_py` (same tag with `_py` suffix): also includes the web management UI [PyMKUI](https://github.com/ZLMediaKit/pymkui).
 - **Prebuilt binaries:** download the server and SDK from [issue #483](https://github.com/ZLMediaKit/ZLMediaKit/issues/483).
 - **vcpkg:** see [installing with vcpkg](https://docs.zlmediakit.com/guide/install/install_zlmediakit_using_vcpkg).
 - **Build from source:** see the [installation guide](https://docs.zlmediakit.com/tutorial).
