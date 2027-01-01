@@ -396,6 +396,7 @@ int main() {
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, nullptr);
 #endif
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     try {
         runTests();
     } catch (std::exception &ex) {
