@@ -9,6 +9,7 @@ import argparse
 import configparser
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import socket
 import secrets
@@ -22,20 +23,26 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @contextmanager
 def reserve_ports():
-    # Hold both sockets at once so the kernel cannot allocate the same port twice.
-    with socket.socket() as rtmp, socket.socket() as http:
-        rtmp.bind(('127.0.0.1', 0))
-        http.bind(('127.0.0.1', 0))
-        yield rtmp.getsockname()[1], http.getsockname()[1]
+    # Hold all sockets at once so the kernel cannot allocate the same port twice.
+    with socket.socket() as rtmp, socket.socket() as http, socket.socket() as rtsp:
+        for sock in (rtmp, http, rtsp):
+            sock.bind(('127.0.0.1', 0))
+        yield rtmp.getsockname()[1], http.getsockname()[1], rtsp.getsockname()[1]
 
 
 def start_server(server, cfg, work, start):
+    # The environment of the caller must not affect the test: the secret has priority over the one in cfg, and only loopback is used.
+    os.environ.pop('ZLM_API_SECRET', None)
+    os.environ['no_proxy'] = '127.0.0.1'
     for attempt in range(3):
         # Allocate after fixture generation and release immediately before spawn.
         # MediaServer cannot inherit these sockets, so retry the unavoidable bind race.
-        with reserve_ports() as (rtmp_port, http_port):
+        with reserve_ports() as (rtmp_port, http_port, rtsp_port):
             cfg['rtmp']['port'] = str(rtmp_port)
             cfg['http']['port'] = str(http_port)
+            # RTSP is only used by some of the tests, 0 means that it is disabled.
+            if cfg['rtsp']['port'] != '0':
+                cfg['rtsp']['port'] = str(rtsp_port)
             config_path = work / 'config.ini'
             with config_path.open('w') as out:
                 cfg.write(out)
