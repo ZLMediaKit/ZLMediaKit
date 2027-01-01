@@ -419,8 +419,16 @@ public:
 
         // 确保udp和tcp模式都能打开  [AUTO-TRANSLATED:dcb46232]
         // Ensure both udp and tcp modes are open
-        auto new_pair = std::make_pair(Socket::createSocket(), Socket::createSocket());
-        makeSockPair_l(sock_pair, new_pair, local_ip, re_use_port, !is_udp);
+        // 不能用Socket对象试探：它在其poller线程中才关闭fd，而调用者可能在其他线程，并在返回后立即监听该端口
+        // Do not try with Socket objects: the fd is closed later in its poller thread, while the caller may be in another thread and listen on the port
+        // right after the return
+        for (int port = 2 * *sock_pair; port <= 2 * *sock_pair + 1; ++port) {
+            auto fd = is_udp ? SockUtil::listen(port, local_ip.data()) : SockUtil::bindUdpSock(port, local_ip.data(), re_use_port);
+            if (fd == -1) {
+                throw runtime_error(StrPrinter << "open " << (is_udp ? "tcp" : "udp") << " port " << port << " failed");
+            }
+            SockNum(fd, is_udp ? SockNum::Sock_TCP_Server : SockNum::Sock_UDP);
+        }
     }
 
     void makeSockPair_l(const std::shared_ptr<uint16_t> &sock_pair, std::pair<Socket::Ptr, Socket::Ptr> &pair, const string &local_ip, bool re_use_port, bool is_udp) {
