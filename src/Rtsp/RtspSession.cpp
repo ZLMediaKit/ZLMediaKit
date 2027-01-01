@@ -8,6 +8,7 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <iomanip>
 #include "Common/config.h"
@@ -911,6 +912,15 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         InfoP(this) << "only play selected track: " << getTrackString(_target_play_track);
     }
     size_t rtp_cout = 0;
+    // 回复PLAY前可能收到其他请求，所以现在就确定CSeq；不能在回复时改写_cseq，其他请求可能还没有回复
+    // Other requests may be received before PLAY is replied, so set CSeq now; _cseq can not be changed when replying, because other requests
+    // may not be replied yet
+    res_header.emplace("CSeq", StrPrinter << _cseq);
+    // 同理，回复的是收到PLAY时的track和时长
+    // For the same reason, the tracks and the duration in the response are those at the time PLAY is received
+    auto sdp_track = _sdp_track;
+    auto play_tracks = inited_tracks;
+    auto duration = _duration;
     std::vector<RtspMediaSource::RingDataType> send_rtp_cache;
     _on_send_rtp = [=](const RtspMediaSource::RingDataType &pack, bool is_key) mutable {
         if (!use_gop) {
@@ -925,7 +935,8 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         send_rtp_cache.emplace_back(pack);
         pack->for_each([&](const RtpPacket::Ptr &rtp) mutable {
             if (inited_tracks.count(rtp->type)) {
-                auto &rtp_info = _rtp_info[getTrackIndexByTrackType(rtp->type)];
+                auto it = std::find_if(sdp_track.begin(), sdp_track.end(), [&](const SdpTrack::Ptr &track) { return track->_type == rtp->type; });
+                auto &rtp_info = _rtp_info[it - sdp_track.begin()];
                 rtp_info.ssrc = rtp->getSSRC();
                 rtp_info.seq = rtp->getSeq();
                 rtp_info.time_stamp = rtp->getStamp();
@@ -943,9 +954,9 @@ void RtspSession::handleReq_Play(const Parser &parser) {
 
         _StrPrinter rtp_info;
         int index = 0;
-        for (auto &track : _sdp_track) {
+        for (auto &track : sdp_track) {
             auto &rtp_track = _rtp_info[index++];
-            if (track->_inited) {
+            if (play_tracks.count(track->_type)) {
                 rtp_info << "url=" << track->getControlUrl(_content_base) << ";"
                          << "seq=" << rtp_track.seq << ";"
                          << "rtptime=" << rtp_track.time_stamp << ",";
@@ -955,7 +966,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
         rtp_info.pop_back();
         res_header.emplace("RTP-Info", rtp_info);
 
-        if (_duration > 0.1) {
+        if (duration > 0.1) {
             // vlc在播放rtsp点播时，range设置异常(还是直播样式)，我们返回正确的时长
             auto time_stamp_ms = UINT64_MAX;
             for (auto &info : _rtp_info) {
@@ -964,7 +975,7 @@ void RtspSession::handleReq_Play(const Parser &parser) {
                 }
             }
             // 点播
-            res_header.emplace("Range", StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << time_stamp_ms / 1000.0f << '-' << _duration);
+            res_header.emplace("Range", StrPrinter << "npt=" << setiosflags(ios::fixed) << setprecision(2) << time_stamp_ms / 1000.0f << '-' << duration);
         } else {
             // 直播
             res_header.emplace("Range", "npt=0.00-");
@@ -981,9 +992,12 @@ void RtspSession::handleReq_Play(const Parser &parser) {
 
     setSocketFlags();
 
-    if (!_play_reader && _rtp_type != Rtsp::RTP_MULTICAST) {
+    if (!_play_reader) {
         weak_ptr<RtspSession> weak_self = static_pointer_cast<RtspSession>(shared_from_this());
-        _play_reader = play_src->getRing()->attach(getPoller(), use_gop);
+        // 组播的rtp由RtpMultiCaster发送，此读取器只用于回复PLAY；播放器收不到gop缓存，所以等待下一个rtp
+        // The rtp packets of multicast are sent by RtpMultiCaster, and this reader is only used to reply to PLAY; the player does not
+        // receive the gop cache, so wait for the next rtp packet
+        _play_reader = play_src->getRing()->attach(getPoller(), use_gop && _rtp_type != Rtsp::RTP_MULTICAST);
         _play_reader->setGetInfoCB([weak_self]() {
             Any ret;
             ret.set(static_pointer_cast<Session>(weak_self.lock()));
@@ -1005,6 +1019,12 @@ void RtspSession::handleReq_Play(const Parser &parser) {
                 auto again = strong_self->_on_send_rtp(pack, is_key);
                 if (!again) {
                     strong_self->_on_send_rtp = nullptr;
+                    if (strong_self->_rtp_type == Rtsp::RTP_MULTICAST) {
+                        // 已回复PLAY，不再需要读取器；组播不使用gop缓存，所以不会在setReadCB2内部执行到此处，可以释放
+                        // PLAY is replied, so the reader is not needed any more; it can be released, because the gop cache is not used by
+                        // multicast and this is never executed inside setReadCB2
+                        strong_self->_play_reader = nullptr;
+                    }
                 }
                 return;
             }
