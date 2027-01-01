@@ -88,9 +88,13 @@ bool GB28181Process::inputRtp(bool, const char *data, size_t data_len) {
             if (pt < 96) {
                 auto codec = RtpPayload::getCodecId(pt);
                 if (codec != CodecInvalid && codec != CodecTS) {
-                    auto sample_rate = RtpPayload::getClockRate(pt);
+                    // RTP 时钟与音频采样率可能不同（如 PT 14 的 MPA，RTP 时钟固定 90000）。
+                    // The RTP clock and audio sample rate can differ (for example MPA PT 14
+                    // always uses a 90000 RTP clock).
+                    auto rtp_clock_rate = RtpPayload::getClockRate(pt);
+                    auto sample_rate = RtpPayload::getAudioSampleRate(pt);
                     auto channels = RtpPayload::getAudioChannel(pt);
-                    ref = std::make_shared<RtpReceiverImp>(sample_rate, [this](RtpPacket::Ptr rtp) { onRtpSorted(std::move(rtp)); });
+                    ref = std::make_shared<RtpReceiverImp>(rtp_clock_rate, [this](RtpPacket::Ptr rtp) { onRtpSorted(std::move(rtp)); });
                     auto track = Factory::getTrackByCodecId(codec, sample_rate, channels);
                     CHECK(track);
                     track->setIndex(pt);

@@ -43,14 +43,16 @@ public:
     bool inputRtp(const RtpPacket::Ptr &rtp, bool key_pos = false) override;
 
 private:
-    void obtainFrame();
-
-    void flushData();
-
-
-private:
-    uint64_t _last_dts = 0;
-    FrameImp::Ptr _frame;
+    uint16_t _last_seq = 0;
+    uint64_t _current_stamp = 0;
+    // 聚合流可以一直以非零 frag_offset 续包，此时不会命中 frag_offset == 0 的重置分支，
+    // _current_samples 会跨整个时长持续累加；必须使用 64 位，否则 48kHz 下约 25 小时就会回绕，
+    // 导致 DTS/PTS 倒退。 _current_samples keeps accumulating for aggregated streams whose
+    // frag_offset never resets; use 64 bits so the counter cannot wrap after ~25 hours at 48kHz.
+    uint64_t _current_samples = 0;
+    static_assert(sizeof(_current_samples) == sizeof(uint64_t), "MP3 RTP sample counter must stay 64-bit");
+    size_t _received_offset = 0;
+    toolkit::BufferLikeString _buffer;
 };
 
 }//namespace mediakit

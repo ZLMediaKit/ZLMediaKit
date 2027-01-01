@@ -75,7 +75,17 @@ RtpCodec::Ptr RawEncoderImp::createRtpEncoder(const Track::Ptr &track) {
     auto mtu = video_mtu;
     if (track->getTrackType() == TrackType::TrackAudio) {
         mtu = audio_mtu;
-        sample_rate = std::static_pointer_cast<AudioTrack>(track)->getAudioSampleRate();
+        auto codec = track->getCodecId();
+        if (codec == CodecMP3 || codec == CodecMP2A) {
+            // MPEG Audio (MPA/MP3) 的 RTP 时钟固定为 90000（RFC 2250/3551），与媒体采样率（如 44100/48000）无关；
+            // 发送端必须和 PT 14 接收端使用同一个时钟，否则 RTP 时间戳会按采样率缩放。
+            // MPEG Audio (MPA/MP3) always uses a 90000 Hz RTP clock (RFC 2250/3551),
+            // independent of the media sample rate (e.g. 44100/48000); the sender must
+            // match the PT 14 receiver or RTP timestamps will be scaled by the sample rate.
+            sample_rate = RtpPayload::getClockRate(Rtsp::PT_MP3);
+        } else {
+            sample_rate = std::static_pointer_cast<AudioTrack>(track)->getAudioSampleRate();
+        }
     }
     auto ret = Factory::getRtpEncoderByCodecId(track->getCodecId(), _payload_type);
     ret->setRtpInfo(_ssrc, mtu, sample_rate, _payload_type);

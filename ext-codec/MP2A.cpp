@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
  *
  * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
@@ -181,7 +181,10 @@ Track::Ptr getTrackByCodecId(int sample_rate, int channels, int sample_bit) {
 }
 
 Track::Ptr getTrackBySdp(const SdpTrack::Ptr &track) {
-    return std::make_shared<MP2ATrack>(track->_samplerate, track->_channel);
+    // sdp中的该字段实际为rtp时钟频率(mpeg audio固定为90000)，并非音频采样率，
+    // 真实采样率会在MP2ATrack::inputFrame中解析音频帧头后修正
+    auto sample_rate = track->_samplerate == 90000 ? 44100 : track->_samplerate;
+    return std::make_shared<MP2ATrack>(sample_rate, track->_channel);
 }
 
 RtpCodec::Ptr getRtpEncoderByCodecId(uint8_t pt) {

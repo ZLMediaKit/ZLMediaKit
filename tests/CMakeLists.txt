@@ -54,6 +54,7 @@ set(GATING_TESTS
   test_http_string_body
   test_mp4_multi_audio_track
   test_media_source_tracks
+  test_mp3_rtp_pts
   test_mp4_vod_path_limit
   test_muxer_duplicate_track
   test_rtcp_xr_bounds
