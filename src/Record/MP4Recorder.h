@@ -13,6 +13,7 @@
 
 #include <mutex>
 #include <memory>
+#include <unordered_map>
 #include "Common/MediaSink.h"
 #include "Record/Recorder.h"
 #include "MP4Muxer.h"
@@ -70,7 +71,7 @@ private:
 private:
     bool _have_video = false;
     size_t _max_second;
-    DeltaStamp _delta_stamp[TrackMax];
+    std::unordered_map<int, DeltaStamp> _delta_stamp;
     std::atomic<uint64_t> _file_index { 0 };
     std::string _full_path_tmp;
     RecordInfo _info;

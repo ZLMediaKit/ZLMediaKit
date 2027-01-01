@@ -117,9 +117,10 @@ void MP4Recorder::flush() {
 }
 
 bool MP4Recorder::inputFrame(const Frame::Ptr &frame) {
-    // 有B帧时pts会来回变化，因此用dts计算录制时长
-    // The pts goes back and forth if there are B-frames, so the recorded duration is calculated by dts
-    auto stamp_inc = _delta_stamp[frame->getTrackType()].relativeStamp(frame->dts(), false);
+    // 有B帧时pts会来回变化，因此用dts计算录制时长；同类型的多个track的时间戳交错，因此每个track单独计算
+    // The pts goes back and forth if there are B-frames, so the recorded duration is calculated by dts; the timestamps of multiple tracks of
+    // the same type are interleaved, so it is calculated for each track separately
+    auto stamp_inc = _delta_stamp[frame->getIndex()].relativeStamp(frame->dts(), false);
     //首个文件也必须等关键帧:MP4Muxer 会丢弃关键帧之前的帧，若在第一个（可能不是关键帧的）帧上就 createFile，会提前写入 start_time/文件名，
     //导致入库的开始时间早于 MP4 实际可播放起点（时长从关键帧算起）
     bool need_new_file = !_muxer || stamp_inc > int64_t(_max_second) * 1000;
@@ -133,9 +134,7 @@ bool MP4Recorder::inputFrame(const Frame::Ptr &frame) {
         // 3、到了切片时间，有视频并且遇到视频的关键帧  [AUTO-TRANSLATED:fa4a71ad]
         // 3. It's time to slice, there is video and a video keyframe is encountered
         createFile();
-        for (auto &ref : _delta_stamp) {
-            ref.reset();
-        }
+        _delta_stamp.clear();
     }
 
     if (_muxer) {
