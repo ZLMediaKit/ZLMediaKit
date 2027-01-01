@@ -21,7 +21,7 @@ With several pull requests open at once, build and test each branch on its own.
 - Every bug fix needs a test. Run it on the code without your change. It must fail there.
 - Every new branch and guard also needs a test. Take them out one at a time, and the test must fail. If a test really cannot cover one, write down why and how you verified it.
 - Create `tests/test_<name>.cpp` and run `cmake ..` again. Return 0 from `main` on success and another value on failure.
-- Add the name to `GATING_TESTS` in `tests/CMakeLists.txt`, or CI does not run it. If the test needs WebRTC or SRT, also add it to the matching filter in the same file. If it calls the C API, link `mk_api` there as `test_rtp_server_c_api` does.
+- Add the name to `GATING_TESTS` in `tests/CMakeLists.txt`, or CI does not run it. If the test needs WebRTC or SRT, also add it to the matching filter in the same file. If it calls the C API, handle it there as `test_rtp_server_c_api` is handled: link `mk_api`, and skip the test when there is no `mk_api` target.
 - Set the log writer on the first line of `main`, except in a test that starts child processes (see below):
 
   ```cpp

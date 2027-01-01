@@ -49,7 +49,7 @@
 
 - Code that runs for every packet or every frame must not add memory allocations, copies, locks, logs or loops without a measured reason.
 - Measure both before and after the change, including the worst case and many streams arriving at once. Looking only at averages misses problems.
-- If it is slower and there is no other approach, give the user the numbers and the options, and let the user decide.
+- If it is slower, use another approach. If there is none, do not accept the loss yourself: give the user the numbers and the options, and let the user decide.
 
 ## Do not over-design
 
