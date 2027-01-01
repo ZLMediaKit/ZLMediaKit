@@ -199,12 +199,14 @@ public:
 
 private:
     bool getDts_l(uint64_t pts, uint64_t &dts);
+    void checkSorter(uint64_t pts);
 
 private:
     uint64_t _dts_pts_offset = 0;
     uint64_t _last_dts = 0;
     uint64_t _last_pts = 0;
     uint64_t _last_max_pts = 0;
+    uint64_t _prev_max_pts = 0;
     size_t _frames_since_last_max_pts = 0;
     size_t _sorter_max_size = 0;
     size_t _count_sorter_max_size = 0;

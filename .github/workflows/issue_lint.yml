@@ -6,10 +6,13 @@ on:
 
 jobs:
   issue_lint:
+    # 表单会挡住没填的必填项。这里只处理绕过表单提交的 issue，例如通过 API
+    # The forms already enforce the required fields. This only handles issues that skip the forms, e.g. through the API
+    if: ${{ !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      # comments on, labels and closes an issue that skips the template
+      # comments on and labels an issue that skips the forms
       issues: write
 
     steps:
@@ -22,43 +25,35 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const fs = require('fs').promises;
-            
-            const getTitles = (str) => (
-              [...str.matchAll(/^## (.*)/gm)].map((m) => m[0])
-            );
-            
-            const titles = getTitles(context.payload.issue.body);
-            
-            for (let file of await fs.readdir('.github/ISSUE_TEMPLATE')) {
-              if (!file.endsWith('.md')) {
+
+            // 表单提交后，每一项的 label 会变成正文里的三级标题
+            // Every label in a form becomes a level 3 heading in the issue body
+            const titles = [...(context.payload.issue.body || '').matchAll(/^### (.*?)\s*$/gm)].map((m) => m[1]);
+
+            for (const file of await fs.readdir('.github/ISSUE_TEMPLATE')) {
+              if (!file.endsWith('.yml') || file === 'config.yml') {
                 continue;
               }
-            
-              const template = await fs.readFile(`.github/ISSUE_TEMPLATE/${file}`, 'utf-8');
-              const templateTitles = getTitles(template);
-            
-              if (templateTitles.every((title) => titles.includes(title))) {
-                process.exit(0);
+              const form = await fs.readFile(`.github/ISSUE_TEMPLATE/${file}`, 'utf-8');
+              const labels = [...form.matchAll(/^ {6}label: (.*?)\s*$/gm)].map((m) => m[1]);
+              if (labels.length && labels.every((label) => titles.includes(label))) {
+                return;
               }
             }
-            
+
+            const issue = {
+              owner: context.issue.owner,
+              repo: context.issue.repo,
+              issue_number: context.issue.number,
+            };
+
+            await github.rest.issues.addLabels({ ...issue, labels: ['信息不足'] });
+
             await github.rest.issues.createComment({
-              owner: context.issue.owner,
-              repo: context.issue.repo,
-              issue_number: context.issue.number,
-              body: '此issue由于不符合模板规范已经自动关闭，请重新按照模板规范确保包含模板中所有章节标题再提交\n',
-            });
-  
-            await github.rest.issues.addLabels({
-              owner: context.issue.owner,
-              repo: context.issue.repo,
-              issue_number: context.issue.number,
-              labels: ['自动关闭']
-            });
-            
-            await github.rest.issues.update({
-              owner: context.issue.owner,
-              repo: context.issue.repo,
-              issue_number: context.issue.number,
-              state: 'closed',
+              ...issue,
+              body: [
+                '这个 issue 没有用模板提交，可能缺少定位问题需要的信息。请编辑正文，补上：版本或提交号、运行环境、复现步骤、完整日志。如果是功能建议，写明要解决什么问题即可。',
+                '',
+                'This issue was not opened with a form, so it may lack what we need to find the cause. Please edit it and add: the version or commit, your environment, the steps to reproduce, and the full log. For a feature request, the problem it solves is enough.',
+              ].join('\n'),
             });

@@ -173,25 +173,7 @@ void RtpServer::start(uint16_t local_port, const char *local_ip, const MediaTupl
         helper = std::make_shared<RtcpHelper>(std::move(rtcp_socket), tuple);
         helper->startRtcp();
         helper->setRtpServerInfo(local_port, tcp_mode, re_use_port, ssrc, only_track);
-        bool bind_peer_addr = false;
-        auto ssrc_ptr = std::make_shared<uint32_t>(ssrc);
-        _ssrc = ssrc_ptr;
-        rtp_socket->setOnRead([rtp_socket, helper, ssrc_ptr, bind_peer_addr](const Buffer::Ptr &buf, struct sockaddr *addr, int addr_len) mutable {
-            RtpHeader *header = (RtpHeader *)buf->data();
-            auto rtp_ssrc = ntohl(header->ssrc);
-            auto ssrc = *ssrc_ptr;
-            if (ssrc && rtp_ssrc != ssrc) {
-                WarnL << "ssrc mismatched, rtp dropped: " << rtp_ssrc << " != " << ssrc;
-            } else {
-                if (!bind_peer_addr) {
-                    // 绑定对方ip+端口，防止多个设备或一个设备多次推流从而日志报ssrc不匹配问题  [AUTO-TRANSLATED:f27dd373]
-                    // Bind the peer IP + port to prevent multiple devices or one device from pushing multiple streams, resulting in log reports of mismatched SSRCs
-                    bind_peer_addr = true;
-                    rtp_socket->bindPeerAddr(addr, addr_len);
-                }
-                helper->onRecvRtp(rtp_socket, buf, addr);
-            }
-        });
+        _ssrc = std::make_shared<uint32_t>(ssrc);
     } else {
         // 单端口多线程接收多个流，根据ssrc区分流  [AUTO-TRANSLATED:e11c3ca8]
         // Single-port multi-threaded reception of multiple streams, distinguishing streams based on SSRC
@@ -225,6 +207,30 @@ void RtpServer::start(uint16_t local_port, const char *local_ip, const MediaTupl
             // In TCP active mode, only one port can have one stream, and the stream ID must be specified; the TcpServer object is created only for parameter passing
             throw std::runtime_error(StrPrinter << "tcp主动模式时必需指定流id");
         }
+    }
+
+    if (helper) {
+        // 该回调引用了rtp_socket自身，要靠_on_cleanup解除，所以必须在可能抛异常的操作(tcp监听)之后设置，否则启动失败时无法释放
+        // This callback references rtp_socket itself until _on_cleanup is called, so it must be set after everything that may throw (the tcp
+        // listening), otherwise the socket is never released if the start fails
+        bool bind_peer_addr = false;
+        auto ssrc_ptr = _ssrc;
+        rtp_socket->setOnRead([rtp_socket, helper, ssrc_ptr, bind_peer_addr](const Buffer::Ptr &buf, struct sockaddr *addr, int addr_len) mutable {
+            RtpHeader *header = (RtpHeader *)buf->data();
+            auto rtp_ssrc = ntohl(header->ssrc);
+            auto ssrc = *ssrc_ptr;
+            if (ssrc && rtp_ssrc != ssrc) {
+                WarnL << "ssrc mismatched, rtp dropped: " << rtp_ssrc << " != " << ssrc;
+            } else {
+                if (!bind_peer_addr) {
+                    // 绑定对方ip+端口，防止多个设备或一个设备多次推流从而日志报ssrc不匹配问题  [AUTO-TRANSLATED:f27dd373]
+                    // Bind the peer IP + port to prevent multiple devices or one device from pushing multiple streams, resulting in log reports of mismatched SSRCs
+                    bind_peer_addr = true;
+                    rtp_socket->bindPeerAddr(addr, addr_len);
+                }
+                helper->onRecvRtp(rtp_socket, buf, addr);
+            }
+        });
     }
 
     _on_cleanup = [rtp_socket]() {

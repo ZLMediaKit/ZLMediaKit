@@ -1,6 +1,12 @@
 blank_issues_enabled: false
 
 contact_links:
-  - name: 技术咨询
-    url: https://t.zsxq.com/FcVK5
-    about: 请在知识星球发起技术咨询
+  - name: 使用问题 / Questions about usage
+    url: https://github.com/ZLMediaKit/ZLMediaKit/discussions
+    about: 供用户互相交流，开发者不在那里答复 / Users help each other there. The developers do not reply there
+  - name: 报告安全漏洞 / Report a security problem
+    url: https://github.com/ZLMediaKit/ZLMediaKit/security/advisories/new
+    about: 只有维护者能看到 / Only the maintainers can see it
+  - name: 文档 / Documentation
+    url: https://docs.zlmediakit.com
+    about: 安装、配置、API 和常见问题 / Installation, configuration, API and FAQ
