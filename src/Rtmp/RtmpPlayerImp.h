@@ -46,9 +46,6 @@ private:
     // 派生类回调函数  [AUTO-TRANSLATED:61e20903]
     // Derived class callback function
     bool onMetadata(const AMFValue &val) override {
-        // 无metadata或metadata中无track信息时，需要从数据包中获取track  [AUTO-TRANSLATED:92a71803]
-        // When there is no metadata or no track information in the metadata, it is necessary to obtain the track from the data packet
-        _wait_track_ready = this->Super::operator[](Client::kWaitTrackReady).template as<bool>() || RtmpDemuxer::trackCount(val) == 0;
         onCheckMeta_l(val);
         return true;
     }
@@ -90,6 +87,11 @@ private:
             return;
         }
         _demuxer = std::make_shared<RtmpDemuxer>();
+        // 无metadata或metadata中无track信息时，需要从数据包中获取track  [AUTO-TRANSLATED:92a71803]
+        // When there is no metadata or no track information in the metadata, it is necessary to obtain the track from the data packet
+        // 仅在创建解复用器时决定是否等待，后续的metadata不能再改变它，否则播放成功事件可能丢失
+        // Only decide whether to wait when the demuxer is created. Later metadata must not change it, otherwise the play success event may be lost
+        _wait_track_ready = this->Super::operator[](Client::kWaitTrackReady).template as<bool>() || RtmpDemuxer::trackCount(val) == 0;
         //TraceL<<" _wait_track_ready "<<_wait_track_ready;
         _demuxer->setTrackListener(this, _wait_track_ready);
         _demuxer->loadMetaData(val);

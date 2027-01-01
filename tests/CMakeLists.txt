@@ -61,6 +61,7 @@ set(GATING_TESTS
   test_process_exit_code
   test_rtcp_sdes_bounds
   test_rtmp_audio_bounds
+  test_rtmp_player_wait_track
   test_rtp_encoder_safety
   test_rtmp_play_stream_index
   test_mp4_send_rtp_tail
