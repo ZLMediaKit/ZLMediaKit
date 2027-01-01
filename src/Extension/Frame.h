@@ -655,6 +655,12 @@ public:
     void clear();
     bool inputFrame(const Frame::Ptr &frame, onOutput cb, toolkit::BufferLikeString *buffer = nullptr);
 
+    /**
+     * 缓存中是否有可解码的帧，而不是只有sps、pps等
+     * Whether there is a decodable frame in the cache, instead of only sps, pps and so on
+     */
+    bool haveDecodeAbleFrame() const { return _have_decode_able_frame; }
+
 private:
     bool willFlush(const Frame::Ptr &frame) const;
     void doMerge(toolkit::BufferLikeString &buffer, const Frame::Ptr &frame) const;

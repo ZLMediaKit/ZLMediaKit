@@ -51,6 +51,9 @@ MP4FileIO::Writer MP4Muxer::createWriter() {
 }
 
 void MP4Muxer::closeMP4() {
+    // 写入合并器中缓存的最后一帧
+    // Write the last frame cached in the merger
+    flush();
     MP4MuxerInterface::resetTracks();
     _mp4_file = nullptr;
 }
@@ -94,7 +97,11 @@ void MP4MuxerInterface::resetTracks() {
 
 void MP4MuxerInterface::flush() {
     for (auto &pr : _tracks) {
-        pr.second.merger.flush();
+        // 切片时缓存的是下一个关键帧的sps、pps，写入会多出一个没有画面的帧
+        // The sps and pps of the next keyframe are cached when the file is split, writing them results in an extra frame without a picture
+        if (pr.second.merger.haveDecodeAbleFrame()) {
+            pr.second.merger.flush();
+        }
     }
 }
 

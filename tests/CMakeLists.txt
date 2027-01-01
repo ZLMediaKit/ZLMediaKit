@@ -49,6 +49,7 @@ set(GATING_TESTS
   test_hls_cookie_data
   test_hls_master_playlist
   test_mp4_open_missing_file
+  test_mp4_record_last_frame
   test_mp4_record_split
   test_http_cookie_path_bounds
   test_http_string_body
