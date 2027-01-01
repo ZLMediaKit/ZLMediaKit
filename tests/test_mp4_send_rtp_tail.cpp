@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -104,12 +105,28 @@ void test(const string &path) {
     args.ssrc = "1";
     args.dst_url = "127.0.0.1";
     args.dst_port = receiver->get_local_port();
-    src->getOwnerPoller()->async([src, args]() { src->startSendRtp(args, [](uint16_t, const SockException &) {}); });
+    auto result = std::make_shared<promise<SockException>>();
+    src->getOwnerPoller()->async([src, args, result]() {
+        src->startSendRtp(args, [result](uint16_t, const SockException &ex) { result->set_value(ex); });
+    });
     src = nullptr;
 
+    auto started = result->get_future();
+    if (started.wait_for(chrono::seconds(10)) != future_status::ready) {
+        throw runtime_error("timeout: start sending rtp");
+    }
+    auto ex = started.get();
+    if (ex) {
+        throw runtime_error(string("start sending rtp failed: ") + ex.what());
+    }
     waitFor([&]() { return last_frame >= 0; }, "no rtp received");
     waitFor([&]() { return !findSource(tuple); }, "the file is not finished");
-    this_thread::sleep_for(chrono::milliseconds(200));
+    // 等待最后一帧，防止接收线程未及时调度；它可能缓存在打包器中而收不到，所以超时后也继续，由下面检查
+    // Wait for the last frame, in case the receiving thread is not scheduled in time. It may be cached for packing and never arrive, so go on after the
+    // timeout and leave it to the check below
+    for (int i = 0; i < 1000 && last_frame < kFrameCount - 1; ++i) {
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
     receiver = nullptr;
 
     // 打包时最多缓存100毫秒，允许缺少，但不能缺少最后一次读取的全部数据(约400毫秒)
@@ -125,6 +142,9 @@ void test(const string &path) {
 int main() {
     Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
 #if defined(ENABLE_MP4) && defined(ENABLE_RTPPROXY)
+    // 避开系统为对外连接分配的随机端口
+    // Avoid the random ports that the system allocates for outgoing connections
+    mINI::Instance()[RtpProxy::kPortRange] = "20000-30000";
     auto path = exeDir() + "test_mp4_send_rtp_tail.mp4";
     int ret = 0;
     try {
