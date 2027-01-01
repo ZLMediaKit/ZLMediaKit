@@ -28,6 +28,7 @@
 #include "Player/MediaPlayer.h"
 #include "Pusher/MediaPusher.h"
 #include "TS/TSMediaSource.h"
+#include "Util/SSLBox.h"
 #include "../srt/SrtPlayer.h"
 
 using namespace std;
@@ -251,6 +252,10 @@ static bool testLastFd(const EventPoller::Ptr &poller) {
 
 int main() {
     Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
+    // 先在主线程初始化 OpenSSL，否则退出时它会先于使用它的线程清理，被误报为内存泄漏
+    // Initialize OpenSSL in the main thread first. Otherwise it is cleaned up before the thread that uses it ends,
+    // and this is reported as a memory leak
+    SSL_Initor::Instance();
     auto poller = EventPollerPool::Instance().getPoller();
     // 只接收握手包，用于获取对方端口
     // Only receives the handshake packet to get the peer port
