@@ -1,6 +1,6 @@
 name: 编译问题 / Build problem
 description: 编译 ZLMediaKit 时出错 / ZLMediaKit does not compile
-title: "[编译问题] "
+title: "[BUILD] "
 labels: ["编译问题"]
 body:
   - type: input
