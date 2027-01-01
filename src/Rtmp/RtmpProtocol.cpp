@@ -13,6 +13,9 @@
 #include "Rtmp/utils.h"
 #include "RtmpMediaSource.h"
 #include "Util/util.h"
+#ifdef ENABLE_RUST_PARSER
+#include "zlm_ffi.h"
+#endif
 
 using namespace std;
 using namespace toolkit;
@@ -671,12 +674,22 @@ const char* RtmpProtocol::handle_C2(const char *data, size_t len) {
     return handle_rtmp(data + C1_HANDSHARK_SIZE, len - C1_HANDSHARK_SIZE);
 }
 
+#ifndef ENABLE_RUST_PARSER
 static constexpr size_t HEADER_LENGTH[] = {12, 8, 4, 1};
+#endif
 
 const char* RtmpProtocol::handle_rtmp(const char *data, size_t len) {
     auto ptr = data;
     while (len) {
         size_t offset = 0;
+#ifdef ENABLE_RUST_PARSER
+        ZlmRtmpHeader header;
+        if (zlm_rtmp_parse_header(reinterpret_cast<const uint8_t *>(ptr), len, &header) != 0) {
+            return ptr;
+        }
+        _now_chunk_id = header.chunk_id;
+        auto header_len = header.header_len;
+#else
         auto header = (RtmpHeader *) ptr;
         auto header_len = HEADER_LENGTH[header->fmt];
         _now_chunk_id = header->chunk_id;
@@ -719,6 +732,7 @@ const char* RtmpProtocol::handle_rtmp(const char *data, size_t len) {
             return ptr;
         }
         header = (RtmpHeader *) (ptr + offset);
+#endif
         auto &pr = _map_chunk_data[_now_chunk_id];
         auto &now_packet = pr.first;
         auto &last_packet = pr.second;
@@ -735,6 +749,19 @@ const char* RtmpProtocol::handle_rtmp(const char *data, size_t len) {
         }
         auto &chunk_data = *now_packet;
         chunk_data.chunk_id = _now_chunk_id;
+#ifdef ENABLE_RUST_PARSER
+        if (header.fmt == 0) {
+            chunk_data.is_abs_stamp = true;
+            chunk_data.stream_index = header.stream_index;
+        }
+        if (header.fmt <= 1) {
+            chunk_data.body_size = header.body_size;
+            chunk_data.type_id = header.type_id;
+        }
+        if (header.fmt <= 2) {
+            chunk_data.ts_field = header.ts_field;
+        }
+#else
         switch (header_len) {
             case 12:
                 chunk_data.is_abs_stamp = true;
@@ -745,14 +772,21 @@ const char* RtmpProtocol::handle_rtmp(const char *data, size_t len) {
             case 4:
                 chunk_data.ts_field = load_be24(header->time_stamp);
         }
+#endif
 
         auto time_stamp = chunk_data.ts_field;
         if (chunk_data.ts_field == 0xFFFFFF) {
+#ifdef ENABLE_RUST_PARSER
+            if (zlm_rtmp_extended_timestamp(reinterpret_cast<const uint8_t *>(ptr + header_len), len - header_len, &time_stamp) != 0) {
+                return ptr;
+            }
+#else
             if (len < header_len + offset + 4) {
                 //need more data
                 return ptr;
             }
             time_stamp = load_be32(ptr + offset + header_len);
+#endif
             offset += 4;
         }
 

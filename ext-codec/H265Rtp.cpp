@@ -10,6 +10,9 @@
 
 #include "H265Rtp.h"
 #include "Common/config.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 namespace mediakit{
 
 //https://datatracker.ietf.org/doc/rfc7798/
@@ -85,11 +88,22 @@ bool H265RtpDecoder::unpackAp(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssi
             size -= 2;
             ptr += 2;
         }
+#ifdef ENABLE_RUST_PARSER
+        auto nalu_size = zlm_nalu_aggregate_unit(ptr, size);
+        if (nalu_size < 0) {
+            WarnL << "invalid AP unit, rtp:\r\n" << rtp->dumpString();
+            _gop_dropped = true;
+            return have_key_frame;
+        }
+#else
         CHECK_SIZE(size, 2, have_key_frame);
         uint16_t nalu_size = AV_RB16(ptr);
+#endif
         size -= 2;
         ptr += 2;
+#ifndef ENABLE_RUST_PARSER
         CHECK_SIZE(size, nalu_size, have_key_frame)
+#endif
         if (singleFrame(rtp, ptr, nalu_size, stamp)) {
             have_key_frame = true;
         }
@@ -122,10 +136,23 @@ bool H265RtpDecoder::unpackAp(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssi
 */
 
 bool H265RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssize_t size, uint64_t stamp, uint16_t seq){
+#ifdef ENABLE_RUST_PARSER
+    ZlmNaluFu fu;
+    if (zlm_nalu_unpack_fu(ptr, size, 1, &fu) != 0) {
+        WarnL << "FU payload too small: " << size << ", rtp:\r\n" << rtp->dumpString();
+        _gop_dropped = true;
+        return false;
+    }
+    auto s_bit = fu.start;
+    auto e_bit = fu.end;
+    const auto &nal = fu.nal;
+#else
     CHECK_SIZE(size, 4, false);
     auto s_bit = ptr[2] >> 7;
     auto e_bit = (ptr[2] >> 6) & 0x01;
     auto type = ptr[2] & 0x3f;
+    const uint8_t nal[] = { static_cast<uint8_t>((type << 1) | (ptr[0] & 0x81)), ptr[1] };
+#endif
     if (s_bit) {
         if (!_fu_dropped) {
             // 上一个FU尚未收到结束包,又来了新的起始包,按丢帧处理  
@@ -135,8 +162,8 @@ bool H265RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssiz
         // 该帧的第一个rtp包  [AUTO-TRANSLATED:a9581a23]
         // The first rtp packet of this frame
         _frame->_buffer.assign("\x00\x00\x00\x01", 4);
-        _frame->_buffer.push_back((type << 1) | (ptr[0] & 0x81));
-        _frame->_buffer.push_back(ptr[1]);
+        _frame->_buffer.push_back(nal[0]);
+        _frame->_buffer.push_back(nal[1]);
         _frame->_pts = stamp;
         _fu_rtp_stamp = rtp->getStamp();
         _fu_dropped = false;
@@ -235,11 +262,13 @@ bool H265RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
 
         case 49:
             // fragmentation unit (FU)
+#ifndef ENABLE_RUST_PARSER
             if (payload_size < 4) {
                 WarnL << "FU payload too small: " << payload_size << ", rtp:\r\n" << rtp->dumpString();
                 _gop_dropped = true;
                 return false;
             }
+#endif
             return mergeFu(rtp, frame, payload_size, stamp, seq);
 
         default: {
@@ -288,6 +317,7 @@ void H265RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp, const H265Frame::Ptr
 
 ////////////////////////////////////////////////////////////////////////
 
+#ifndef ENABLE_RUST_PARSER
 void H265RtpEncoder::packRtpFu(const char *ptr, size_t len, uint64_t pts, bool is_mark, bool gop_pos){
     auto max_size = getRtpInfo().getMaxSize() - 3;
     auto nal_type = H265_TYPE(ptr[0]); //获取NALU的5bit 帧类型
@@ -339,8 +369,27 @@ void H265RtpEncoder::packRtpFu(const char *ptr, size_t len, uint64_t pts, bool i
         fu_start = false;
     }
 }
+#endif
 
 void H265RtpEncoder::packRtp(const char *ptr, size_t len, uint64_t pts, bool is_mark, bool gop_pos){
+#ifdef ENABLE_RUST_PARSER
+    const auto cap = getRtpInfo().getMaxSize();
+    size_t cursor = 0;
+    while (cursor < len) {
+        ZlmNaluPart part;
+        if (zlm_nalu_pack(reinterpret_cast<const uint8_t *>(ptr), len, cap, cursor, 1, 0, &part) != 0) {
+            WarnL << "Invalid H.265 RTP packetization parameters";
+            return;
+        }
+        bool key_pos = gop_pos && cursor == 0;
+        cursor = part.offset + part.len;
+        auto rtp = getRtpInfo().makeRtp(TrackVideo, nullptr, part.header_len + part.len, is_mark && cursor == len, pts);
+        auto payload = rtp->getPayload();
+        memcpy(payload, part.header, part.header_len);
+        memcpy(payload + part.header_len, ptr + part.offset, part.len);
+        RtpCodec::inputRtp(rtp, key_pos);
+    }
+#else
     if (len <= getRtpInfo().getMaxSize()) {
         //signal-nalu 
         RtpCodec::inputRtp(getRtpInfo().makeRtp(TrackVideo, ptr, len, is_mark, pts), gop_pos);
@@ -349,6 +398,7 @@ void H265RtpEncoder::packRtp(const char *ptr, size_t len, uint64_t pts, bool is_
         // FU-A mode
         packRtpFu(ptr, len, pts, is_mark, gop_pos);
     }
+#endif
 }
 void H265RtpEncoder::insertConfigFrame(uint64_t pts){
      if (!_sps || !_pps || !_vps) {
@@ -372,6 +422,11 @@ bool H265RtpEncoder::inputFrame_l(const Frame::Ptr &frame, bool is_mark){
     return true;
 }
 bool H265RtpEncoder::inputFrame(const Frame::Ptr &frame) {
+#ifdef ENABLE_RUST_PARSER
+    if (frame->size() <= frame->prefixSize()) {
+        return false;
+    }
+#endif
     auto ptr = (uint8_t *) frame->data() + frame->prefixSize();
     auto nal_type = H265_TYPE(ptr[0]); //获取NALU的5bit 帧类型
 

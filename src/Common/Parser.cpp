@@ -14,6 +14,9 @@
 #include "Util/base64.h"
 #include "Network/sockutil.h"
 #include "Common/macros.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 
 using namespace std;
 using namespace toolkit;
@@ -46,6 +49,30 @@ string findSubString(const char *buf, const char *start, const char *end, size_t
 
 void Parser::parse(const char *buf, size_t size) {
     clear();
+#ifdef ENABLE_RUST_PARSER
+    ZlmHttpStartLine start;
+    CHECK(zlm_http_start_line(buf, size, &start) == 0);
+    _method.assign(buf + start.method.offset, start.method.len);
+    _url.assign(buf + start.url.offset, start.url.len);
+    if (start.params.len) {
+        _params.assign(buf + start.params.offset, start.params.len);
+        _url_args = parseArgs(_params);
+    }
+    _protocol.assign(buf + start.protocol.offset, start.protocol.len);
+    size_t offset = start.consumed;
+    while (true) {
+        ZlmHttpField field;
+        const auto ptr = buf + offset;
+        CHECK(zlm_http_field(ptr, size - offset, &field) == 0);
+        offset += field.consumed;
+        if (!field.key.len) {
+            _content.assign(buf + offset, size - offset);
+            break;
+        }
+        _headers.emplace_force(trim(string(ptr + field.key.offset, field.key.len)),
+                               trim(string(ptr + field.value.offset, field.value.len)));
+    }
+#else
     auto ptr = buf;
     while (true) {
         auto next_line = strchr(ptr, '\n');
@@ -87,6 +114,7 @@ void Parser::parse(const char *buf, size_t size) {
             break;
         }
     }
+#endif
 }
 
 const string &Parser::method() const {

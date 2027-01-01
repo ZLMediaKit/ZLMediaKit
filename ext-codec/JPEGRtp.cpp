@@ -1,5 +1,8 @@
 ﻿#include "JPEGRtp.h"
 #include "JPEG.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 
 using namespace std;
 using namespace mediakit;
@@ -459,11 +462,23 @@ static int jpeg_parse_packet(void *ctx, PayloadContext *jpeg, uint32_t *timestam
     }
 
     /* Parse the main JPEG header. */
+#ifdef ENABLE_RUST_PARSER
+    ZlmJpegHeader main_header;
+    if (zlm_payload_jpeg_parse(buf, len, &main_header) < 0) {
+        return AVERROR_INVALIDDATA;
+    }
+    off = main_header.offset;
+    *type = main_header.kind;
+    q = main_header.quality;
+    width = main_header.width;
+    height = main_header.height;
+#else
     off = AV_RB24(buf + 1);  /* fragment byte offset */
     *type = AV_RB8(buf + 4);   /* id of jpeg decoder params */
     q = AV_RB8(buf + 5);   /* quantization factor (or table id) */
     width = AV_RB8(buf + 6);   /* frame width in 8 pixel blocks */
     height = AV_RB8(buf + 7);   /* frame height in 8 pixel blocks */
+#endif
     buf += 8;
     len -= 8;
 
@@ -813,12 +828,19 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
         p = rtp_packet->getPayload();
 
         /* set main header */
+#ifdef ENABLE_RUST_PARSER
+        if (zlm_payload_jpeg_write(p, off, type, w, h) < 0) {
+            break;
+        }
+        p += 8;
+#else
         bytestream_put_byte(&p, 0);
         bytestream_put_be24(&p, off);
         bytestream_put_byte(&p, type);
         bytestream_put_byte(&p, 255);
         bytestream_put_byte(&p, w);
         bytestream_put_byte(&p, h);
+#endif
 
         /* set dri */
         if (type & 0x40) {

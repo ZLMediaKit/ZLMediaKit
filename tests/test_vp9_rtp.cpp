@@ -59,6 +59,16 @@ void runCase(const ParseCase &test) {
     }
 }
 
+// Complete RTP payloads: one-byte B/E descriptor followed by lossless libvpx-vp9
+// frames (2x2 YUV420p, all samples 128). GOP recovery checks the VP9 sync code.
+const std::vector<unsigned char> kKeyPacket = {
+    0x0C, 0x82, 0x49, 0x83, 0x42, 0x00, 0x00, 0x10, 0x00, 0x16, 0x00, 0x38,
+    0x24, 0x1C, 0x18, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x3B, 0x00
+};
+const std::vector<unsigned char> kInterPacket = {
+    0x4C, 0x86, 0x00, 0x40, 0x92, 0x9C, 0x00, 0x40, 0x00, 0x00, 0x02, 0x00, 0x00, 0x4B, 0x40
+};
+
 void testParseFailureDropsCurrentFrame(const char *name, const std::vector<unsigned char> &invalid_payload) {
     VP9RtpDecoder decoder;
     std::vector<std::string> frames;
@@ -74,14 +84,17 @@ void testParseFailureDropsCurrentFrame(const char *name, const std::vector<unsig
         decoder.inputRtp(rtp, false);
     };
 
-    input({ 0x08, 0x80, 0x11 }, false); // B: begin assembling a frame.
+    auto start = kKeyPacket;
+    start[0] = 0x08; // B only: reserve the last byte for the end packet.
+    start.pop_back();
+    input(start, false);
     input(invalid_payload, false);
-    input({ 0x04, 0x22 }, true);        // E: must not emit the incomplete frame.
+    input({ 0x04, kKeyPacket.back() }, true); // E: must not emit the incomplete frame.
     require(frames.empty(), std::string(name) + ": parse failure emitted a partial VP9 frame");
 
-    input({ 0x0C, 0x80, 0x33 }, true); // A new complete frame must recover normally.
+    input(kKeyPacket, true);
     require(frames.size() == 1, std::string(name) + ": decoder did not recover after a parse failure");
-    require(frames[0] == std::string("\x80\x33", 2),
+    require(frames[0] == std::string(kKeyPacket.begin() + 1, kKeyPacket.end()),
             std::string(name) + ": recovered VP9 frame payload does not match");
 }
 
@@ -100,15 +113,17 @@ void testParseFailureDropsGop() {
         decoder.inputRtp(rtp, false);
     };
 
-    input({ 0x50, 0x03 });             // Reject a truncated P_DIFF chain.
-    input({ 0x4C, 0x00, 0x44 });       // Suppress a dependent P-frame.
+    input({ 0x50, 0x03 }); // Reject a truncated P_DIFF chain.
+    // Suppress a distinct dependent P-frame (Y=129).
+    input({ 0x4C, 0x86, 0x00, 0x40, 0x92, 0xF0, 0x01, 0x00, 0x00,
+            0x00, 0x08, 0x00, 0x00, 0x00, 0xB8, 0x88, 0x00, 0x00 });
     require(frames.empty(), "parse failure did not suppress the damaged GOP");
 
-    input({ 0x0C, 0x80, 0x55 });       // A keyframe starts a new GOP.
-    input({ 0x4C, 0x00, 0x66 });       // Its dependent P-frame is valid again.
+    input(kKeyPacket);
+    input(kInterPacket);
     require(frames.size() == 2, "decoder did not recover at the next VP9 keyframe");
-    require(frames[0] == std::string("\x80\x55", 2), "recovery keyframe payload does not match");
-    require(frames[1] == std::string("\x00\x66", 2), "recovered P-frame payload does not match");
+    require(frames[0] == std::string(kKeyPacket.begin() + 1, kKeyPacket.end()), "recovery keyframe payload does not match");
+    require(frames[1] == std::string(kInterPacket.begin() + 1, kInterPacket.end()), "recovered P-frame payload does not match");
 }
 
 } // namespace

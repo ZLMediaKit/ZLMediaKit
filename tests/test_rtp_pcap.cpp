@@ -4,8 +4,11 @@
 #include "Rtmp/RtmpSession.h"
 #include "Rtp/RtpProcess.h"
 #include "Rtsp/RtspSession.h"
+#include "Rtsp/RtpReceiver.h"
+#include "ext-codec/H264Rtp.h"
 #include "Util/logger.h"
 #include "Util/util.h"
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <pcap.h>
@@ -219,7 +222,63 @@ static bool loadFile(const char *path, const EventPoller::Ptr &poller) {
     return true;
 }
 
+// Compare OFF and ON builds offline using the same Ethernet/IPv4/UDP H.264 capture.
+static int replayH264(const char *path, const char *frames) {
+    char error[PCAP_ERRBUF_SIZE] = {};
+    unique_ptr<pcap_t, decltype(&pcap_close)> capture(pcap_open_offline(path, error), pcap_close);
+    if (!capture || pcap_datalink(capture.get()) != DLT_EN10MB) {
+        cerr << "Expected Ethernet pcap: " << error << endl;
+        return 1;
+    }
+    ofstream output(frames, ios::binary);
+    size_t count = 0;
+    H264RtpDecoder decoder;
+    decoder.addDelegate([&](const Frame::Ptr &frame) {
+        uint32_t len = htonl(static_cast<uint32_t>(frame->size()));
+        output.write(reinterpret_cast<const char *>(&len), sizeof(len));
+        output.write(frame->data(), frame->size());
+        ++count;
+        return true;
+    });
+    RtpTrackImp track;
+    track.setNtpStamp(0, 0);
+    track.setOnSorted([&](RtpPacket::Ptr packet) { decoder.inputRtp(packet, false); });
+    pcap_pkthdr *header;
+    const u_char *bytes;
+    int rc;
+    while ((rc = pcap_next_ex(capture.get(), &header, &bytes)) == 1) {
+        if (header->caplen < 34 || bytes[12] != 8 || bytes[13] != 0 || bytes[23] != 17) {
+            continue;
+        }
+        auto ip = bytes + 14;
+        size_t ihl = (ip[0] & 0x0f) * 4;
+        size_t size = (ip[2] << 8) | ip[3];
+        if ((ip[0] >> 4) != 4 || ihl < 20 || size < ihl + 8 || size > header->caplen - 14 || (ip[6] & 0x3f) || ip[7]) {
+            return 1;
+        }
+        auto udp = ip + ihl;
+        size_t len = (udp[4] << 8) | udp[5];
+        if (len < 8 || len > size - ihl) {
+            return 1;
+        }
+        if (len < 20 || (udp[9] & 0x7f) != 96) {
+            continue;
+        }
+        vector<uint8_t> rtp(udp + 8, udp + len);
+        if (!track.inputRtp(TrackVideo, 90000, rtp.data(), rtp.size())) {
+            return 1;
+        }
+    }
+    track.flush();
+    output.close();
+    cout << count << " H.264 frames" << endl;
+    return rc == -2 && count && output.good() ? 0 : 1;
+}
+
 int main(int argc, char *argv[]) {
+    if (argc == 4 && string(argv[1]) == "--h264-frames") {
+        return replayH264(argv[2], argv[3]);
+    }
     // 设置日志
     Logger::Instance().add(std::make_shared<ConsoleChannel>("ConsoleChannel"));
 

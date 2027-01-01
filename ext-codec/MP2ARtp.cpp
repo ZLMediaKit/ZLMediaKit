@@ -9,11 +9,16 @@
  */
 
 #include "MP2ARtp.h"
+#ifdef ENABLE_RUST_PARSER
+#include "Extension/CommonRtp.h"
+#include <zlm_ffi.h>
+#endif
 
 namespace mediakit {
 
 // ======================== MP2ARtpEncoder ========================
 
+#ifndef ENABLE_RUST_PARSER
 void MP2ARtpEncoder::outputRtp(const char *data, size_t len, size_t frag_offset, bool mark, uint64_t stamp) {
     // RFC 2250 Section 3.5:
     // 4 bytes MPEG Audio-specific header + ES data
@@ -33,6 +38,7 @@ void MP2ARtpEncoder::outputRtp(const char *data, size_t len, size_t frag_offset,
 
     RtpCodec::inputRtp(std::move(rtp), false);
 }
+#endif
 
 bool MP2ARtpEncoder::inputFrame(const Frame::Ptr &frame) {
     auto data = (const uint8_t *)frame->data() + frame->prefixSize();
@@ -41,7 +47,9 @@ bool MP2ARtpEncoder::inputFrame(const Frame::Ptr &frame) {
         return false;
     }
 
+#ifndef ENABLE_RUST_PARSER
     auto max_payload = getRtpInfo().getMaxSize() - kMP2AHeaderSize;
+#endif
     auto base_dts = frame->dts();
 
     // TS demux 可能一次回调多个完整的 MPEG Audio 帧（一个 PES 包），
@@ -80,6 +88,11 @@ bool MP2ARtpEncoder::inputFrame(const Frame::Ptr &frame) {
 
         // 对单个 MPEG Audio 帧打 RTP 包
         auto ptr = (const char *)(data + pos);
+#ifdef ENABLE_RUST_PARSER
+        if (!sendRtpFragments(*this, CodecMP2A, TrackAudio, ptr, frame_size, stamp)) {
+            return false;
+        }
+#else
         size_t remain = frame_size;
         size_t frag_offset = 0;
 
@@ -93,6 +106,7 @@ bool MP2ARtpEncoder::inputFrame(const Frame::Ptr &frame) {
             remain -= max_payload;
             frag_offset += max_payload;
         }
+#endif
 
         pos += frame_size;
         ++frame_index;
@@ -132,10 +146,20 @@ bool MP2ARtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
 
     // 解析 MPEG Audio-specific header (RFC 2250 Section 3.5)
     // MBZ (16 bits) + Frag_offset (16 bits)
+#ifdef ENABLE_RUST_PARSER
+    ZlmPayloadDescriptor desc;
+    if (zlm_payload_descriptor(CodecMP2A, payload, payload_size, 0, &desc) < 0) {
+        return false;
+    }
+    auto frag_offset = desc.offset;
+    auto es_data = payload + desc.size;
+    auto es_size = payload_size - desc.size;
+#else
     uint16_t frag_offset = (payload[2] << 8) | payload[3];
 
     auto es_data = payload + kMP2AHeaderSize;
     auto es_size = payload_size - kMP2AHeaderSize;
+#endif
 
     if (frag_offset == 0) {
         // frag_offset == 0 表示这是一个新帧（或完整帧）的开始

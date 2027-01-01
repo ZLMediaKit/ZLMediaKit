@@ -11,6 +11,8 @@
 #ifndef HLSMAKER_H
 #define HLSMAKER_H
 
+#include "ZLMFeatures.h"
+
 #include <string>
 #include <deque>
 #include <cstdint>
@@ -232,6 +234,11 @@ protected:
      * empty when the tag is disabled. Only valid during the onFlushLastSegment() callback
      */
     const std::string &getLastSegmentDateTime() const;
+
+#ifdef ENABLE_RUST_PARSER
+    enum class PlaylistKind { Primary, Delayed, Directory };
+    std::string renderPlaylist(const std::deque<HlsSegmentInfo> &segments, PlaylistKind kind, bool eof) const;
+#endif
 
 private:
     /**

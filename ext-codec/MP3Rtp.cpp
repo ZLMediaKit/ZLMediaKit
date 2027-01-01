@@ -1,5 +1,8 @@
 ﻿#include "MP3Rtp.h"
 #define MPEG12_HEADER_LEN 4
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 
 namespace mediakit {
 
@@ -33,6 +36,9 @@ void MP3RtpEncoder::outputRtp(const char *data, size_t len, size_t offset, bool 
 bool MP3RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     auto ptr = frame->data() + frame->prefixSize();
     auto size = frame->size() - frame->prefixSize();
+#ifdef ENABLE_RUST_PARSER
+    return sendRtpFragments(*this, CodecMP3, TrackAudio, ptr, size, frame->dts());
+#else
     auto remain_size = size;
     auto max_size = getRtpInfo().getMaxSize() - MPEG12_HEADER_LEN;
     int  offset = 0;
@@ -47,6 +53,7 @@ bool MP3RtpEncoder::inputFrame(const Frame::Ptr &frame) {
         offset += max_size;
     }
     return true;
+#endif
 }
 
 /////////////////////////////////////////////////////////////////////////////////////
@@ -68,7 +75,15 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto stamp = rtp->getStampMS();
     auto ptr = rtp->getPayload();
 
+#ifdef ENABLE_RUST_PARSER
+    ZlmPayloadDescriptor desc;
+    if (zlm_payload_descriptor(CodecMP3, ptr, payload_size, 0, &desc) < 0) {
+        return false;
+    }
+    _frame->_buffer.append((char *)ptr + desc.size, payload_size - desc.size);
+#else
     _frame->_buffer.append((char *)ptr + MPEG12_HEADER_LEN, payload_size - MPEG12_HEADER_LEN);
+#endif
     flushData();
 
     _last_dts = stamp;

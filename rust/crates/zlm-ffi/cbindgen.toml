@@ -1,0 +1,13 @@
+language = "C"
+cpp_compat = true
+usize_is_size_t = true
+include_guard = "ZLM_FFI_H"
+tab_width = 4
+documentation = true
+[export]
+[export.rename]
+"http_msg_cb" = "zlm_http_msg_cb"
+"ERR_TOO_SHORT" = "ZLM_ERR_TOO_SHORT"
+"ERR_BAD_VERSION" = "ZLM_ERR_BAD_VERSION"
+"ERR_BAD_ARGS" = "ZLM_ERR_BAD_ARGS"
+"ERR_BUF_SMALL" = "ZLM_ERR_BUF_SMALL"

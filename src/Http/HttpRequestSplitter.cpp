@@ -11,6 +11,9 @@
 #include "HttpRequestSplitter.h"
 #include "Util/logger.h"
 #include "Util/util.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 using namespace toolkit;
 using namespace std;
 
@@ -153,11 +156,16 @@ void HttpRequestSplitter::reset() {
 }
 
 const char *HttpRequestSplitter::onSearchPacketTail(const char *data,size_t len) {
+#ifdef ENABLE_RUST_PARSER
+    size_t header_size;
+    return zlm_http_header_end(data, len, &header_size) == 0 ? data + header_size : nullptr;
+#else
     auto pos = strstr(data,"\r\n\r\n");
     if(pos == nullptr){
         return nullptr;
     }
     return  pos + 4;
+#endif
 }
 
 size_t HttpRequestSplitter::remainDataSize() {

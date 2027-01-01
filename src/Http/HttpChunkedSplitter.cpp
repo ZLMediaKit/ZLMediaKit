@@ -12,6 +12,9 @@
 #include <string.h>
 #include "Common/macros.h"
 #include "HttpChunkedSplitter.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 
 using namespace std;
 
@@ -33,6 +36,13 @@ void HttpChunkedSplitter::onRecvContent(const char *data, size_t len) {
 }
 
 size_t HttpChunkedSplitter::parseChunkSize(const char *data, size_t len, size_t max_size) {
+#ifdef ENABLE_RUST_PARSER
+    size_t size;
+    auto rc = zlm_http_chunk_size(data, len, max_size, &size);
+    CHECK(rc != ZLM_ERR_BUF_SMALL, "chunk size too large");
+    CHECK(rc == 0, "invalid chunk size");
+    return size;
+#else
     // 严格按 RFC 7230 解析 chunk-size: 1*HEXDIG，可选以 ';' 引导的 chunk-ext
     // 边解析边做上限检查，避免整数溢出
     size_t size = 0;
@@ -55,6 +65,7 @@ size_t HttpChunkedSplitter::parseChunkSize(const char *data, size_t len, size_t 
     }
     CHECK(i > 0, "empty chunk size");
     return size;
+#endif
 }
 
 ssize_t HttpChunkedSplitter::onRecvHeader(const char *data, size_t len) {

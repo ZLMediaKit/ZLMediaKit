@@ -10,6 +10,10 @@
 
 #include <string.h>
 #include "strCoding.h"
+#ifdef ENABLE_RUST_PARSER
+#include <stdexcept>
+#include <zlm_ffi.h>
+#endif
 
 #if defined(_WIN32)
 #include <windows.h> 
@@ -55,6 +59,47 @@ signed char HexStrToBin(const char *str) {
     }
     return (high << 4) | low;
 }
+#ifdef ENABLE_RUST_PARSER
+static string urlCodec(const string &str, uint8_t part, bool decode) {
+    if (str.empty()) {
+        return {};
+    }
+    if (!decode && str.size() > str.max_size() / 3) {
+        throw std::length_error("URL too long");
+    }
+    string out(decode ? str.size() : str.size() * 3, '\0');
+    size_t written;
+    if (zlm_url_codec(str.data(), str.size(), part, decode, &out[0], out.size(), &written) != 0) {
+        throw std::length_error("URL conversion failed");
+    }
+    out.resize(written);
+    return out;
+}
+
+string strCoding::UrlEncodePath(const string &str) {
+    return urlCodec(str, ZLM_URL_PATH, false);
+}
+
+string strCoding::UrlEncodeComponent(const string &str) {
+    return urlCodec(str, ZLM_URL_COMPONENT, false);
+}
+
+string strCoding::UrlEncodeUserOrPass(const string &str) {
+    return urlCodec(str, ZLM_URL_USER_INFO, false);
+}
+
+string strCoding::UrlDecodePath(const string &str) {
+    return urlCodec(str, ZLM_URL_PATH, true);
+}
+
+string strCoding::UrlDecodeComponent(const string &str) {
+    return urlCodec(str, ZLM_URL_COMPONENT, true);
+}
+
+string strCoding::UrlDecodeUserOrPass(const string &str) {
+    return urlCodec(str, ZLM_URL_USER_INFO, true);
+}
+#else
 static string UrlEncodeCommon(const string &str,const char* dont_escape){
     string out;
     size_t len = str.size();
@@ -167,6 +212,7 @@ std::string strCoding::UrlDecodeUserOrPass(const std::string &str) {
     const char *dont_unescape = "";
     return UrlDecodeCommon(str,dont_unescape);
 }
+#endif
 // /////////////////////////////windows专用///////////////////////////////////  [AUTO-TRANSLATED:e6109cf5]
 // /////////////////////////////Windows Specific///////////////////////////////////
 #if defined(_WIN32)

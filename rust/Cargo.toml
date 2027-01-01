@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zlm-rtp",
+    "crates/zlm-codec",
+    "crates/zlm-parser",
+    "crates/zlm-ts",
+    "crates/zlm-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+lto = true
+codegen-units = 1

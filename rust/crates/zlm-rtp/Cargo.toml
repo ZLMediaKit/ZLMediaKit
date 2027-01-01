@@ -1,0 +1,8 @@
+[package]
+name = "zlm-rtp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RTP/RTCP 解析与乱序排序，ZLMediaKit 渐进式 Rust 迁移第一阶段"
+
+[dependencies]

@@ -11,6 +11,8 @@
 #ifndef ZLMEDIAKIT_MPEG_H
 #define ZLMEDIAKIT_MPEG_H
 
+#include "ZLMFeatures.h"
+
 #if defined(ENABLE_HLS) || defined(ENABLE_RTPPROXY)
 
 #include <cstdio>
@@ -81,6 +83,7 @@ private:
     void createContext();
     void releaseContext();
     int addStream(int mpeg_id);
+    void writeFrame(int track_id, bool key, uint64_t pts, uint64_t dts, const toolkit::Buffer &buffer);
     void onWrite_l(const void *packet, size_t bytes);
     void flushCache();
 
@@ -91,6 +94,9 @@ private:
     uint32_t _max_cache_size = 0;
     uint64_t _timestamp = 0;
     struct mpeg_muxer_t *_context = nullptr;
+#ifdef ENABLE_RUST_PARSER
+    void *_rust_ts = nullptr;
+#endif
 
     class FrameMergerImp : public FrameMerger {
     public:

@@ -10,9 +10,28 @@
 
 #include "RtcpContext.h"
 #include "Util/logger.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 using namespace toolkit;
 
 namespace mediakit {
+
+static uint32_t compactNtp(uint32_t seconds, uint32_t fraction) {
+#ifdef ENABLE_RUST_PARSER
+    return zlm_rtcp_compact_ntp(seconds, fraction);
+#else
+    return ((seconds & 0xFFFF) << 16) | ((fraction >> 16) & 0xFFFF);
+#endif
+}
+
+static uint32_t reportDelay(uint64_t delay_ms) {
+#ifdef ENABLE_RUST_PARSER
+    return zlm_rtcp_delay(delay_ms);
+#else
+    return (uint32_t)(delay_ms / 1000.0f * 65536);
+#endif
+}
 
 void RtcpContext::onRtp(
     uint16_t /*seq*/, uint32_t stamp, uint64_t ntp_stamp_ms, uint32_t /*sample_rate*/, size_t bytes) {
@@ -67,10 +86,14 @@ void RtcpContextForSend::onRtcp(RtcpHeader *rtcp) {
             // 发送sr到收到rr之间的时间戳增量  [AUTO-TRANSLATED:da014bf1]
             // Timestamp increment between sending sr and receiving rr
             auto ms_inc = getCurrentMillisecond() - it->second;
+#ifdef ENABLE_RUST_PARSER
+            auto rtt = zlm_rtcp_sender_rtt(ms_inc, item->delay_since_last_sr);
+#else
             // rtp接收端收到sr包后，回复rr包的延时，已转换为毫秒  [AUTO-TRANSLATED:bfab8622]
             // Delay of the rtp receiver replying to the rr packet after receiving the sr packet, converted to milliseconds
             auto delay_ms = (uint64_t)item->delay_since_last_sr * 1000 / 65536;
             auto rtt = (int)(ms_inc - delay_ms);
+#endif
             if (rtt >= 0) {
                 // rtt不可能小于0  [AUTO-TRANSLATED:34914014]
                 // RTT cannot be less than 0
@@ -83,8 +106,7 @@ void RtcpContextForSend::onRtcp(RtcpHeader *rtcp) {
     case RtcpType::RTCP_XR: {
         auto rtcp_xr = (RtcpXRRRTR *)rtcp;
         if (rtcp_xr->bt == 4) {
-            _xr_xrrtr_recv_last_rr[rtcp_xr->ssrc]
-                = ((rtcp_xr->ntpmsw & 0xFFFF) << 16) | ((rtcp_xr->ntplsw >> 16) & 0xFFFF);
+            _xr_xrrtr_recv_last_rr[rtcp_xr->ssrc] = compactNtp(rtcp_xr->ntpmsw, rtcp_xr->ntplsw);
             _xr_rrtr_recv_sys_stamp[rtcp_xr->ssrc] = getCurrentMillisecond();
         } else if (rtcp_xr->bt == 5) {
             TraceL << "for sender not recive dlrr";
@@ -116,7 +138,7 @@ Buffer::Ptr RtcpContextForSend::createRtcpSR(uint32_t rtcp_ssrc) {
 
     // 记录上次发送的sender report信息，用于后续统计rtt  [AUTO-TRANSLATED:1d22d2c8]
     // Record the last sent sender report information for subsequent RTT statistics
-    auto last_sr_lsr = ((ntohl(rtcp->ntpmsw) & 0xFFFF) << 16) | ((ntohl(rtcp->ntplsw) >> 16) & 0xFFFF);
+    auto last_sr_lsr = compactNtp(ntohl(rtcp->ntpmsw), ntohl(rtcp->ntplsw));
     _sender_report_ntp[last_sr_lsr] = getCurrentMillisecond();
     if (_sender_report_ntp.size() >= 5) {
         // 删除最早的sr rtcp  [AUTO-TRANSLATED:2457e08d]
@@ -150,8 +172,7 @@ toolkit::Buffer::Ptr RtcpContextForSend::createRtcpXRDLRR(uint32_t rtcp_ssrc, ui
         // now - Last SR time, in milliseconds
         auto delay = getCurrentMillisecond() - _xr_rrtr_recv_sys_stamp[rtp_ssrc];
         // in units of 1/65536 seconds
-        auto dlsr = (uint32_t)(delay / 1000.0f * 65536);
-        rtcp->items.dlrr = htonl(dlsr);
+        rtcp->items.dlrr = htonl(reportDelay(delay));
     }
     return RtcpHeader::toBuffer(std::move(rtcp));
 }
@@ -164,6 +185,16 @@ void RtcpContextForRecv::onRtp(
         // 接收者才做复杂的统计运算  [AUTO-TRANSLATED:853c68e0]
         // The receiver performs complex statistical calculations
         auto sys_stamp = getCurrentMillisecond();
+#ifdef ENABLE_RUST_PARSER
+        const auto recv = zlm_rtcp_receive(
+            { _jitter, _last_cycle_packets, _seq_base, _seq_max, _seq_cycles }, _last_rtp_seq, seq, _packets,
+            _last_rtp_sys_stamp, sys_stamp, _last_rtp_stamp, stamp, sample_rate);
+        _jitter = recv.jitter;
+        _last_cycle_packets = recv.last_cycle_packets;
+        _seq_base = recv.seq_base;
+        _seq_max = recv.seq_max;
+        _seq_cycles = recv.cycles;
+#else
         if (_last_rtp_sys_stamp) {
             // 计算时间戳抖动值  [AUTO-TRANSLATED:cd3571b4]
             // Calculate the timestamp jitter value
@@ -203,6 +234,7 @@ void RtcpContextForRecv::onRtp(
             // If no loopback occurs, then take the latest seq as the base seq
             _seq_base = seq;
         }
+#endif
 
         _last_rtp_seq = seq;
         _last_rtp_sys_stamp = sys_stamp;
@@ -221,7 +253,7 @@ void RtcpContextForRecv::onRtcp(RtcpHeader *rtcp) {
           (SR) packet from source SSRC_n.  If no SR has been received yet,
           the field is set to zero.
          */
-        _last_sr_lsr = ((rtcp_sr->ntpmsw & 0xFFFF) << 16) | ((rtcp_sr->ntplsw >> 16) & 0xFFFF);
+        _last_sr_lsr = compactNtp(rtcp_sr->ntpmsw, rtcp_sr->ntplsw);
         _last_sr_ntp_sys = getCurrentMillisecond();
         break;
     }
@@ -260,12 +292,16 @@ size_t RtcpContextForRecv::getLostInterval() {
 }
 
 uint8_t RtcpContextForRecv::getLossFraction(int64_t lost_interval, int64_t expected_interval) {
+#ifdef ENABLE_RUST_PARSER
+    return zlm_rtcp_loss_fraction(lost_interval, expected_interval);
+#else
     if (expected_interval <= 0 || lost_interval <= 0) {
         return 0;
     }
     // Avoid shifting a signed value and overflowing on huge counters.
     const auto fraction = (long double)lost_interval * 256 / expected_interval;
     return static_cast<uint8_t>(fraction >= 255 ? 255 : fraction);
+#endif
 }
 
 Buffer::Ptr RtcpContextForRecv::createRtcpRR(uint32_t rtcp_ssrc, uint32_t rtp_ssrc) {
@@ -299,8 +335,7 @@ Buffer::Ptr RtcpContextForRecv::createRtcpRR(uint32_t rtcp_ssrc, uint32_t rtp_ss
     // now - Last SR time, in milliseconds
     auto delay = getCurrentMillisecond() - _last_sr_ntp_sys;
     // in units of 1/65536 seconds
-    auto dlsr = (uint32_t)(delay / 1000.0f * 65536);
-    item->delay_since_last_sr = htonl(_last_sr_lsr ? dlsr : 0);
+    item->delay_since_last_sr = htonl(_last_sr_lsr ? reportDelay(delay) : 0);
     return RtcpHeader::toBuffer(rtcp);
 }
 

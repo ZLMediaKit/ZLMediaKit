@@ -9,6 +9,9 @@
  */
 #include "AV1.h"
 #include "AV1Rtp.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -20,9 +23,11 @@ namespace mediakit {
 
 // AV1 OBU类型定义
 static constexpr int kObuTypeSequenceHeader = 1;
+#ifndef ENABLE_RUST_PARSER
 static constexpr int kObuTypeTemporalDelimiter = 2;
 static constexpr int kObuTypeTileList = 8;
 static constexpr int kObuTypePadding = 15;
+#endif
 
 // RTP聚合头中的位定义
 static constexpr uint8_t kObuSizePresentBit = 0b00000010;
@@ -31,6 +36,10 @@ static constexpr int kMaxNumObusToOmitSize = 3;
 
 // LEB128编码/解码辅助函数
 static size_t writeLeb128(uint64_t value, uint8_t* buffer) {
+#ifdef ENABLE_RUST_PARSER
+    // Values here are bounded by the RTP budget or the frame reassembly limit.
+    return zlm_payload_av1_leb_write(value, buffer, 8);
+#else
     size_t size = 0;
     do {
         uint8_t byte = value & 0x7F;
@@ -41,18 +50,32 @@ static size_t writeLeb128(uint64_t value, uint8_t* buffer) {
         buffer[size++] = byte;
     } while (value != 0);
     return size;
+#endif
 }
 
 static size_t leb128Size(uint64_t value) {
+#ifdef ENABLE_RUST_PARSER
+    return zlm_payload_av1_leb_write(value, nullptr, 0);
+#else
     size_t size = 0;
     do {
         value >>= 7;
         ++size;
     } while (value != 0);
     return size;
+#endif
 }
 
 static bool readLeb128(const uint8_t*& data, size_t& remaining, uint64_t& value) {
+#ifdef ENABLE_RUST_PARSER
+    auto used = zlm_payload_av1_leb_read(data, remaining, &value);
+    if (used < 0) {
+        return false;
+    }
+    data += used;
+    remaining -= used;
+    return true;
+#else
     value = 0;
     size_t shift = 0;
 
@@ -69,6 +92,7 @@ static bool readLeb128(const uint8_t*& data, size_t& remaining, uint64_t& value)
     }
 
     return false;
+#endif
 }
 
 // OBU辅助函数
@@ -111,6 +135,26 @@ std::vector<AV1RtpEncoder::ObuInfo> AV1RtpEncoder::parseObus(const uint8_t* data
     size_t remaining = size;
 
     while (remaining > 0) {
+#ifdef ENABLE_RUST_PARSER
+        ZlmAv1Obu item;
+        auto ret = zlm_payload_av1_obu(ptr, remaining, &item);
+        if (ret < 0) {
+            if (obuHasExtension(*ptr) && remaining < 2) {
+                WarnL << "Malformed AV1 input: expected extension header";
+            } else if (ret == ZLM_ERR_BAD_ARGS) {
+                WarnL << "Malformed AV1 input: failed to read OBU size";
+            } else {
+                WarnL << "Malformed AV1 input: OBU size exceeds remaining data";
+            }
+            return {};
+        }
+        ptr += item.consumed;
+        remaining -= item.consumed;
+        if (item.keep) {
+            result.push_back({item.header, item.extension, ptr - item.payload_size, item.payload_size,
+                              item.has_extension != 0, item.has_size != 0});
+        }
+#else
         if (remaining < 1) {
             WarnL << "Malformed AV1 input: expected OBU header";
             return {};
@@ -156,6 +200,7 @@ std::vector<AV1RtpEncoder::ObuInfo> AV1RtpEncoder::parseObus(const uint8_t* data
             type != kObuTypePadding) {
             result.push_back(obu);
         }
+#endif
     }
 
     return result;
@@ -165,6 +210,10 @@ uint8_t AV1RtpEncoder::makeAggregationHeader(bool first_obu_is_fragment,
                                              bool last_obu_is_fragment,
                                              int num_obu_elements,
                                              bool starts_new_coded_video_sequence) {
+#ifdef ENABLE_RUST_PARSER
+    return zlm_payload_av1_aggregation(first_obu_is_fragment, last_obu_is_fragment,
+                                       num_obu_elements, starts_new_coded_video_sequence);
+#else
     uint8_t header = 0;
 
     // Z bit: first OBU element is continuation of previous OBU
@@ -188,6 +237,7 @@ uint8_t AV1RtpEncoder::makeAggregationHeader(bool first_obu_is_fragment,
     }
 
     return header;
+#endif
 }
 
 void AV1RtpEncoder::outputRtp(const uint8_t* data, size_t len, bool mark,

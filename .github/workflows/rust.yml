@@ -1,0 +1,43 @@
+name: Rust integration
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare dependencies
+        run: |
+          cp .gitmodules_github .gitmodules
+          git submodule update --init 3rdpart/ZLToolKit 3rdpart/jsoncpp 3rdpart/media-server
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libpcap-dev libsrtp2-dev ninja-build
+          cargo install --locked cbindgen --version 0.29.4
+          cargo install --locked cargo-deny --version 0.22.3
+      - name: Test Rust workspace
+        working-directory: rust
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked
+          cargo test --workspace --release --locked
+          cargo deny check
+      - name: Build with Rust and run integration tests
+        run: |
+          cmake -S . -B build-rust -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_RUST_PARSER=ON -DENABLE_TESTS=ON -DDISABLE_REPORT=ON
+          cmake --build build-rust --parallel 3
+          ctest --test-dir build-rust --output-on-failure --no-tests=error
+      - name: Verify C interface
+        working-directory: rust
+        run: |
+          header=../build-rust/zlmrust/include/zlm_ffi.h
+          cbindgen --config crates/zlm-ffi/cbindgen.toml --crate zlm-ffi --output "$header" --verify
+          cc -std=c11 -Werror -x c -fsyntax-only "$header"
+          c++ -std=c++11 -Werror -x c++ -fsyntax-only "$header"

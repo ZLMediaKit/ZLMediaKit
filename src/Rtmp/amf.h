@@ -11,12 +11,17 @@
 #ifndef __amf_h
 #define __amf_h
 
+#include "ZLMFeatures.h"
 #include <assert.h>
 #include <string>
 #include <vector>
 #include <map>
 #include <functional>
 #include <cstdint>
+#ifdef ENABLE_RUST_PARSER
+#include <utility>
+struct ZlmAmfField;
+#endif
 namespace toolkit {
     class BufferLikeString;
 }
@@ -30,6 +35,10 @@ enum AMFType {
     AMF_UNDEFINED,
     AMF_ECMA_ARRAY,
     AMF_STRICT_ARRAY,
+#ifdef ENABLE_RUST_PARSER
+    AMF_DATE,
+    AMF_REFERENCE,
+#endif
 };
 
 class AMFValue;
@@ -72,6 +81,14 @@ private:
 
 private:
     AMFType _type;
+#ifdef ENABLE_RUST_PARSER
+    friend class AMFDecoder;
+    int16_t _date_timezone = 0;
+    uint8_t _wire_string = 0;
+    bool _amf3 = false;
+    size_t _source_index = SIZE_MAX;
+    size_t _field_index = 0;
+#endif
     union {
         std::string *string;
         double number;
@@ -114,6 +131,14 @@ private:
     AMFValue load_arr();
     uint8_t front();
     uint8_t pop_front();
+#ifdef ENABLE_RUST_PARSER
+    ZlmAmfField read_field(uint8_t marker, uint8_t field_version = 0);
+    std::string read_amf3_string();
+    AMFValue load_amf3();
+    std::vector<std::pair<size_t, size_t>> _string_refs;
+    size_t _object_count = 0;
+    size_t _array_count = 0;
+#endif
 
 private:
     const toolkit::BufferLikeString &buf;
@@ -145,6 +170,11 @@ public:
     void clear() ;
 
 private:
+#ifdef ENABLE_RUST_PARSER
+    void write_prefix(uint8_t marker, size_t value = 0, double number = 0, int16_t timezone = 0);
+    std::map<std::pair<bool, size_t>, size_t> _ref_indices;
+    size_t _object_count = 0;
+#endif
     void write_key(const std::string &s);
     AMFEncoder &write_undefined();
 

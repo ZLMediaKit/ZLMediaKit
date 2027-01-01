@@ -33,12 +33,6 @@ find_package(PCAP QUIET)
 # Most of the other programs here are long-running services or benchmarks that never exit by
 # themselves, so registering everything would hang ctest; hence a whitelist rather than
 # automatic discovery.
-# 仅收录仓库中确实存在、且已实测可通过的用例。其余候选的现状：
-#   test_vp9_rtp                        当前为失败状态，待单独修复后并入
-#   test_rtcp_nack                      仅在启用 WebRTC 时构建，尚未验证
-# Only cases that exist in the repository and are verified to pass are listed. The remaining
-# candidates: test_vp9_rtp currently fails and will be added once fixed; test_rtcp_nack is built
-# only with WebRTC enabled and is not verified yet.
 set(GATING_TESTS
   test_api_secret
   test_av1_rtmp
@@ -48,6 +42,7 @@ set(GATING_TESTS
   test_rtp_sei_dts
   test_hls_cookie_data
   test_hls_master_playlist
+  test_hls_program_date_time
   test_mp4_open_missing_file
   test_mp4_record_split
   test_http_cookie_path_bounds
@@ -60,9 +55,19 @@ set(GATING_TESTS
   test_player_proxy_multi_track
   test_process_exit_code
   test_rtcp_sdes_bounds
+  test_rtcp_nack
   test_rtmp_audio_bounds
   test_rtp_encoder_safety
+  test_vp9_rtp
+  test_rust_feedback
+  test_rust_mpeg
+  test_rust_nalu
   test_rust_parser
+  test_rust_payload
+  test_rust_playlist
+  test_rust_rtmp
+  test_rust_text
+  test_rust_timing
   test_rtmp_play_stream_index
   test_mp4_send_rtp_tail
   test_rtp_server_start_failure
@@ -83,7 +88,7 @@ set(GATING_TESTS
 
 foreach(TEST_SRC ${TEST_SRC_LIST})
   get_filename_component(TEST_EXE_NAME ${TEST_SRC} NAME_WE)
-  if(TEST_EXE_NAME STREQUAL "test_rust_parser" AND NOT ENABLE_RUST_PARSER)
+  if(TEST_EXE_NAME MATCHES "^test_rust_" AND NOT ENABLE_RUST_PARSER)
     continue()
   endif()
 
@@ -135,9 +140,6 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
     target_link_libraries(${TEST_EXE_NAME} ${MK_LINK_LIBRARIES})
   endif()
 
-  if(TEST_EXE_NAME STREQUAL "test_rust_parser")
-    target_link_libraries(test_rust_parser zlm_rust)
-  endif()
   if(${TEST_EXE_NAME} IN_LIST GATING_TESTS)
     add_test(NAME ${TEST_EXE_NAME} COMMAND ${TEST_EXE_NAME})
     # 单个用例正常在秒级内结束，超时即判失败，避免卡住整条流水线

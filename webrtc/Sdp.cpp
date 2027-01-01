@@ -12,6 +12,9 @@
 #include "Rtsp/Rtsp.h"
 #include "Common/config.h"
 #include <cinttypes>
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 
 using namespace std;
 using namespace toolkit;
@@ -264,13 +267,25 @@ string RtcSessionSdp::getRepeatTimes() const {
 void RtcSessionSdp::parse(const string &str) {
     static auto flag = registerAllItem();
     RtcSdpBase *media = nullptr;
-    auto lines = split(str, "\n");
     std::set<std::string> line_set;
+#ifdef ENABLE_RUST_PARSER
+    for (size_t offset = 0; offset < str.size();) {
+        ZlmSdpLine item_line;
+        auto status = zlm_sdp_next_line(str.data() + offset, str.size() - offset, true, &item_line);
+        if (status == ZLM_ERR_TOO_SHORT) {
+            break;
+        }
+        CHECK(status == 0);
+        auto line = str.substr(offset + item_line.line.offset, item_line.line.len);
+        offset += item_line.consumed;
+#else
+    auto lines = split(str, "\n");
     for (auto &line : lines) {
         trim(line);
         if (line.size() < 3 || line[1] != '=') {
             continue;
         }
+#endif
 
         if (!line_set.emplace(line).second) {
             continue;
@@ -278,7 +293,11 @@ void RtcSessionSdp::parse(const string &str) {
 
         auto key = line.substr(0, 1);
         auto value = line.substr(2);
+#ifdef ENABLE_RUST_PARSER
+        if (item_line.is_media) {
+#else
         if (!strcasecmp(key.data(), "m")) {
+#endif
             medias.emplace_back(RtcSdpBase());
             media = &medias.back();
             line_set.clear();
@@ -373,6 +392,17 @@ string SdpBandwidth::toString() const {
 }
 
 void SdpMedia::parse(const string &str) {
+#ifdef ENABLE_RUST_PARSER
+    ZlmSdpMedia media;
+    CHECK_SDP(zlm_sdp_media(str.data(), str.size(), true, &media) == 0);
+    type = getTrackType(str.substr(media.media_type.offset, media.media_type.len));
+    CHECK_SDP(type != TrackInvalid);
+    port = media.port;
+    proto.assign(str, media.proto.offset, media.proto.len);
+    for (auto &fmt : split(str.substr(media.formats.offset, media.formats.len), " ")) {
+        fmts.emplace_back(std::move(fmt));
+    }
+#else
     auto vec = split(str, " ");
     CHECK_SDP(vec.size() >= 4);
     type = getTrackType(vec[0]);
@@ -382,6 +412,7 @@ void SdpMedia::parse(const string &str) {
     for (size_t i = 3; i < vec.size(); ++i) {
         fmts.emplace_back(vec[i]);
     }
+#endif
 }
 
 string SdpMedia::toString() const {
@@ -396,9 +427,16 @@ string SdpMedia::toString() const {
 }
 
 void SdpAttr::parse(const string &str) {
+#ifdef ENABLE_RUST_PARSER
+    ZlmSdpAttribute attr;
+    CHECK_SDP(zlm_sdp_attribute(str.data(), str.size(), true, &attr) == 0);
+    auto key = str.substr(attr.key.offset, attr.key.len);
+    auto value = str.substr(attr.value.offset, attr.value.len);
+#else
     auto pos = str.find(':');
     auto key = pos == string::npos ? str : str.substr(0, pos);
     auto value = pos == string::npos ? string() : str.substr(pos + 1);
+#endif
     auto it = sdpItemCreator.find(key);
     if (it != sdpItemCreator.end()) {
         detail = it->second(key, value);
@@ -550,6 +588,18 @@ string SdpAttrExtmap::toString() const {
 }
 
 void SdpAttrRtpMap::parse(const string &str) {
+#ifdef ENABLE_RUST_PARSER
+    ZlmSdpRtpMap mapping;
+    CHECK_SDP(zlm_sdp_rtpmap(str.data(), str.size(), true, &mapping) == 0 && mapping.codec.len);
+    pt = static_cast<uint8_t>(mapping.pt);
+    codec.assign(str, mapping.codec.offset, mapping.codec.len);
+    sample_rate = mapping.clock_rate;
+    if (mapping.has_channels) {
+        channel = mapping.channels;
+    } else if (getTrackType(getCodecId(codec)) == TrackAudio) {
+        channel = 1;
+    }
+#else
     char buf[32] = { 0 };
     if (sscanf(str.data(), "%" SCNu8 " %31[^/]/%" SCNd32 "/%" SCNd32, &pt, buf, &sample_rate, &channel) != 4) {
         CHECK_SDP(sscanf(str.data(), "%" SCNu8 " %31[^/]/%" SCNd32, &pt, buf, &sample_rate) == 3);
@@ -560,6 +610,7 @@ void SdpAttrRtpMap::parse(const string &str) {
         }
     }
     codec = buf;
+#endif
 }
 
 string SdpAttrRtpMap::toString() const {
@@ -588,6 +639,15 @@ string SdpAttrRtcpFb::toString() const {
 }
 
 void SdpAttrFmtp::parse(const string &str) {
+#ifdef ENABLE_RUST_PARSER
+    ZlmSdpFmtp format;
+    CHECK_SDP(zlm_sdp_fmtp(str.data(), str.size(), true, &format) == 0);
+    pt = static_cast<uint8_t>(format.pt);
+    if (!format.has_params) {
+        return;
+    }
+    auto vec = split(str.substr(format.params.offset, format.params.len), ";");
+#else
     auto pos = str.find(' ');
     // 兼容 a=fmtp:<pt> 不带参数的情况(部分摄像机/NVR 的 SDP 如此)，它等价于没有 fmtp 参数，
     // 不能按解析失败处理，否则整段 SDP 解析失败，WebRTC 播放会直接返回 400
@@ -600,6 +660,7 @@ void SdpAttrFmtp::parse(const string &str) {
     }
     pt = atoi(str.substr(0, pos).data());
     auto vec = split(str.substr(pos + 1), ";");
+#endif
     for (auto &item : vec) {
         trim(item);
         auto pos = item.find('=');

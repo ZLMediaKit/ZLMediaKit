@@ -11,10 +11,18 @@
 #ifndef ZLMEDIAKIT_COMMONRTP_H
 #define ZLMEDIAKIT_COMMONRTP_H
 
+#include "ZLMFeatures.h"
+
 #include "Frame.h"
 #include "Rtsp/RtpCodec.h"
 
 namespace mediakit{
+
+#ifdef ENABLE_RUST_PARSER
+// CodecInvalid selects raw CommonRtp framing, independent of the source codec.
+bool sendRtpFragments(RtpCodec &encoder, CodecId codec, TrackType track, const char *data, size_t size,
+                      uint64_t stamp, bool key = false, bool discardable = false, uint16_t picture_id = 0);
+#endif
 
 /**
  * 通用 rtp解码类

@@ -10,6 +10,9 @@
 
 #include "MP2VRtp.h"
 #include "Common/config.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 
 namespace mediakit {
 
@@ -69,6 +72,14 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     auto seq = rtp->getSeq();
 
     // 解析 RFC 2250 MPEG Video-specific header
+#ifdef ENABLE_RUST_PARSER
+    ZlmPayloadDescriptor desc;
+    if (zlm_payload_descriptor(CodecMP2V, payload, payload_size, 0, &desc) < 0) {
+        return false;
+    }
+    auto header_size = desc.size;
+    auto picture_type = desc.picture_type;
+#else
     bool t_bit = (payload[0] >> 2) & 0x01;
     // uint16_t temporal_ref = ((payload[0] & 0x03) << 8) | payload[1];
     // bool seq_header_present = (payload[2] >> 5) & 0x01;
@@ -81,6 +92,7 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     if (payload_size <= (ssize_t)header_size) {
         return false;
     }
+#endif
 
     auto es_data = payload + header_size;
     auto es_size = payload_size - header_size;
@@ -248,7 +260,14 @@ bool MP2VRtpEncoder::inputFrame(const Frame::Ptr &frame) {
     }
 
     // 解析帧信息（picture type, temporal reference 等）
+#ifdef ENABLE_RUST_PARSER
+    uint8_t mpv_header[kMP2VHeaderSize];
+    if (zlm_payload_mp2v_picture(ptr, size, mpv_header) < 0) {
+        return false;
+    }
+#else
     parsePictureInfo(ptr, size);
+#endif
 
     bool is_key = frame->keyFrame();
     auto max_payload = getRtpInfo().getMaxSize() - kMP2VHeaderSize;
@@ -268,8 +287,12 @@ bool MP2VRtpEncoder::inputFrame(const Frame::Ptr &frame) {
         }
 
         // 构建 MPEG Video-specific header
+#ifdef ENABLE_RUST_PARSER
+        mpv_header[2] = (mpv_header[2] & ~0x18) | (is_first ? 0x10 : 0) | (is_last ? 0x08 : 0);
+#else
         uint8_t mpv_header[kMP2VHeaderSize];
         buildMpvHeader(mpv_header, ptr + offset, payload_size, is_first, is_last);
+#endif
 
         // 创建 RTP 包：MPEG header + ES data
         auto rtp = getRtpInfo().makeRtp(TrackVideo, nullptr, kMP2VHeaderSize + payload_size, is_last, frame->pts());

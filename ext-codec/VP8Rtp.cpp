@@ -11,9 +11,14 @@
 #include "VP8Rtp.h"
 #include "Extension/Frame.h"
 #include "Common/config.h"
+#ifdef ENABLE_RUST_PARSER
+#include "Extension/CommonRtp.h"
+#include <zlm_ffi.h>
+#endif
 
 namespace mediakit{
 
+#ifndef ENABLE_RUST_PARSER
 const int16_t kNoPictureId = -1;
 const int8_t  kNoTl0PicIdx = -1;
 const uint8_t kNoTemporalIdx = 0xFF;
@@ -230,6 +235,8 @@ int RTPVideoHeaderVP8::Read(const uint8_t *data, int data_length) {
 
 /////////////////////////////////////////////////
 // VP8RtpDecoder
+#endif
+
 VP8RtpDecoder::VP8RtpDecoder() {
     obtainFrame();
 }
@@ -259,6 +266,14 @@ bool VP8RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     auto stamp = rtp->getStampMS();
     auto seq = rtp->getSeq();
 
+#ifdef ENABLE_RUST_PARSER
+    ZlmPayloadDescriptor desc;
+    if (zlm_payload_descriptor(CodecVP8, payload, payload_size, rtp->getHeader()->mark, &desc) < 0) {
+        return false;
+    }
+    auto offset = desc.size;
+    bool start = desc.start;
+#else
     RTPVideoHeaderVP8 info;
     int offset = info.Read(payload, payload_size);
     if (!offset) {
@@ -266,6 +281,7 @@ bool VP8RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         return false;
     }
     bool start = info.isFirstPacket();
+#endif
     if (start) {
         if (!_frame_drop) {
             // 上一帧尚未结束又收到起始包,按丢帧处理
@@ -300,7 +316,11 @@ bool VP8RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     }
     // Append data
     _frame->_buffer.append((char *)payload + offset, payload_len);
+#ifdef ENABLE_RUST_PARSER
+    bool end = desc.end;
+#else
     bool end = rtp->getHeader()->mark;
+#endif
     if (end) {
         // 确保下一次fu必须收到第一个包
         _frame_drop = true;
@@ -309,7 +329,11 @@ bool VP8RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         outputFrame(rtp);
     }
 
+#ifdef ENABLE_RUST_PARSER
+    return desc.key_pos;
+#else
     return (info.isFirstPacket() && (size_t)offset < payload_size && (payload[offset] & 0x01) == 0);
+#endif
 }
 
 void VP8RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp) {
@@ -336,6 +360,10 @@ void VP8RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp) {
 ////////////////////////////////////////////////////////////////////////
 
 bool VP8RtpEncoder::inputFrame(const Frame::Ptr &frame) {
+#ifdef ENABLE_RUST_PARSER
+    return sendRtpFragments(*this, CodecVP8, TrackVideo, frame->data() + frame->prefixSize(),
+                            frame->size() - frame->prefixSize(), frame->pts(), frame->keyFrame(), frame->dropAble());
+#else
     RTPVideoHeaderVP8 info;
     info.InitRTPVideoHeaderVP8();
     info.beginningOfPartition = true;
@@ -366,6 +394,7 @@ bool VP8RtpEncoder::inputFrame(const Frame::Ptr &frame) {
         header[0] &= (~kSBit); //  Clear 'Start of partition' bit.
     }
     return true;
+#endif
 }
 
 } // namespace mediakit

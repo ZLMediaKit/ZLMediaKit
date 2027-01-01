@@ -1,5 +1,9 @@
 ﻿#include "G711Rtp.h"
 
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
+
 namespace mediakit {
 
 G711RtpEncoder::G711RtpEncoder(int sample_rate, int channels, int sample_bit) {
@@ -26,6 +30,15 @@ void G711RtpEncoder::setOpt(int opt, const toolkit::Any &param) {
 bool G711RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     auto ptr = frame->data() + frame->prefixSize();
     auto size = frame->size() - frame->prefixSize();
+#ifdef ENABLE_RUST_PARSER
+    auto layout = zlm_payload_g711_layout(_pkt_bytes, _pkt_dur_ms, _channels, _sample_bit, _sample_rate,
+                                          _buffer.size(), frame->pts());
+    if (!layout.bytes) {
+        return false;
+    }
+    _pkt_bytes = layout.bytes;
+    auto in_pts = layout.pts;
+#else
     uint64_t in_pts;
     if (!_pkt_bytes) {
         in_pts = frame->pts();
@@ -34,6 +47,7 @@ bool G711RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     } else {
         in_pts = frame->pts() - _buffer.size() * _pkt_dur_ms / _pkt_bytes;
     }
+#endif
 
     _buffer.append(ptr, size);
 

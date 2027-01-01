@@ -46,15 +46,18 @@ target_compile_options(zlmediakit
   PRIVATE ${COMPILE_OPTIONS_DEFAULT})
 target_link_libraries(zlmediakit
   PUBLIC ${LINK_LIBRARIES})
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/ZLMFeatures.h.in"
+               "${CMAKE_CURRENT_BINARY_DIR}/ZLMFeatures.h" @ONLY)
 if(ENABLE_RUST_PARSER)
-  target_compile_definitions(zlmediakit PRIVATE ENABLE_RUST_PARSER)
-  target_link_libraries(zlmediakit PRIVATE zlm_rust)
+  target_compile_definitions(zlmediakit PUBLIC ENABLE_RUST_PARSER)
+  target_link_libraries(zlmediakit PUBLIC zlm_rust)
 endif()
 target_include_directories(zlmediakit
   PRIVATE
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>"
   PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>"
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
 
 update_cached_list(MK_LINK_LIBRARIES ZLMediaKit::MediaKit)
@@ -68,4 +71,9 @@ if(ENABLE_CXX_API)
         PATTERN "*.h")
   install(TARGETS zlmediakit
     DESTINATION ${INSTALL_PATH_LIB})
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ZLMFeatures.h" DESTINATION "${INSTALL_PATH_INCLUDE}/ZLMediaKit")
+  if(ENABLE_RUST_PARSER)
+    install(FILES "${ZLMRUST_HEADER}" DESTINATION "${INSTALL_PATH_INCLUDE}/ZLMediaKit")
+    install(FILES "${ZLMRUST_ARCHIVE}" DESTINATION "${INSTALL_PATH_LIB}")
+  endif()
 endif ()

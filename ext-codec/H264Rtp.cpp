@@ -10,9 +10,13 @@
 
 #include "H264Rtp.h"
 #include "Common/config.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 
 namespace mediakit{
 
+#ifndef ENABLE_RUST_PARSER
 #pragma pack(push, 1)
 
 class FuFlags {
@@ -31,6 +35,7 @@ public:
 };
 
 #pragma pack(pop)
+#endif
 
 H264RtpDecoder::H264RtpDecoder() {
     _frame = obtainFrame();
@@ -105,10 +110,16 @@ bool H264RtpDecoder::unpackStapA(const RtpPacket::Ptr &rtp, const uint8_t *ptr, 
     // STAP-A single-time aggregation packet
     auto have_key_frame = false;
     auto end = ptr + size;
+#ifdef ENABLE_RUST_PARSER
+    while (end - ptr > 2) {
+        auto len = zlm_nalu_aggregate_unit(ptr, end - ptr);
+        if (len <= 0) {
+#else
     while (ptr + 2 < end) {
         uint16_t len = (ptr[0] << 8) | ptr[1];
         // 需将随后的 2 字节 NALU size 字段计入边界，否则 ptr += 2 后读取 len 字节可越界最多 2 字节
         if (!len || ptr + 2 + len > end) {
+#endif
             WarnL << "invalid rtp data size:" << len << ",rtp:\r\n" << rtp->dumpString();
             _gop_dropped = true;
             break;
@@ -123,14 +134,27 @@ bool H264RtpDecoder::unpackStapA(const RtpPacket::Ptr &rtp, const uint8_t *ptr, 
 }
 
 bool H264RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssize_t size, uint64_t stamp, uint16_t seq){
+#ifdef ENABLE_RUST_PARSER
+    ZlmNaluFu fu;
+    if (zlm_nalu_unpack_fu(ptr, size, 0, &fu) != 0) {
+#else
     if (size < 2) {
+#endif
         WarnL << "FU-A payload too small: " << size << ", rtp:\r\n" << rtp->dumpString();
         _gop_dropped = true;
         return false;
     }
-    auto nal_suffix = *ptr & (~0x1F);
+#ifdef ENABLE_RUST_PARSER
+    auto start = fu.start;
+    auto end = fu.end;
+    auto nal_header = fu.nal[0];
+#else
     FuFlags *fu = (FuFlags *) (ptr + 1);
-    if (fu->start_bit) {
+    auto start = fu->start_bit;
+    auto end = fu->end_bit;
+    auto nal_header = (*ptr & (~0x1F)) | fu->nal_type;
+#endif
+    if (start) {
         if (!_fu_dropped) {
             // 上一个FU尚未收到结束包,又来了新的起始包,按丢帧处理  
             // A new start packet arrived before the previous FU completed, treat it as frame loss
@@ -139,7 +163,7 @@ bool H264RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssiz
         // 该帧的第一个rtp包  [AUTO-TRANSLATED:a9581a23]
         // The first rtp packet of this frame
         _frame->_buffer.assign("\x00\x00\x00\x01", 4);
-        _frame->_buffer.push_back(nal_suffix | fu->nal_type);
+        _frame->_buffer.push_back(nal_header);
         _frame->_pts = stamp;
         _fu_rtp_stamp = rtp->getStamp();
         _fu_dropped = false;
@@ -151,7 +175,7 @@ bool H264RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssiz
         return false;
     }
 
-    if (!fu->start_bit && (seq != (uint16_t) (_last_seq + 1) || rtp->getStamp() != _fu_rtp_stamp)) {
+    if (!start && (seq != (uint16_t) (_last_seq + 1) || rtp->getStamp() != _fu_rtp_stamp)) {
         // 续包必须seq连续且RTP时间戳与起始包一致,否则说明该FU不完整  
         // Continuation packets must be sequential and share the start packet's RTP timestamp
         _fu_dropped = true;
@@ -175,10 +199,10 @@ bool H264RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssiz
     // Append data
     _frame->_buffer.append((char *) ptr + 2, payload_len);
 
-    if (!fu->end_bit) {
+    if (!end) {
         // 非末尾包  [AUTO-TRANSLATED:2e43ac3c]
         // Not the end packet
-        return fu->start_bit ? (_frame->keyFrame() || _frame->configFrame()) : false;
+        return start ? (_frame->keyFrame() || _frame->configFrame()) : false;
     }
 
     // 确保下一次fu必须收到第一个包  [AUTO-TRANSLATED:491d81ec]
@@ -209,11 +233,6 @@ bool H264RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
 
         case 28:
             // 28 FU-A Fragmentation unit
-            if (payload_size < 2) {
-                WarnL << "FU-A payload too small: " << payload_size << ", rtp:\r\n" << rtp->dumpString();
-                _gop_dropped = true;
-                return false;
-            }
             return mergeFu(rtp, frame, payload_size, stamp, seq);
 
         default: {
@@ -264,6 +283,25 @@ void H264RtpEncoder::insertConfigFrame(uint64_t pts){
 }
 
 void H264RtpEncoder::packRtp(const char *ptr, size_t len, uint64_t pts, bool is_mark, bool gop_pos){
+#ifdef ENABLE_RUST_PARSER
+    GET_CONFIG(bool, h264_stap_a, Rtp::kH264StapA);
+    const auto cap = getRtpInfo().getMaxSize();
+    size_t cursor = 0;
+    while (cursor < len) {
+        ZlmNaluPart part;
+        if (zlm_nalu_pack(reinterpret_cast<const uint8_t *>(ptr), len, cap, cursor, 0, h264_stap_a, &part) != 0) {
+            WarnL << "Invalid H.264 RTP packetization parameters";
+            return;
+        }
+        cursor = part.offset + part.len;
+        auto rtp = getRtpInfo().makeRtp(TrackVideo, nullptr, part.header_len + part.len, is_mark && cursor == len, pts);
+        auto payload = rtp->getPayload();
+        memcpy(payload, part.header, part.header_len);
+        memcpy(payload + part.header_len, ptr + part.offset, part.len);
+        RtpCodec::inputRtp(rtp, gop_pos);
+    }
+}
+#else
     if (len + 3 <= getRtpInfo().getMaxSize()) {
         // 采用STAP-A/Single NAL unit packet per H.264 模式  [AUTO-TRANSLATED:1a719984]
         // Use STAP-A/Single NAL unit packet per H.264 mode
@@ -351,8 +389,14 @@ void H264RtpEncoder::packRtpSingleNalu(const char *data, size_t len, uint64_t pt
     // Single NAL unit packet per H.264 mode
     RtpCodec::inputRtp(getRtpInfo().makeRtp(TrackVideo, data, len, is_mark, pts), gop_pos);
 }
+#endif
 
 bool H264RtpEncoder::inputFrame(const Frame::Ptr &frame) {
+#ifdef ENABLE_RUST_PARSER
+    if (frame->size() <= frame->prefixSize()) {
+        return false;
+    }
+#endif
     auto ptr = frame->data() + frame->prefixSize();
     switch (H264_TYPE(ptr[0])) {
         case H264Frame::NAL_SPS: {

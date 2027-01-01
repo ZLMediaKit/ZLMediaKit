@@ -1,0 +1,9 @@
+[package]
+name = "zlm-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RTP packetizers, depacketizers and media frames for ZLMediaKit"
+
+[dependencies]
+zlm-rtp = { path = "../zlm-rtp" }

@@ -119,6 +119,10 @@ void HlsMakerImp::saveCurrentDir() {
         File::saveFile(_current_dir_init_file, _path_prefix + "/" + _current_dir + "init.mp4");
     }
 
+#ifdef ENABLE_RUST_PARSER
+    auto index_str = renderPlaylist(_current_dir_seg_list, PlaylistKind::Directory, true);
+    _current_dir_seg_list.clear();
+#else
     int maxSegmentDuration = 0;
     for (auto &info : _current_dir_seg_list) {
         if (info.duration_ms > maxSegmentDuration) {
@@ -148,6 +152,7 @@ void HlsMakerImp::saveCurrentDir() {
     _current_dir_seg_list.clear();
     index_str += ss.str();
     index_str += "#EXT-X-ENDLIST\n";
+#endif
 
     /** 写入该目录的m3u8文件 **/
     File::saveFile(index_str, _path_prefix + "/" + _current_dir + (isFmp4() ? "vod.fmp4.m3u8" : "vod.m3u8"));

@@ -10,6 +10,11 @@
 
 #include <algorithm>
 #include "Stamp.h"
+#ifdef ENABLE_RUST_PARSER
+#include <new>
+#include <stdexcept>
+#include <zlm_ffi.h>
+#endif
 
 // 时间戳最大允许跳变3秒，主要是防止网络抖动导致的跳变  [AUTO-TRANSLATED:144154de]
 // Timestamp maximum allowable jump is 3 seconds, mainly to prevent network jitter caused by the jump
@@ -44,6 +49,16 @@ int64_t DeltaStamp::relativeStamp() {
 }
 
 int64_t DeltaStamp::deltaStamp(int64_t stamp, bool enable_rollback) {
+#ifdef ENABLE_RUST_PARSER
+    const auto result = zlm_stamp_delta(_last_stamp, stamp, _last_delta, _max_delta, enable_rollback);
+    _last_stamp = stamp;
+    _last_delta = result.last_delta;
+    if (result.need_sync) {
+        needSync();
+        return _last_delta;
+    }
+    return result.delta;
+#else
     if (!_last_stamp) {
         // 第一次计算时间戳增量,时间戳增量为0  [AUTO-TRANSLATED:32944bd3]
         // Calculate the timestamp increment for the first time, the timestamp increment is 0
@@ -78,6 +93,7 @@ int64_t DeltaStamp::deltaStamp(int64_t stamp, bool enable_rollback) {
         return _last_delta;
     }
     return ret;
+#endif
 }
 
 void DeltaStamp::setMaxDelta(size_t max_delta) {
@@ -230,6 +246,21 @@ void Stamp::revise_l2(int64_t dts, int64_t pts, int64_t &dts_out, int64_t &pts_o
         return;
     }
 
+#ifdef ENABLE_RUST_PARSER
+    int64_t delta = 0;
+    if (_last_dts_in != dts) {
+        if (modifyStamp) {
+            _relative_stamp = _ticker.elapsedTime();
+        } else {
+            delta = deltaStamp(dts, _enable_rollback);
+        }
+        _last_dts_in = dts;
+    }
+    const auto frame = zlm_stamp_revise_frame(dts, pts, _relative_stamp, delta);
+    _relative_stamp = frame.dts;
+    dts_out = frame.dts;
+    pts_out = frame.pts;
+#else
     // pts和dts的差值  [AUTO-TRANSLATED:3b145073]
     // The difference between pts and dts
     int64_t pts_dts_diff = pts - dts;
@@ -257,6 +288,7 @@ void Stamp::revise_l2(int64_t dts, int64_t pts, int64_t &dts_out, int64_t &pts_o
     }
 
     pts_out = dts_out + pts_dts_diff;
+#endif
 }
 
 void Stamp::setRelativeStamp(int64_t relativeStamp) {
@@ -282,6 +314,42 @@ void StampSync::addTrack(bool is_video, Stamp &stamp) {
     }
 }
 
+#ifdef ENABLE_RUST_PARSER
+void DtsGenerator::Deleter::operator()(void *generator) const {
+    zlm_dts_destroy(generator);
+}
+
+DtsGenerator::DtsGenerator(const DtsGenerator &other) : _generator(zlm_dts_create(other._generator.get())) {
+    if (!_generator) {
+        throw std::bad_alloc();
+    }
+}
+
+bool DtsGenerator::getDts(uint64_t pts, uint64_t &dts) {
+    if (!_generator) {
+        _generator.reset(zlm_dts_create(nullptr));
+        if (!_generator) {
+            throw std::bad_alloc();
+        }
+    }
+    const auto status = zlm_dts_get(_generator.get(), pts, &dts);
+    if (status < 0) {
+        throw std::runtime_error("DTS generation failed");
+    }
+    return status != 0;
+}
+
+uint64_t DtsGenerator::peekDts(uint64_t pts) const {
+    if (!_generator) {
+        return pts;
+    }
+    uint64_t dts;
+    if (zlm_dts_peek(_generator.get(), pts, &dts) < 0) {
+        throw std::runtime_error("DTS prediction failed");
+    }
+    return dts;
+}
+#else
 bool DtsGenerator::getDts(uint64_t pts, uint64_t &dts) {
     bool ret = false;
     if (pts == _last_pts) {
@@ -428,6 +496,7 @@ bool DtsGenerator::getDts_l(uint64_t pts, uint64_t &dts) {
     // The sorting cache is not full yet
     return false;
 }
+#endif
 
 void NtpStamp::setNtpStamp(uint32_t rtp_stamp, uint64_t ntp_stamp_ms) {
     if (!ntp_stamp_ms || !rtp_stamp) {

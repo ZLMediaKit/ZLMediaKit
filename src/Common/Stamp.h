@@ -11,6 +11,11 @@
 #ifndef ZLMEDIAKIT_STAMP_H
 #define ZLMEDIAKIT_STAMP_H
 
+#include "ZLMFeatures.h"
+
+#ifdef ENABLE_RUST_PARSER
+#include <memory>
+#endif
 #include <set>
 #include <cstdint>
 #include "Util/TimeTicker.h"
@@ -188,6 +193,15 @@ private:
 // pts after sorting is dts
 class DtsGenerator{
 public:
+#ifdef ENABLE_RUST_PARSER
+    DtsGenerator() = default;
+    DtsGenerator(const DtsGenerator &other);
+    DtsGenerator(DtsGenerator &&) noexcept = default;
+    DtsGenerator &operator=(DtsGenerator other) noexcept {
+        _generator.swap(other._generator);
+        return *this;
+    }
+#endif
     bool getDts(uint64_t pts, uint64_t &dts);
 
     /**
@@ -198,6 +212,12 @@ public:
     uint64_t peekDts(uint64_t pts) const;
 
 private:
+#ifdef ENABLE_RUST_PARSER
+    struct Deleter {
+        void operator()(void *generator) const;
+    };
+    std::unique_ptr<void, Deleter> _generator;
+#else
     bool getDts_l(uint64_t pts, uint64_t &dts);
     void checkSorter(uint64_t pts);
 
@@ -211,6 +231,7 @@ private:
     size_t _sorter_max_size = 0;
     size_t _count_sorter_max_size = 0;
     std::set<uint64_t> _pts_sorter;
+#endif
 };
 
 class NtpStamp {

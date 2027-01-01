@@ -13,6 +13,9 @@
 #include "Util/logger.h"
 #include <assert.h>
 #include <stddef.h>
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 
 using namespace std;
 using namespace toolkit;
@@ -238,11 +241,24 @@ vector<RtcpHeader *> RtcpHeader::loadFromBytes(char *data, size_t len) {
     char *ptr = data;
     while (remain > (ssize_t)sizeof(RtcpHeader)) {
         RtcpHeader *rtcp = (RtcpHeader *)ptr;
+#ifdef ENABLE_RUST_PARSER
+        uint8_t count;
+        auto rtcp_len = zlm_rtcp_frame(reinterpret_cast<const uint8_t *>(ptr), remain, &count);
+        if (rtcp_len < 0) {
+#else
         auto rtcp_len = rtcp->getSize();
         if (remain < (ssize_t)rtcp_len) {
+#endif
             WarnL << "非法的rtcp包,声明的长度超过实际数据长度";
             break;
         }
+#ifdef ENABLE_RUST_PARSER
+        if (rtcp->report_count != count) {
+            WarnL << rtcpTypeToStr((RtcpType)rtcp->pt) << " report_count 字段不正确,已修正为:"
+                  << (int)rtcp->report_count << " -> " << (int)count;
+            rtcp->report_count = count;
+        }
+#endif
         try {
             rtcp->net2Host(rtcp_len);
             ret.emplace_back(rtcp);
@@ -309,10 +325,16 @@ void RtcpSR::setNtpStamp(struct timeval tv) {
 }
 
 void RtcpSR::setNtpStamp(uint64_t unix_stamp_ms) {
+#ifdef ENABLE_RUST_PARSER
+    const auto ntp = zlm_rtcp_ntp(unix_stamp_ms);
+    ntpmsw = htonl(static_cast<uint32_t>(ntp >> 32));
+    ntplsw = htonl(static_cast<uint32_t>(ntp));
+#else
     struct timeval tv;
     tv.tv_sec = unix_stamp_ms / 1000;
     tv.tv_usec = (unix_stamp_ms % 1000) * 1000;
     setNtpStamp(tv);
+#endif
 }
 
 string RtcpSR::dumpString() const {
@@ -363,6 +385,11 @@ void RtcpSR::net2Host(size_t size) {
     octet_count = ntohl(octet_count);
 
     ReportItem *ptr = &items;
+#ifdef ENABLE_RUST_PARSER
+    for (size_t i = 0; i < report_count; ++i) {
+        (ptr++)->net2Host();
+    }
+#else
     int item_count = 0;
     for (int i = 0; i < (int)report_count && (char *)(ptr) + sizeof(ReportItem) <= (char *)(this) + size; ++i) {
         ptr->net2Host();
@@ -370,6 +397,7 @@ void RtcpSR::net2Host(size_t size) {
         ++item_count;
     }
     CHECK_REPORT_COUNT(item_count);
+#endif
 }
 
 vector<ReportItem *> RtcpSR::getItemList() {
@@ -437,6 +465,11 @@ void RtcpRR::net2Host(size_t size) {
     ssrc = ntohl(ssrc);
 
     ReportItem *ptr = &items;
+#ifdef ENABLE_RUST_PARSER
+    for (size_t i = 0; i < report_count; ++i) {
+        (ptr++)->net2Host();
+    }
+#else
     int item_count = 0;
     for (int i = 0; i < (int)report_count && (char *)(ptr) + sizeof(ReportItem) <= (char *)(this) + size; ++i) {
         ptr->net2Host();
@@ -444,6 +477,7 @@ void RtcpRR::net2Host(size_t size) {
         ++item_count;
     }
     CHECK_REPORT_COUNT(item_count);
+#endif
 }
 
 vector<ReportItem *> RtcpRR::getItemList() {
@@ -521,6 +555,18 @@ string RtcpSdes::dumpString() const {
 void RtcpSdes::net2Host(size_t size) {
     static const size_t kMinSize = sizeof(RtcpSdes) - sizeof(chunks);
     CHECK_MIN_SIZE(size, kMinSize);
+#ifdef ENABLE_RUST_PARSER
+    auto body = reinterpret_cast<uint8_t *>(this) + kMinSize;
+    ZlmRtcpSdes layout{};
+    auto status = zlm_rtcp_sdes_layout(body, size - kMinSize, report_count, &layout);
+    for (size_t i = 0; i < layout.count; ++i) {
+        reinterpret_cast<SdesChunk *>(body + layout.offsets[i])->net2Host();
+    }
+    if (status < 0) {
+        throw std::out_of_range(StrPrinter << "rtcp sdes chunk exceeds packet size: txt_len=" << (int)layout.invalid_text_len);
+    }
+    CHECK_REPORT_COUNT(static_cast<int>(layout.count));
+#else
     SdesChunk *ptr = &chunks;
     const char *end = (const char *)this + size;
     int item_count = 0;
@@ -540,6 +586,7 @@ void RtcpSdes::net2Host(size_t size) {
         ++item_count;
     }
     CHECK_REPORT_COUNT(item_count);
+#endif
 }
 
 vector<SdesChunk *> RtcpSdes::getChunkList() {

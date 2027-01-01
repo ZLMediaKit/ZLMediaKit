@@ -1,0 +1,14 @@
+[package]
+name = "zlm-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+zlm-rtp    = { path = "../zlm-rtp" }
+zlm-codec  = { path = "../zlm-codec" }
+zlm-parser = { path = "../zlm-parser" }
+zlm-ts     = { path = "../zlm-ts" }

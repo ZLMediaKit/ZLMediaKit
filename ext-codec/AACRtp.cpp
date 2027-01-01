@@ -9,12 +9,19 @@
  */
 
 #include "AACRtp.h"
+#ifdef ENABLE_RUST_PARSER
+#include "Extension/CommonRtp.h"
+#include <zlm_ffi.h>
+#endif
 
 namespace mediakit{
 
 bool AACRtpEncoder::inputFrame(const Frame::Ptr &frame) {
     auto ptr = (char *)frame->data() + frame->prefixSize();
     auto size = frame->size() - frame->prefixSize();
+#ifdef ENABLE_RUST_PARSER
+    return sendRtpFragments(*this, CodecAAC, TrackAudio, ptr, size, frame->dts());
+#else
     auto remain_size = size;
     auto max_size = getRtpInfo().getMaxSize() - 4;
     while (remain_size > 0) {
@@ -27,8 +34,10 @@ bool AACRtpEncoder::inputFrame(const Frame::Ptr &frame) {
         remain_size -= max_size;
     }
     return true;
+#endif
 }
 
+#ifndef ENABLE_RUST_PARSER
 void AACRtpEncoder::outputRtp(const char *data, size_t len, size_t total_len, bool mark, uint64_t stamp) {
     auto rtp = getRtpInfo().makeRtp(TrackAudio, nullptr, len + 4, mark, stamp);
     auto payload = rtp->data() + RtpPacket::kRtpTcpHeaderSize + RtpPacket::kRtpHeaderSize;
@@ -39,6 +48,7 @@ void AACRtpEncoder::outputRtp(const char *data, size_t len, size_t total_len, bo
     memcpy(payload + 4, data, len);
     RtpCodec::inputRtp(std::move(rtp), false);
 }
+#endif
 
 /////////////////////////////////////////////////////////////////////////////////////
 
@@ -70,7 +80,12 @@ bool AACRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto end = ptr + payload_size;
     // 首2字节表示Au-Header的个数，单位bit，所以除以16得到Au-Header个数  [AUTO-TRANSLATED:c7175051]
     // The first 2 bytes represent the number of Au-Headers, in bits, so divide by 16 to get the number of Au-Headers
+#ifdef ENABLE_RUST_PARSER
+    auto section = zlm_payload_aac_section(ptr[0], ptr[1], _last_dts, stamp);
+    auto au_header_count = section.count;
+#else
     auto au_header_count = ((ptr[0] << 8) | ptr[1]) >> 4;
+#endif
     if (!au_header_count) {
         // 问题issue: https://github.com/ZLMediaKit/ZLMediaKit/issues/1869  [AUTO-TRANSLATED:14be1ff8]
         // Issue: https://github.com/ZLMediaKit/ZLMediaKit/issues/1869
@@ -88,6 +103,10 @@ bool AACRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto au_header_ptr = ptr + 2;
     ptr = au_header_ptr + au_headers_size;
 
+#ifdef ENABLE_RUST_PARSER
+    _last_dts = section.base;
+    auto dts_inc = section.step;
+#else
     if (!_last_dts) {
         // 记录第一个时间戳  [AUTO-TRANSLATED:2e85b398]
         // Record the first timestamp
@@ -102,11 +121,16 @@ bool AACRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         // Timestamp increment anomaly, ignore
         dts_inc = 0;
     }
+#endif
 
     for (auto i = 0u; i < (size_t)au_header_count; ++i) {
         // 之后的2字节是AU_HEADER,其中高13位表示一帧AAC负载的字节长度，低3位无用  [AUTO-TRANSLATED:404eb444]
         // The following 2 bytes are AU_HEADER, where the high 13 bits represent the byte length of one frame of AAC payload, and the low 3 bits are useless
+#ifdef ENABLE_RUST_PARSER
+        auto size = zlm_payload_aac_size(au_header_ptr[0], au_header_ptr[1]);
+#else
         auto size = ((au_header_ptr[0] << 8) | au_header_ptr[1]) >> 3;
+#endif
         auto len = std::min<int>(size, end - ptr);
         if (len <= 0) {
             break;

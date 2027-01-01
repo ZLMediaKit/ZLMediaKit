@@ -15,6 +15,9 @@
 
 #include "mpeg-ts.h"
 #include "mpeg-muxer.h"
+#ifdef ENABLE_RUST_PARSER
+#include "zlm_ffi.h"
+#endif
 
 using namespace toolkit;
 
@@ -35,7 +38,15 @@ int MpegMuxer::addStream(int mpeg_id) {
     // With /EHsc msvc assumes that extern "C" functions never throw and optimizes the catch below away, so call it through a volatile pointer
     decltype(&mpeg_muxer_add_stream) volatile add_stream = &mpeg_muxer_add_stream;
     try {
-        return add_stream((::mpeg_muxer_t *)_context, mpeg_id, nullptr, 0);
+        auto id = add_stream((::mpeg_muxer_t *)_context, mpeg_id, nullptr, 0);
+#ifdef ENABLE_RUST_PARSER
+        // libmpeg owns PID allocation and track limits. A program must use just one packetizer.
+        if (_rust_ts && id >= 0 && zlm_mpeg_ts_add(_rust_ts, id, mpeg_id) != 0) {
+            zlm_mpeg_ts_destroy(_rust_ts);
+            _rust_ts = nullptr;
+        }
+#endif
+        return id;
     } catch (const AssertFailedException &ex) {
         // track数超过封装器上限时会触发断言，此时只忽略该track，不影响其他track
         // The muxer asserts when there are too many tracks; only ignore this one and keep the others working
@@ -103,9 +114,7 @@ bool MpegMuxer::inputFrame(const Frame::Ptr &frame) {
                 // 取视频时间戳为TS的时间戳  [AUTO-TRANSLATED:5ff7796d]
                 // Take the video timestamp as the TS timestamp.
                 _timestamp = dts;
-                _max_cache_size = 512 + 1.2 * buffer->size();
-                mpeg_muxer_input((::mpeg_muxer_t *)_context, track.track_id, have_idr ? 0x0001 : 0, pts * 90LL, dts * 90LL, buffer->data(), buffer->size());
-                flushCache();
+                writeFrame(track.track_id, have_idr, pts, dts, *buffer);
             });
         }
 
@@ -124,12 +133,45 @@ bool MpegMuxer::inputFrame(const Frame::Ptr &frame) {
                 _key_pos = frame->keyFrame();
                 _timestamp = frame->dts();
             }
-            _max_cache_size = 512 + 1.2 * frame->size();
-            mpeg_muxer_input((::mpeg_muxer_t *)_context, track.track_id, frame->keyFrame() ? 0x0001 : 0, frame->pts() * 90LL, frame->dts() * 90LL, frame->data(), frame->size());
-            flushCache();
+            writeFrame(track.track_id, frame->keyFrame(), frame->pts(), frame->dts(), *frame);
             return true;
         }
     }
+}
+
+void MpegMuxer::writeFrame(int track_id, bool key, uint64_t pts, uint64_t dts, const Buffer &buffer) {
+    _max_cache_size = 512 + 1.2 * buffer.size();
+#ifdef ENABLE_RUST_PARSER
+    if (_rust_ts) {
+        auto out = _buffer_pool.obtain2();
+        out->setCapacity(_max_cache_size);
+        // Preserve the original whole-packet callback boundaries for short frames with tables.
+        const auto batch = out->getCapacity() / 188 * 188;
+        auto bound = zlm_mpeg_ts_bound(buffer.size());
+        if (bound > out->getCapacity()) {
+            out->setCapacity(bound);
+        }
+        size_t written = 0;
+        auto rc = zlm_mpeg_ts_write(_rust_ts, track_id, reinterpret_cast<const uint8_t *>(buffer.data()), buffer.size(),
+                                    pts * 90LL, dts * 90LL, key, reinterpret_cast<uint8_t *>(out->data()), out->getCapacity(), &written);
+        CHECK(rc == 0, "MPEG-TS packetization failed", rc);
+        out->setSize(written);
+        if (written > batch) {
+            for (size_t offset = 0; offset < written; offset += batch) {
+                onWrite(std::make_shared<BufferOffset<BufferRaw::Ptr>>(out, offset, MIN(batch, written - offset)), _timestamp, _key_pos);
+                _key_pos = false;
+            }
+            return;
+        }
+        if (written) {
+            _current_buffer = std::move(out);
+        }
+        flushCache();
+        return;
+    }
+#endif
+    mpeg_muxer_input((::mpeg_muxer_t *)_context, track_id, key ? 0x0001 : 0, pts * 90LL, dts * 90LL, buffer.data(), buffer.size());
+    flushCache();
 }
 
 void MpegMuxer::resetTracks() {
@@ -171,6 +213,11 @@ void MpegMuxer::createContext() {
     };
     if (_context == nullptr) {
         _context = (struct mpeg_muxer_t *)mpeg_muxer_create(_is_ps, &func, this);
+#ifdef ENABLE_RUST_PARSER
+        if (!_is_ps) {
+            _rust_ts = zlm_mpeg_ts_create();
+        }
+#endif
     }
 }
 
@@ -185,6 +232,10 @@ void MpegMuxer::flushCache() {
 }
 
 void MpegMuxer::releaseContext() {
+#ifdef ENABLE_RUST_PARSER
+    zlm_mpeg_ts_destroy(_rust_ts);
+    _rust_ts = nullptr;
+#endif
     if (_context) {
         mpeg_muxer_destroy((::mpeg_muxer_t *)_context);
         _context = nullptr;

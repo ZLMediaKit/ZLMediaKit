@@ -14,6 +14,11 @@
 #include "HlsMaker.h"
 #include "Common/config.h"
 #include "Util/util.h"
+#ifdef ENABLE_RUST_PARSER
+#include <stdexcept>
+#include <vector>
+#include "zlm_ffi.h"
+#endif
 
 using namespace std;
 using namespace toolkit;
@@ -27,6 +32,11 @@ namespace {
 // Format wall-clock milliseconds as the ISO 8601 string required by EXT-X-PROGRAM-DATE-TIME (UTC)
 // e.g. 2010-02-19T14:54:23.031Z, as specified in RFC 8216 section 4.3.2.6
 string toProgramDateTimeStr(uint64_t wall_clock_ms) {
+#ifdef ENABLE_RUST_PARSER
+    char buf[32];
+    auto len = zlm_hls_program_date_time(wall_clock_ms, buf, sizeof(buf));
+    return len > 0 ? string(buf, len) : string();
+#else
     // 统一以UTC输出(尾缀Z)，避免依赖进程启动时刻的时区快照：
     // ZLToolKit的getGMTOff()不含夏令时修正，且在夏令时切换后不会刷新，会导致标注的偏移与实际时刻错位
     // Always emit UTC (with the trailing Z) instead of relying on the timezone snapshot taken at startup:
@@ -49,6 +59,7 @@ string toProgramDateTimeStr(uint64_t wall_clock_ms) {
     char msec[8];
     snprintf(msec, sizeof(msec), ".%03dZ", (int)(wall_clock_ms % 1000));
     return string(buf, len) + msec;
+#endif
 }
 
 } // namespace
@@ -90,7 +101,42 @@ HlsMaker::HlsMaker(bool is_fmp4, float seg_duration, uint32_t seg_number, bool s
     _seg_keep = seg_keep;
 }
 
+#ifdef ENABLE_RUST_PARSER
+string HlsMaker::renderPlaylist(const deque<HlsSegmentInfo> &segments, PlaylistKind kind, bool eof) const {
+    GET_CONFIG(uint32_t, segDelay, Hls::kSegmentDelay);
+    auto begin = segments.begin();
+    if (kind == PlaylistKind::Primary && _seg_number && segments.size() > _seg_number) {
+        begin = segments.end() - _seg_number;
+    }
+
+    // Only borrow metadata for this render. The files and DASH timeline remain in C++.
+    vector<ZlmHlsEntry> entries;
+    entries.reserve(segments.end() - begin);
+    // Upper bounds for the header (including MAP and ENDLIST) and per-entry tags, excluding strings.
+    size_t capacity = 192;
+    for (auto it = begin; it != segments.end(); ++it) {
+        const auto &date = it->program_date_time;
+        entries.push_back({ it->duration_ms, it->name.c_str(), it->name.size(), date.c_str(), date.size() });
+        capacity += 48 + it->name.size() + date.size();
+    }
+    string text(capacity, '\0');
+    size_t len;
+    auto rc = zlm_hls_write_playlist(entries.data(), entries.size(), _file_index, _seg_number,
+                                     kind == PlaylistKind::Delayed ? segDelay : 0, kind == PlaylistKind::Directory,
+                                     _is_fmp4, eof, &text[0], text.size(), &len);
+    if (rc < 0) {
+        throw runtime_error("HLS playlist generation failed: " + to_string(rc));
+    }
+    text.resize(len);
+    return text;
+}
+#endif
+
 void HlsMaker::makeIndexFile(bool include_delay, bool eof) {
+#ifdef ENABLE_RUST_PARSER
+    auto kind = include_delay ? PlaylistKind::Delayed : PlaylistKind::Primary;
+    onWriteHls(renderPlaylist(_seg_dur_list, kind, eof), include_delay);
+#else
     GET_CONFIG(uint32_t, segDelay, Hls::kSegmentDelay);
     GET_CONFIG(uint32_t, segRetain, Hls::kSegmentRetain);
     std::deque<HlsSegmentInfo> temp(_seg_dur_list);
@@ -154,6 +200,7 @@ void HlsMaker::makeIndexFile(bool include_delay, bool eof) {
         index_str += "#EXT-X-ENDLIST\n";
     }
     onWriteHls(index_str, include_delay);
+#endif
 }
 
 void HlsMaker::makeDashFile(bool eof, bool memory_only) {
@@ -452,11 +499,18 @@ void HlsMaker::delOldSegment() {
 
 void HlsMaker::addNewSegment(uint64_t stamp) {
     GET_CONFIG(bool, fastRegister, Hls::kFastRegister);
+#ifdef ENABLE_RUST_PARSER
+    uint64_t start_ms;
+    if (zlm_hls_next_segment(_file_index, _last_seg_timestamp, _last_timestamp, stamp, _seg_duration, fastRegister, &start_ms) <= 0) {
+        return;
+    }
+#else
     if (_file_index > fastRegister  && stamp - _last_seg_timestamp < _seg_duration * 1000) {
         // 确保序号为0的切片立即open，如果开启快速注册功能，序号为1的切片也应该遇到关键帧立即生成；否则需要等切片时长够长  [AUTO-TRANSLATED:d81d1a1c]
         // Ensure that the slice with sequence number 0 is opened immediately, if the fast registration function is enabled, the slice with sequence number 1 should also be generated immediately when it encounters a keyframe; otherwise, it needs to wait until the slice duration is long enough
         return;
     }
+#endif
     // 关闭并保存上一个切片，如果_seg_number==0,那么是点播。  [AUTO-TRANSLATED:14076b61]
     // Close and save the previous slice, if _seg_number==0, then it is on-demand.
     flushLastSegment(false);
@@ -465,7 +519,11 @@ void HlsMaker::addNewSegment(uint64_t stamp) {
     _last_file_name = onOpenSegment(_file_index++);
     // 记录本次切片的起始时间戳  [AUTO-TRANSLATED:8eb776e9]
     // Record the starting timestamp of this slice
+#ifdef ENABLE_RUST_PARSER
+    _last_seg_timestamp = start_ms;
+#else
     _last_seg_timestamp = _last_timestamp ? _last_timestamp : stamp;
+#endif
     // 同时记录起始的服务器系统时间，用于生成EXT-X-PROGRAM-DATE-TIME
     // Also record the starting wall-clock time, used to generate EXT-X-PROGRAM-DATE-TIME
     _last_seg_wall_clock = getCurrentMillisecond(true);
@@ -480,10 +538,14 @@ void HlsMaker::flushLastSegment(bool eof){
     }
     // 文件创建到最后一次数据写入的时间即为切片长度  [AUTO-TRANSLATED:1f85739c]
     // The time from file creation to the last data write is the slice length
+#ifdef ENABLE_RUST_PARSER
+    auto seg_dur = zlm_hls_duration_ms(_last_seg_timestamp, _last_timestamp);
+#else
     auto seg_dur = _last_timestamp - _last_seg_timestamp;
     if (seg_dur <= 0) {
         seg_dur = 100;
     }
+#endif
     GET_CONFIG(bool, program_date_time, Hls::kProgramDateTime);
     _last_seg_date_time = program_date_time ? toProgramDateTimeStr(_last_seg_wall_clock) : string();
     _seg_dur_list.push_back(HlsSegmentInfo { (int)seg_dur, std::move(_last_file_name), _last_seg_date_time, _current_seg_bytes });

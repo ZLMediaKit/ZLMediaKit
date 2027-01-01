@@ -18,6 +18,9 @@
 #include "Common/config.h"
 #include "Extension/Track.h"
 #include "Extension/Factory.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 
 using namespace std;
 using namespace toolkit;
@@ -194,6 +197,19 @@ void SdpParser::load(const string &sdp) {
         track->_type = TrackTitle;
         _track_vec.emplace_back(track);
 
+#ifdef ENABLE_RUST_PARSER
+        for (size_t offset = 0; offset < sdp.size();) {
+            ZlmSdpLine item_line;
+            auto status = zlm_sdp_next_line(sdp.data() + offset, sdp.size() - offset, false, &item_line);
+            if (status == ZLM_ERR_TOO_SHORT) {
+                break;
+            }
+            CHECK(status == 0);
+            const auto line = sdp.data() + offset + item_line.line.offset;
+            char opt = line[0];
+            string opt_val(line + 2, item_line.line.len - 2);
+            offset += item_line.consumed;
+#else
         auto lines = split(sdp, "\n");
         for (auto &line : lines) {
             trim(line);
@@ -202,6 +218,7 @@ void SdpParser::load(const string &sdp) {
             }
             char opt = line[0];
             string opt_val = line.substr(2);
+#endif
             switch (opt) {
                 case 't':
                     track->_t = opt_val;
@@ -211,10 +228,18 @@ void SdpParser::load(const string &sdp) {
                     break;
                 case 'm': {
                     track = std::make_shared<SdpTrack>();
+#ifdef ENABLE_RUST_PARSER
+                    ZlmSdpMedia media;
+                    if (zlm_sdp_media(opt_val.data(), opt_val.size(), false, &media) == 0) {
+                        auto pt = media.pt;
+                        auto port = media.port;
+                        auto type = opt_val.substr(media.media_type.offset, media.media_type.len);
+#else
                     int pt, port, port_count;
                     char rtp[16] = {0}, type[16];
                     if (4 == sscanf(opt_val.data(), " %15[^ ] %d %15[^ ] %d", type, &port, rtp, &pt) ||
                         5 == sscanf(opt_val.data(), " %15[^ ] %d/%d %15[^ ] %d", type, &port, &port_count, rtp, &pt)) {
+#endif
                         track->_pt = pt;
                         track->_samplerate = RtpPayload::getClockRate(pt);
                         track->_channel = RtpPayload::getAudioChannel(pt);
@@ -225,12 +250,18 @@ void SdpParser::load(const string &sdp) {
                     break;
                 }
                 case 'a': {
+#ifdef ENABLE_RUST_PARSER
+                    ZlmSdpAttribute attr;
+                    CHECK(zlm_sdp_attribute(opt_val.data(), opt_val.size(), false, &attr) == 0);
+                    track->_attr.emplace(opt_val.substr(attr.key.offset, attr.key.len), opt_val.substr(attr.value.offset, attr.value.len));
+#else
                     string attr = findSubString(opt_val.data(), nullptr, ":");
                     if (attr.empty()) {
                         track->_attr.emplace(opt_val, "");
                     } else {
                         track->_attr.emplace(attr, findSubString(opt_val.data(), ":", nullptr));
                     }
+#endif
                     break;
                 }
                 default: track->_other[opt] = opt_val; break;
@@ -266,16 +297,36 @@ void SdpParser::load(const string &sdp) {
 
         for (it = track._attr.find("rtpmap"); it != track._attr.end() && it->first == "rtpmap";) {
             auto &rtpmap = it->second;
+#ifdef ENABLE_RUST_PARSER
+            ZlmSdpRtpMap mapping;
+            if (zlm_sdp_rtpmap(rtpmap.data(), rtpmap.size(), false, &mapping) != 0) {
+                ++it;
+                continue;
+            }
+            auto pt = mapping.pt;
+#else
             int pt, samplerate, channel;
             char codec[16] = { 0 };
 
             sscanf(rtpmap.data(), "%d", &pt);
+#endif
             if (track._pt != pt && track._pt != 0xff) {
                 // pt不匹配  [AUTO-TRANSLATED:ce7abb0a]
                 // pt mismatch
                 it = track._attr.erase(it);
                 continue;
             }
+#ifdef ENABLE_RUST_PARSER
+            if (mapping.codec.len) {
+                track._codec.assign(rtpmap, mapping.codec.offset, mapping.codec.len);
+                track._samplerate = mapping.clock_rate;
+                if (mapping.has_channels) {
+                    track._channel = mapping.channels;
+                } else {
+                    track._pt = pt;
+                }
+            }
+#else
             if (4 == sscanf(rtpmap.data(), "%d %15[^/]/%d/%d", &pt, codec, &samplerate, &channel)) {
                 track._codec = codec;
                 track._samplerate = samplerate;
@@ -285,20 +336,34 @@ void SdpParser::load(const string &sdp) {
                 track._codec = codec;
                 track._samplerate = samplerate;
             }
+#endif
             ++it;
         }
 
         for (it = track._attr.find("fmtp"); it != track._attr.end() && it->first == "fmtp";) {
             auto &fmtp = it->second;
+#ifdef ENABLE_RUST_PARSER
+            ZlmSdpFmtp format;
+            if (zlm_sdp_fmtp(fmtp.data(), fmtp.size(), false, &format) != 0) {
+                ++it;
+                continue;
+            }
+            auto pt = format.pt;
+#else
             int pt;
             sscanf(fmtp.data(), "%d", &pt);
+#endif
             if (track._pt != pt && track._pt != 0xff) {
                 // pt不匹配  [AUTO-TRANSLATED:ce7abb0a]
                 // pt mismatch
                 it = track._attr.erase(it);
                 continue;
             }
+#ifdef ENABLE_RUST_PARSER
+            track._fmtp.assign(fmtp, format.params.offset, format.params.len);
+#else
             track._fmtp = findSubString(fmtp.data(), " ", nullptr);
+#endif
             ++it;
         }
 

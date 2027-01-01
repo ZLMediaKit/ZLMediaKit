@@ -10,6 +10,10 @@
 
 #include "RtcpFCI.h"
 #include "Util/logger.h"
+#ifdef ENABLE_RUST_PARSER
+#include <algorithm>
+#include <zlm_ffi.h>
+#endif
 
 using namespace std;
 using namespace toolkit;
@@ -21,6 +25,9 @@ void FCI_SLI::check(size_t size) {
 }
 
 FCI_SLI::FCI_SLI(uint16_t first, uint16_t number, uint8_t pic_id) {
+#ifdef ENABLE_RUST_PARSER
+    data = htonl(zlm_rtcp_sli_word(first, number, pic_id));
+#else
     // 13 bits
     first &= 0x1FFF;
     // 13 bits
@@ -29,6 +36,7 @@ FCI_SLI::FCI_SLI(uint16_t first, uint16_t number, uint8_t pic_id) {
     pic_id &= 0x3F;
     data = (first << 19) | (number << 6) | pic_id;
     data = htonl(data);
+#endif
 }
 
 uint16_t FCI_SLI::getFirst() const {
@@ -72,9 +80,13 @@ string FCI_FIR::dumpString() const {
 FCI_FIR::FCI_FIR(uint32_t ssrc, uint8_t seq_number, uint32_t reserved) {
     this->ssrc = htonl(ssrc);
     this->seq_number = seq_number;
+#ifdef ENABLE_RUST_PARSER
+    CHECK(zlm_rtcp_fir_reserved(reserved, this->reserved) == 0);
+#else
     this->reserved[0] = (reserved >> 16) & 0xFF;
     this->reserved[1] = (reserved >> 8) & 0xFF;
     this->reserved[2] = reserved & 0xFF;
+#endif
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -96,6 +108,10 @@ string FCI_REMB::create(const vector<uint32_t> &ssrcs, uint32_t bitrate) {
     FCI_REMB *thiz = (FCI_REMB *)ret.data();
     memcpy(thiz->magic, kRembMagic, sizeof(magic));
 
+#ifdef ENABLE_RUST_PARSER
+    const auto word = htonl(zlm_rtcp_remb_word(static_cast<uint8_t>(ssrcs.size()), bitrate));
+    memcpy(thiz->bitrate, &word, sizeof(word));
+#else
     /* bitrate --> BR Exp/BR Mantissa */
     uint8_t b = 0;
     uint8_t exp = 0;
@@ -118,6 +134,7 @@ string FCI_REMB::create(const vector<uint32_t> &ssrcs, uint32_t bitrate) {
     thiz->bitrate[2] = (uint8_t)(mantissa >> 8);
     // BR Mantissa (18 bits)
     thiz->bitrate[3] = (uint8_t)(mantissa);
+#endif
 
     // 设置ssrc列表  [AUTO-TRANSLATED:51a0df3a]
     // Set ssrc list
@@ -129,11 +146,15 @@ string FCI_REMB::create(const vector<uint32_t> &ssrcs, uint32_t bitrate) {
 }
 
 uint32_t FCI_REMB::getBitRate() const {
+#ifdef ENABLE_RUST_PARSER
+    return zlm_rtcp_remb_bps(bitrate[1], bitrate[2], bitrate[3]);
+#else
     uint8_t exp = (bitrate[1] >> 2) & 0x3F;
     uint32_t mantissa = (bitrate[1] & 0x03) << 16;
     mantissa += (bitrate[2] << 8);
     mantissa += (bitrate[3]);
     return mantissa << exp;
+#endif
 }
 
 vector<uint32_t> FCI_REMB::getSSRC() {
@@ -160,6 +181,11 @@ string FCI_REMB::dumpString() const {
 
 FCI_NACK::FCI_NACK(uint16_t pid_h, const vector<bool> &type) {
     assert(type.size() <= kBitSize);
+#ifdef ENABLE_RUST_PARSER
+    uint8_t flags[kBitSize] = {};
+    std::copy_n(type.begin(), std::min(type.size(), sizeof(flags)), flags);
+    auto blp_h = zlm_rtcp_nack_blp(flags);
+#else
     uint16_t blp_h = 0;
     int i = 0;
     for (auto item : type) {
@@ -168,6 +194,7 @@ FCI_NACK::FCI_NACK(uint16_t pid_h, const vector<bool> &type) {
         }
         ++i;
     }
+#endif
     blp = htons(blp_h);
     pid = htons(pid_h);
 }
@@ -185,6 +212,11 @@ uint16_t FCI_NACK::getBlp() const {
 }
 
 vector<bool> FCI_NACK::getBitArray() const {
+#ifdef ENABLE_RUST_PARSER
+    uint8_t flags[kBitSize + 1];
+    CHECK(zlm_rtcp_nack_flags(getBlp(), flags) == 0);
+    return vector<bool>(flags, flags + sizeof(flags));
+#else
     vector<bool> ret;
     ret.resize(kBitSize + 1);
     // nack第一个包丢包  [AUTO-TRANSLATED:357feeea]
@@ -196,6 +228,7 @@ vector<bool> FCI_NACK::getBitArray() const {
         ret[i + 1] = blp_h & (1 << i);
     }
     return ret;
+#endif
 }
 
 string FCI_NACK::dumpString() const {

@@ -11,9 +11,15 @@
 #ifndef ZLMEDIAKIT_RTPRECEIVER_H
 #define ZLMEDIAKIT_RTPRECEIVER_H
 
+#include "ZLMFeatures.h"
+
 #include <map>
 #include <string>
 #include <memory>
+#ifdef ENABLE_RUST_PARSER
+#include <type_traits>
+#include <zlm_ffi.h>
+#endif
 #include "Rtsp/Rtsp.h"
 #include "Extension/Frame.h"
 // for NtpStamp
@@ -70,7 +76,12 @@ public:
             _started = true;
             _next_seq = seq;
         }
+#ifdef ENABLE_RUST_PARSER
+        const auto window = sequenceWindow(seq);
+        if (window.ready) {
+#else
         if (seq == _next_seq) {
+#endif
             // 收到下一个seq  [AUTO-TRANSLATED:44960fea]
             // Receive the next seq
             output(seq, std::move(packet));
@@ -81,7 +92,11 @@ public:
             return;
         }
 
+#ifdef ENABLE_RUST_PARSER
+        if (window.rollback) {
+#else
         if (seq < _next_seq && !mayLooped(_next_seq, seq)) {
+#endif
             // 无回环风险, 缓存seq回退包  [AUTO-TRANSLATED:4200dd1b]
             // No loop risk, cache seq rollback packets
             _pkt_drop_cache_map.emplace(seq, std::move(packet));
@@ -98,7 +113,11 @@ public:
         }
         _pkt_sort_cache_map.emplace(seq, std::move(packet));
 
+#ifdef ENABLE_RUST_PARSER
+        if (_pkt_sort_cache_map.size() > _max_buffer_size || window.too_far || _ticker.elapsedTime() > _max_buffer_ms) {
+#else
         if (needForceFlush(seq)) {
+#endif
             forceFlush(_next_seq);
         }
     }
@@ -130,9 +149,19 @@ private:
         return ret;
     }
 
+#ifdef ENABLE_RUST_PARSER
+    ZlmSequenceWindow sequenceWindow(SEQ seq) {
+        if (std::is_same<SEQ, uint16_t>::value) {
+            return zlm_rtp_sequence_window(_next_seq, seq, _max_distance);
+        }
+        const bool may_loop = mayLooped(_next_seq, seq);
+        return {seq == _next_seq, seq < _next_seq && !may_loop, may_loop, distance(seq) > _max_distance};
+    }
+#else
     bool needForceFlush(SEQ seq) {
         return _pkt_sort_cache_map.size() > _max_buffer_size || distance(seq) > _max_distance || _ticker.elapsedTime() > _max_buffer_ms;
     }
+#endif
 
     void forceFlush(SEQ next_seq) {
         if (_pkt_sort_cache_map.empty()) {
@@ -155,7 +184,11 @@ private:
         // 删除距离next_seq太大的包  [AUTO-TRANSLATED:9e774c5e]
         // Delete packets that are too far away from next_seq
         for (auto it = _pkt_sort_cache_map.begin(); it != _pkt_sort_cache_map.end();) {
+#ifdef ENABLE_RUST_PARSER
+            if (sequenceWindow(it->first).too_far) {
+#else
             if (distance(it->first) > _max_distance) {
+#endif
                 it = _pkt_sort_cache_map.erase(it);
             } else {
                 ++it;
@@ -170,7 +203,11 @@ private:
             return;
         }
         auto it = _pkt_sort_cache_map.lower_bound(_next_seq);
+#ifdef ENABLE_RUST_PARSER
+        if (!sequenceWindow(_next_seq).may_loop) {
+#else
         if (!mayLooped(_next_seq, _next_seq)) {
+#endif
             // 无回环风险, 清空 < next_seq的值  [AUTO-TRANSLATED:10c77bf9]
             // No loop risk, clear values less than next_seq
             it = _pkt_sort_cache_map.erase(_pkt_sort_cache_map.begin(), it);

@@ -1,0 +1,4 @@
+#pragma once
+
+// Keep the installed C++ class layout in sync with the library.
+#cmakedefine ENABLE_RUST_PARSER 1

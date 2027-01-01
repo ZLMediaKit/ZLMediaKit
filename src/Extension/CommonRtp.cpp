@@ -9,6 +9,10 @@
  */
 
 #include "CommonRtp.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#include <cstring>
+#endif
 
 using namespace mediakit;
 
@@ -36,7 +40,13 @@ bool CommonRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool){
     auto stamp = rtp->getStamp();
     auto seq = rtp->getSeq();
 
+#ifdef ENABLE_RUST_PARSER
+    auto boundary = zlm_payload_common_boundary(_last_stamp != stamp, _frame->_buffer.size(), _max_frame_size,
+                                                _last_seq, seq, _drop_flag, rtp->getHeader()->mark);
+    if (boundary.reset) {
+#else
     if (_last_stamp != stamp || _frame->_buffer.size() > _max_frame_size) {
+#endif
         // 时间戳发生变化或者缓存超过MAX_FRAME_SIZE，则清空上帧数据  [AUTO-TRANSLATED:96f15576]
         // If the timestamp changes or the cache exceeds MAX_FRAME_SIZE, clear the previous frame data
         if (!_frame->_buffer.empty()) {
@@ -50,6 +60,17 @@ bool CommonRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool){
         obtainFrame();
         _frame->_dts = rtp->getStampMS();
         _last_stamp = stamp;
+#ifdef ENABLE_RUST_PARSER
+    } else if (boundary.lost) {
+        WarnL << "rtp丢包:" << _last_seq << " -> " << seq;
+        _frame->_buffer.clear();
+    }
+    if (boundary.append) {
+        _frame->_buffer.append((char *)payload, payload_size);
+    }
+    _last_seq = seq;
+    _drop_flag = boundary.dropping;
+#else
         _drop_flag = false;
     } else if (_last_seq != 0 && (uint16_t)(_last_seq + 1) != seq) {
         // 时间戳未发生变化，但是seq却不连续，说明中间rtp丢包了，那么整帧应该废弃  [AUTO-TRANSLATED:577bf835]
@@ -68,15 +89,42 @@ bool CommonRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool){
     if (_drop_flag && rtp->getHeader()->mark) {
         _drop_flag = false;
     }
+#endif
     return false;
 }
 
 ////////////////////////////////////////////////////////////////
 
+#ifdef ENABLE_RUST_PARSER
+bool mediakit::sendRtpFragments(RtpCodec &encoder, CodecId codec, TrackType track, const char *data, size_t size,
+                                uint64_t stamp, bool key, bool discardable, uint16_t picture_id) {
+    const auto budget = encoder.getRtpInfo().getMaxSize();
+    for (size_t offset = 0; offset < size;) {
+        ZlmPayloadFragment part;
+        if (zlm_payload_fragment(codec, size, offset, budget, key, discardable, picture_id, &part) < 0) {
+            return false;
+        }
+        auto packet = encoder.getRtpInfo().makeRtp(track, part.header_size ? nullptr : data + offset,
+                                                   part.header_size + part.size, part.marker, stamp);
+        if (part.header_size) {
+            auto payload = packet->getPayload();
+            std::memcpy(payload, part.header, part.header_size);
+            std::memcpy(payload + part.header_size, data + offset, part.size);
+        }
+        encoder.RtpCodec::inputRtp(packet, part.key_pos);
+        offset += part.size;
+    }
+    return true;
+}
+#endif
+
 bool CommonRtpEncoder::inputFrame(const Frame::Ptr &frame){
     auto stamp = frame->pts();
     auto ptr = frame->data() + frame->prefixSize();
     auto len = frame->size() - frame->prefixSize();
+#ifdef ENABLE_RUST_PARSER
+    return len > 0 && sendRtpFragments(*this, CodecInvalid, frame->getTrackType(), ptr, len, stamp, frame->keyFrame());
+#else
     auto remain_size = len;
     auto max_size = getRtpInfo().getMaxSize();
     bool is_key = frame->keyFrame();
@@ -95,4 +143,5 @@ bool CommonRtpEncoder::inputFrame(const Frame::Ptr &frame){
         is_key = false;
     }
     return len > 0;
+#endif
 }

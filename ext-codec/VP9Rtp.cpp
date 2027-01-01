@@ -11,9 +11,14 @@
 #include "VP9Rtp.h"
 #include "Extension/Frame.h"
 #include "Common/config.h"
+#ifdef ENABLE_RUST_PARSER
+#include "Extension/CommonRtp.h"
+#include <zlm_ffi.h>
+#endif
 
 namespace mediakit{
 
+#ifndef ENABLE_RUST_PARSER
 const int16_t kNoPictureId = -1;
 const int8_t  kNoTl0PicIdx = -1;
 const uint8_t kNoTemporalIdx = 0xFF;
@@ -216,6 +221,8 @@ int RTPPayloadVP9::parse(const unsigned char *data, int dataLength) {
 
 
 ////////////////////////////////////////////////////
+#endif
+
 VP9RtpDecoder::VP9RtpDecoder() {
     obtainFrame();
 }
@@ -245,11 +252,16 @@ bool VP9RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     auto stamp = rtp->getStampMS();
     auto seq = rtp->getSeq();
 
+#ifdef ENABLE_RUST_PARSER
+    ZlmPayloadDescriptor desc;
+    if (zlm_payload_descriptor(CodecVP9, payload, payload_size, rtp->getHeader()->mark, &desc) < 0) {
+#else
     RTPPayloadVP9 info;
     int offset = info.parse(payload, payload_size);
     // Keep this independent of the parser's internal checks: a successful
     // descriptor must still leave at least one byte of VP9 frame payload.
     if (offset < 0 || static_cast<size_t>(offset) >= payload_size) {
+#endif
         WarnL << "VP9 RTP payload parse failed, seq:" << seq;
         _gop_dropped = true;
         _frame_drop = true;
@@ -257,7 +269,12 @@ bool VP9RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         return false;
     }
     // InfoL << rtp->dumpString() << "\n" << info.dump();
+#ifdef ENABLE_RUST_PARSER
+    auto offset = desc.size;
+    bool start = desc.start;
+#else
     bool start = info.beginningOfLayerFrame;
+#endif
     if (start) {
         if (!_frame_drop) {
             // 上一帧尚未结束又收到起始包,按丢帧处理
@@ -292,13 +309,21 @@ bool VP9RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     }
     // Append data
     _frame->_buffer.append((char *)payload + offset, payload_len);
+#ifdef ENABLE_RUST_PARSER
+    if (desc.end) {
+#else
     if (info.endingOfLayerFrame) { // rtp->getHeader()->mark
+#endif
         // 确保下一个包必须是beginningOfLayerFrame
         _frame_drop = true;
         // 该帧最后一个rtp包,输出frame
         outputFrame(rtp);
     }
+#ifdef ENABLE_RUST_PARSER
+    return desc.key_pos;
+#else
     return info.keyFrame();
+#endif
 }
 
 void VP9RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp) {
@@ -327,6 +352,11 @@ void VP9RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp) {
 ////////////////////////////////////////////////////////////////////////
 
 bool VP9RtpEncoder::inputFrame(const Frame::Ptr &frame) {
+#ifdef ENABLE_RUST_PARSER
+    _pic_id = (_pic_id + 1) & 0x7FFF;
+    return sendRtpFragments(*this, CodecVP9, TrackVideo, frame->data() + frame->prefixSize(),
+                            frame->size() - frame->prefixSize(), frame->pts(), frame->keyFrame(), false, _pic_id);
+#else
     uint8_t header[20] = { 0 };
     int nheader = 1;
     header[0] = kBBit;
@@ -365,6 +395,7 @@ bool VP9RtpEncoder::inputFrame(const Frame::Ptr &frame) {
         header[0] &= (~kBBit); //  Clear 'Begin of partition' bit.
     }
     return true;
+#endif
 }
 
 } // namespace mediakit

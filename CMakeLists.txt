@@ -52,7 +52,7 @@ option(ENABLE_MYSQL "Enable MySQL" OFF)
 option(ENABLE_OPENSSL "Enable OpenSSL" ON)
 option(ENABLE_PLAYER "Enable Player" ON)
 option(ENABLE_RTPPROXY "Enable RTPPROXY" ON)
-option(ENABLE_RUST_PARSER "Use the ZLMRust parser for incoming RTP" OFF)
+option(ENABLE_RUST_PARSER "Use ZLMRust for RTP, protocol parsing and media packaging" OFF)
 option(ENABLE_SERVER "Enable Server" ON)
 option(ENABLE_SERVER_LIB "Enable server as android static library" OFF)
 option(ENABLE_SRT "Enable SRT" ON)
@@ -113,7 +113,11 @@ string(TOLOWER ${CMAKE_SYSTEM_NAME} SYSTEM_NAME_LOWER)
 # Windows 也不再区分 32/64
 # Set the output directory, including bin, lib and other files
 # Windows no longer distinguishes 32/64
-set(OUTPUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/release/${SYSTEM_NAME_LOWER}/${CMAKE_BUILD_TYPE})
+if(NOT DEFINED OUTPUT_DIR)
+  set(OUTPUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/release/${SYSTEM_NAME_LOWER}/${CMAKE_BUILD_TYPE})
+elseif(NOT IS_ABSOLUTE "${OUTPUT_DIR}")
+  get_filename_component(OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/${OUTPUT_DIR}" ABSOLUTE)
+endif()
 set(LIBRARY_OUTPUT_PATH    ${OUTPUT_DIR})
 set(EXECUTABLE_OUTPUT_PATH ${OUTPUT_DIR})
 
@@ -374,8 +378,8 @@ if(ENABLE_MEM_DEBUG)
 endif()
 
 if(ENABLE_ASAN)
-  list(APPEND COMPILE_OPTIONS_DEFAULT
-    "-fsanitize=address;-fno-omit-frame-pointer")
+  # Code sharing libc++ containers (including ZLToolKit and mk_api) needs identical ASan annotations.
+  add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
   # https://github.com/google/sanitizers/wiki/AddressSanitizer#using-addresssanitizer
   # > In order to use AddressSanitizer you will need to
   # > compile and link your program using clang with the -fsanitize=address switch.
