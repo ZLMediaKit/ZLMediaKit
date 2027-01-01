@@ -533,6 +533,7 @@ void testFailureRateWithOccupiedPorts() {
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     // 只用一个poller线程，否则每次等待socket关闭都要等待所有线程，机器繁忙时很慢
     // Use only one poller thread, otherwise waiting for the sockets to be closed waits for all the threads each time, which is slow on a busy
     // machine
