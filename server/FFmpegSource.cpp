@@ -180,45 +180,62 @@ void FFmpegSource::findAsync(int maxWaitMS, const function<void(const MediaSourc
         return;
     }
 
-    void *listener_tag = this;
+    weak_ptr<FFmpegSource> weakSelf = shared_from_this();
+    if (!_poller->isCurrentThread()) {
+        // 在自己的线程等待，使定时器、监听的添加与取消都在同一个线程执行
+        // Wait in its own thread, so that the timer and the listener are added and removed in the same thread
+        _poller->async([weakSelf, maxWaitMS, cb]() {
+            if (auto strongSelf = weakSelf.lock()) {
+                strongSelf->findAsync(maxWaitMS, cb);
+            }
+        }, false);
+        return;
+    }
+
+    // 本次等待是否已经结束，同时作为监听标记；不能使用this，因为可能同时有多次等待，且本对象释放后其地址可能被新对象重用
+    // Whether this wait has ended, it is also the listener tag; "this" can not be used, because there may be several waits at the same time, and
+    // the address of this object may be reused by a new one after it is released
+    auto ended = std::make_shared<bool>(false);
     // 若干秒后执行等待媒体注册超时回调  [AUTO-TRANSLATED:71010a04]
     // Execute the media registration timeout callback after a few seconds
-    auto onRegistTimeout = _poller->doDelayTask(maxWaitMS, [cb, listener_tag]() {
+    auto onRegistTimeout = _poller->doDelayTask(maxWaitMS, [cb, ended]() {
+        *ended = true;
         // 取消监听该事件  [AUTO-TRANSLATED:31297323]
         // Cancel listening to this event
-        NoticeCenter::Instance().delListener(listener_tag, Broadcast::kBroadcastMediaChanged);
+        NoticeCenter::Instance().delListener(ended.get(), Broadcast::kBroadcastMediaChanged);
         cb(nullptr);
         return 0;
     });
 
-    weak_ptr<FFmpegSource> weakSelf = shared_from_this();
-    auto onRegist = [listener_tag, weakSelf, cb, onRegistTimeout](BroadcastMediaChangedArgs) {
-        auto strongSelf = weakSelf.lock();
-        if (!strongSelf) {
-            // 本身已经销毁，取消延时任务  [AUTO-TRANSLATED:cc2e420f]
-            // Self has been destroyed, cancel the delayed task
-            onRegistTimeout->cancel();
-            NoticeCenter::Instance().delListener(listener_tag, Broadcast::kBroadcastMediaChanged);
-            return;
+    // 结束等待，防止多次回调；只能在自己的线程执行，因为延时任务不能在多个线程同时取消
+    // End the wait to prevent multiple callbacks; it can only be executed in its own thread, because the delayed task can not be cancelled in
+    // several threads at the same time
+    auto endWait = [ended, onRegistTimeout]() -> bool {
+        if (*ended) {
+            return false;
         }
+        *ended = true;
+        onRegistTimeout->cancel();
+        NoticeCenter::Instance().delListener(ended.get(), Broadcast::kBroadcastMediaChanged);
+        return true;
+    };
 
-        if (!bRegist || sender.getSchema() != strongSelf->_media_info.schema ||
-            !equalMediaTuple(sender.getMediaTuple(), strongSelf->_media_info)) {
+    auto poller = _poller;
+    auto info = _media_info;
+    auto onRegist = [weakSelf, poller, info, endWait, cb](BroadcastMediaChangedArgs) {
+        if (!weakSelf.expired() &&
+            (!bRegist || sender.getSchema() != info.schema || !equalMediaTuple(sender.getMediaTuple(), info))) {
             // 不是自己感兴趣的事件，忽略之  [AUTO-TRANSLATED:f61f5668]
             // Not an event of interest, ignore it
             return;
         }
 
-        // 查找的流终于注册上了；取消延时任务，防止多次回调  [AUTO-TRANSLATED:66fc5abf]
-        // The stream you are looking for is finally registered; cancel the delayed task to prevent multiple callbacks
-        onRegistTimeout->cancel();
-        // 取消事件监听  [AUTO-TRANSLATED:c722acb6]
-        // Cancel event listening
-        NoticeCenter::Instance().delListener(listener_tag, Broadcast::kBroadcastMediaChanged);
-
-        // 切换到自己的线程再回复  [AUTO-TRANSLATED:3b630c64]
-        // Switch to your own thread and then reply
-        strongSelf->_poller->async([weakSelf, cb]() {
+        // 查找的流终于注册上了，或者本身已经销毁；切换到自己的线程再结束等待并回复
+        // The stream you are looking for is finally registered, or self has been destroyed; switch to its own thread, then end the wait and reply
+        poller->async([weakSelf, endWait, cb]() {
+            if (!endWait()) {
+                return;
+            }
             if (auto strongSelf = weakSelf.lock()) {
                 // 再找一遍媒体源，一般能找到  [AUTO-TRANSLATED:f0b81977]
                 // Find the media source again, usually you can find it
@@ -228,7 +245,14 @@ void FFmpegSource::findAsync(int maxWaitMS, const function<void(const MediaSourc
     };
     // 监听媒体注册事件  [AUTO-TRANSLATED:ea3e763b]
     // Listen to media registration events
-    NoticeCenter::Instance().addListener(listener_tag, Broadcast::kBroadcastMediaChanged, onRegist);
+    NoticeCenter::Instance().addListener(ended.get(), Broadcast::kBroadcastMediaChanged, onRegist);
+
+    // 流可能在查找之后、添加监听之前注册，这时收不到事件，所以再找一遍
+    // The stream may be registered after it was searched and before the listener is added, then no event is received, so find it again
+    src = MediaSource::find(info.schema, info.vhost, info.app, info.stream);
+    if (src && endWait()) {
+        cb(src);
+    }
 }
 
 /**

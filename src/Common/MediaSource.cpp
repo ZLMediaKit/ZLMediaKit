@@ -453,8 +453,18 @@ static void findAsync_l(const MediaInfo &info, const std::shared_ptr<Session> &s
         return;
     }
 
+    if (!poller->isCurrentThread()) {
+        // 在会话所属线程等待，使定时器、监听的添加与取消都在同一个线程执行；否则定时器可能先于添加监听执行，导致监听残留
+        // Wait in the thread of the session, so that the timer and the listener are added and removed in the same thread; otherwise the timer may
+        // be executed before the listener is added, and the listener would remain
+        poller->async([info, session, cb]() { findAsync_l(info, session, true, cb, false); }, false);
+        return;
+    }
+
     GET_CONFIG(int, maxWaitMS, General::kMaxStreamWaitTimeMS);
-    void *listener_tag = session.get();
+    // 同时作为本次等待的监听标记；不能使用会话的指针，因为同一会话可能同时等待多个流，且会话释放后其地址可能被新会话重用
+    // It is also the listener tag of this wait; the pointer of the session can not be used, because a session may wait for several streams at
+    // the same time, and its address may be reused by a new session after it is released
     std::shared_ptr<atomic_flag> invoked(new atomic_flag{false});
     auto cb_once = [cb, invoked](const MediaSource::Ptr &src) {
         if (invoked->test_and_set()) {
@@ -465,21 +475,33 @@ static void findAsync_l(const MediaInfo &info, const std::shared_ptr<Session> &s
         cb(src);
     };
 
-    auto on_timeout = poller->doDelayTask(maxWaitMS, [cb_once, listener_tag]() {
+    // 会话断开时没有通知，所以至少每秒检查一次，断开后不再等待；否则播放器反复重连时，残留的监听会拖慢所有流的注册
+    // There is no notification when the session is disconnected, so check it at least once a second, and stop waiting after that; otherwise the
+    // remaining listeners slow down the registration of all streams, if players keep reconnecting
+    static constexpr int kCheckIntervalMS = 1000;
+    // 重新加载配置时maxWaitMS会被其他线程修改，只读取一次
+    // maxWaitMS is changed by another thread when the configuration is reloaded, so read it only once
+    int wait_ms = maxWaitMS;
+    auto deadline = getCurrentMillisecond() + wait_ms;
+    auto on_timeout = poller->doDelayTask(min(wait_ms, kCheckIntervalMS), [weak_session, deadline, cb_once, invoked]() -> uint64_t {
+        auto now = getCurrentMillisecond();
+        if (now < deadline && !weak_session.expired()) {
+            return min<uint64_t>(deadline - now, kCheckIntervalMS);
+        }
         // 最多等待一定时间，如在这个时间内，流还未注册上，则返回空  [AUTO-TRANSLATED:e8851208]
         // Wait for a certain amount of time at most, if the stream is not registered within this time, return empty
-        NoticeCenter::Instance().delListener(listener_tag, Broadcast::kBroadcastMediaChanged);
+        NoticeCenter::Instance().delListener(invoked.get(), Broadcast::kBroadcastMediaChanged);
         cb_once(nullptr);
         return 0;
     });
 
-    auto cancel_all = [on_timeout, listener_tag]() {
+    auto cancel_all = [on_timeout, invoked]() {
         // 取消延时任务，防止多次回调  [AUTO-TRANSLATED:42988b9c]
         // Cancel the delayed task to prevent multiple callbacks
         on_timeout->cancel();
         // 取消媒体注册事件监听  [AUTO-TRANSLATED:efb9aacb]
         // Cancel the media registration event listener
-        NoticeCenter::Instance().delListener(listener_tag, Broadcast::kBroadcastMediaChanged);
+        NoticeCenter::Instance().delListener(invoked.get(), Broadcast::kBroadcastMediaChanged);
     };
 
     auto on_register = [weak_session, info, cb_once, cancel_all, poller](BroadcastMediaChangedArgs) {
@@ -506,7 +528,16 @@ static void findAsync_l(const MediaInfo &info, const std::shared_ptr<Session> &s
 
     // 监听媒体注册事件  [AUTO-TRANSLATED:9cf13779]
     // Listen for media registration events
-    NoticeCenter::Instance().addListener(listener_tag, Broadcast::kBroadcastMediaChanged, on_register);
+    NoticeCenter::Instance().addListener(invoked.get(), Broadcast::kBroadcastMediaChanged, on_register);
+
+    // 流可能在查找之后、添加监听之前注册，这时收不到事件，所以再找一遍
+    // The stream may be registered after it was searched and before the listener is added, then no event is received, so find it again
+    src = find_l(info.schema, info.vhost, info.app, info.stream, false);
+    if (src) {
+        cancel_all();
+        cb_once(src);
+        return;
+    }
 
     function<void()> close_player = [cb_once, cancel_all, poller]() {
         poller->async([cancel_all, cb_once]() {

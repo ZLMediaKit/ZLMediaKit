@@ -43,6 +43,7 @@ set(GATING_TESTS
   test_api_secret
   test_av1_rtmp
   test_dts_generator
+  test_find_async
   test_amf
   test_h26x_short_frame
   test_rtp_sei_dts
@@ -156,4 +157,11 @@ endif()
 if(TARGET test_rtp_pcap)
   target_include_directories(test_rtp_pcap SYSTEM PRIVATE ${PCAP_INCLUDE_DIRS})
   target_link_libraries(test_rtp_pcap  ${PCAP_LIBRARIES})
+endif()
+
+if(TARGET test_find_async)
+  target_sources(test_find_async PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../server/FFmpegSource.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../server/Process.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../server/System.cpp)
 endif()
