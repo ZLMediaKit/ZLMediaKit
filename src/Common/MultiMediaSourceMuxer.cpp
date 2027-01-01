@@ -483,7 +483,6 @@ std::string MultiMediaSourceMuxer::startRecord(const std::string &file_path, int
                     }
                     if (frame->dts() < now_dts + forward_time_ms) {
                         pos = it.base();
-                        ++pos;
                         break;
                     }
                 }

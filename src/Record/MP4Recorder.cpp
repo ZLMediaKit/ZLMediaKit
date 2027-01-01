@@ -33,7 +33,6 @@ MP4Recorder::MP4Recorder(const MediaTuple &tuple, const string &path, size_t max
 
 MP4Recorder::~MP4Recorder() {
     try {
-        flush();
         closeFile();
     } catch (std::exception &ex) {
         WarnL << ex.what();
@@ -105,6 +104,9 @@ void MP4Recorder::asyncClose() {
 
 void MP4Recorder::closeFile() {
     if (_muxer) {
+        // 先写入缓存的最后一帧，录制时长才包含它
+        // Write the last cached frame first, so that it is included in the recorded duration
+        flush();
         asyncClose();
         _muxer = nullptr;
     }
