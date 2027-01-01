@@ -45,6 +45,7 @@ set(GATING_TESTS
   test_dts_generator
   test_amf
   test_h26x_short_frame
+  test_fmp4_sample_duration
   test_rtp_sei_dts
   test_hls_cookie_data
   test_hls_master_playlist
