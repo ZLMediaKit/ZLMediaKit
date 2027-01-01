@@ -208,6 +208,7 @@ int play(Client &client, const string &url, const string &header, Source &src, i
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     // 每个rtp立即写入gop缓存
     // Each rtp packet is written to the gop cache at once
     mINI::Instance()[Rtsp::kLowLatency] = 1;
