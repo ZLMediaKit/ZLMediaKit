@@ -179,8 +179,13 @@ void WebRtcClient::doNegotiateWhepOrWhip() {
             strong_self->onResult(SockException(Err_other, response.content()));
             return;
         }
-        strong_self->_transport->setAnswerSdp(response.content());
-        strong_self->onNegotiateFinish();
+        try {
+            strong_self->_transport->setAnswerSdp(response.content());
+            strong_self->onNegotiateFinish();
+        } catch (const std::exception &err) {
+            WarnL << "setAnswerSdp failed: " << err.what();
+            strong_self->onResult(SockException(Err_other, err.what()));
+        }
     }, getTimeOutSec());
 }
 
@@ -234,8 +239,13 @@ void WebRtcClient::checkIn() {
             return;
         }
 
-        strong_self->_transport->setAnswerSdp(answer);
-        strong_self->onNegotiateFinish();
+        try {
+            strong_self->_transport->setAnswerSdp(answer);
+            strong_self->onNegotiateFinish();
+        } catch (const std::exception &err) {
+            WarnL << "setAnswerSdp failed: " << err.what();
+            strong_self->onResult(SockException(Err_other, err.what()));
+        }
     }, getTimeOutSec());
 }
 

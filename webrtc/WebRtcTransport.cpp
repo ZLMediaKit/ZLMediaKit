@@ -399,6 +399,9 @@ void WebRtcTransport::connectivityCheckForSFU() {
     auto answer_sdp = answerSdp();
     // TODO: 暂不支持每个媒体源,RTP,RTCP独立的candidates
     for (auto &media : answer_sdp->media) {
+        if (!media.isActive()) {
+            continue;
+        }
         for (auto &item : media.candidate) {
             auto candidate = makeCandidateInfoBySdpAttr(item, media.ice_ufrag, media.ice_pwd);
             _ice_agent->gatheringCandidate(candidate, false, false);
@@ -409,11 +412,29 @@ void WebRtcTransport::connectivityCheckForSFU() {
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+static const RtcMedia *findFirstActiveMedia(const RtcSession &session) {
+    if (session.media.empty()) {
+        return nullptr;
+    }
+    for (const auto &media : session.media) {
+        if (media.isActive()) {
+            return &media;
+        }
+    }
+    return &session.media[0];
+}
+
 void WebRtcTransport::onIceTransportCompleted() {
     InfoL << getIdentifier();
 
+    if (_ex) {
+        return;
+    }
     if (!_answer_sdp) {
         onShutdown(SockException(Err_other, "answer sdp not ready"));
+        return;
+    }
+    if (!_dtls_transport) {
         return;
     }
 
@@ -434,8 +455,10 @@ void WebRtcTransport::onIceTransportCompleted() {
         return true;
     }, getPoller());
 
-    if ((getRole() == Role::PEER && _answer_sdp->media[0].role == DtlsRole::passive)
-        || (getRole() == Role::CLIENT && _answer_sdp->media[0].role == DtlsRole::active)) {
+    const auto *active_media = findFirstActiveMedia(*_answer_sdp);
+    const auto answer_role = active_media ? active_media->role : DtlsRole::invalid;
+    if ((getRole() == Role::PEER && answer_role == DtlsRole::passive)
+        || (getRole() == Role::CLIENT && answer_role == DtlsRole::active)) {
         _dtls_transport->Run(RTC::DtlsTransport::Role::SERVER);
     } else {
         _dtls_transport->Run(RTC::DtlsTransport::Role::CLIENT);
@@ -453,6 +476,9 @@ void WebRtcTransport::onIceTransportSelectedTuple(const IceTransport::Pair::Ptr&
 }
 
 void WebRtcTransport::onIceTransportGatheringCandidate(const IceTransport::Pair::Ptr &pair, const CandidateInfo &candidate) {
+    if (_ex) {
+        return;
+    }
     InfoL << getIdentifier() << " get local candidate type " << candidate.dumpString();
     if (_on_gathering_candidate) {
         auto type = mappingCandidateTypeEnum2Str(candidate._type);
@@ -475,17 +501,34 @@ void WebRtcTransport::OnDtlsTransportConnected(
     const RTC::DtlsTransport *dtlsTransport, RTC::SrtpSession::CryptoSuite srtpCryptoSuite, uint8_t *srtpLocalKey,
     size_t srtpLocalKeyLen, uint8_t *srtpRemoteKey, size_t srtpRemoteKeyLen, std::string &remoteCert) {
     InfoL << getIdentifier();
-    _srtp_session_send = std::make_shared<RTC::SrtpSession>(
-        RTC::SrtpSession::Type::OUTBOUND, srtpCryptoSuite, srtpLocalKey, srtpLocalKeyLen);
-    _srtp_session_recv = std::make_shared<RTC::SrtpSession>(
-        RTC::SrtpSession::Type::INBOUND, srtpCryptoSuite, srtpRemoteKey, srtpRemoteKeyLen);
+    if (_ex || !_answer_sdp) {
+        return;
+    }
+    try {
+        auto srtp_send = std::make_shared<RTC::SrtpSession>(
+            RTC::SrtpSession::Type::OUTBOUND, srtpCryptoSuite, srtpLocalKey, srtpLocalKeyLen);
+        auto srtp_recv = std::make_shared<RTC::SrtpSession>(
+            RTC::SrtpSession::Type::INBOUND, srtpCryptoSuite, srtpRemoteKey, srtpRemoteKeyLen);
 #ifdef ENABLE_SCTP
-    _sctp = std::make_shared<RTC::SctpAssociationImp>(getPoller(), this, 128, 128, 262144, true);
-    _sctp->TransportConnected();
+        auto sctp = std::make_shared<RTC::SctpAssociationImp>(getPoller(), this, 128, 128, 262144, true);
 #endif
-    onStartWebRTC();
-    if (_on_start) {
-        _on_start();
+        _srtp_session_send = std::move(srtp_send);
+        _srtp_session_recv = std::move(srtp_recv);
+#ifdef ENABLE_SCTP
+        _sctp = std::move(sctp);
+        _sctp->TransportConnected();
+#endif
+        onStartWebRTC();
+        if (_on_start) {
+            _on_start();
+        }
+    } catch (...) {
+#ifdef ENABLE_SCTP
+        _sctp = nullptr;
+#endif
+        _srtp_session_send = nullptr;
+        _srtp_session_recv = nullptr;
+        throw;
     }
 }
 
@@ -501,11 +544,19 @@ struct DtlsHeader {
 #pragma pack(pop)
 
 void WebRtcTransport::OnDtlsTransportSendData(const RTC::DtlsTransport *dtlsTransport, const uint8_t *data, size_t len) {
+    if (!data || len == 0) {
+        return;
+    }
     size_t offset = 0;
-    while (offset < len) {
+    const size_t header_size = offsetof(DtlsHeader, payload);
+    while (offset + header_size <= len) {
         auto *header = reinterpret_cast<const DtlsHeader *>(data + offset);
-        auto length = ntohs(header->length) + offsetof(DtlsHeader, payload);
-        sendSockData((char *)data + offset, length);
+        size_t length = static_cast<size_t>(ntohs(header->length)) + header_size;
+        if (length > len - offset) {
+            WarnL << "Drop truncated outgoing DTLS record, declared:" << length << ", remain:" << (len - offset);
+            break;
+        }
+        sendSockData((const char *)data + offset, length);
         offset += length;
     }
 }
@@ -526,7 +577,21 @@ void WebRtcTransport::OnDtlsTransportClosed(const RTC::DtlsTransport *dtlsTransp
 
 void WebRtcTransport::OnDtlsTransportApplicationDataReceived(
     const RTC::DtlsTransport *dtlsTransport, const uint8_t *data, size_t len) {
+    if (_ex) {
+        return;
+    }
+    if (!dtlsTransport || dtlsTransport->GetState() != RTC::DtlsTransport::DtlsState::CONNECTED) {
+        WarnL << "Ignore DTLS application data before DTLS connected";
+        return;
+    }
+    if (!data || len == 0) {
+        return;
+    }
 #ifdef ENABLE_SCTP
+    if (!_sctp) {
+        WarnL << "Ignore DTLS application data when SCTP is not initialized";
+        return;
+    }
     _sctp->ProcessSctpData(data, len);
 #else
     InfoL << hexdump(data, len);
@@ -573,6 +638,10 @@ void WebRtcTransport::OnSctpAssociationClosed(RTC::SctpAssociation *sctpAssociat
 
 void WebRtcTransport::OnSctpAssociationSendData(
     RTC::SctpAssociation *sctpAssociation, const uint8_t *data, size_t len) {
+    if (!_dtls_transport || _dtls_transport->GetState() != RTC::DtlsTransport::DtlsState::CONNECTED) {
+        WarnL << "Ignore SCTP send data while DTLS is not connected";
+        return;
+    }
     try {
         NOTICE_EMIT(BroadcastRtcSctpSendArgs, Broadcast::kBroadcastRtcSctpSend, *this, data, len);
     } catch (std::exception &ex) {
@@ -588,7 +657,9 @@ void WebRtcTransport::OnSctpAssociationMessageReceived(
     params.streamId = streamId;
 
     GET_CONFIG(bool, datachannel_echo, Rtc::kDataChannelEcho);
-    if (datachannel_echo) {
+    if (datachannel_echo && _sctp && _dtls_transport
+        && _dtls_transport->GetState() == RTC::DtlsTransport::DtlsState::CONNECTED
+        && len <= _sctp->GetMaxSctpMessageSize()) {
         // 回显数据  [AUTO-TRANSLATED:7868d3a4]
         // Echo data
         _sctp->SendSctpMessage(params, ppid, msg, len);
@@ -604,11 +675,16 @@ void WebRtcTransport::OnSctpAssociationMessageReceived(
 
 void WebRtcTransport::sendDatachannel(uint16_t streamId, uint32_t ppid, const char *msg, size_t len) {
 #ifdef ENABLE_SCTP
-    if (_sctp) {
-        RTC::SctpStreamParameters params;
-        params.streamId = streamId;
-        _sctp->SendSctpMessage(params, ppid, (uint8_t *)msg, len);
+    if (!_sctp || !_dtls_transport || _dtls_transport->GetState() != RTC::DtlsTransport::DtlsState::CONNECTED) {
+        return;
     }
+    if ((!msg && len > 0) || len > _sctp->GetMaxSctpMessageSize()) {
+        WarnL << "Drop invalid SCTP message, size:" << len;
+        return;
+    }
+    RTC::SctpStreamParameters params;
+    params.streamId = streamId;
+    _sctp->SendSctpMessage(params, ppid, (const uint8_t *)msg, len);
 #else
     WarnL << "WebRTC datachannel disabled!";
 #endif
@@ -678,16 +754,54 @@ string getFingerprint(const string &algorithm_str, const std::shared_ptr<RTC::Dt
 void WebRtcTransport::setRemoteDtlsFingerprint(SdpType type, const RtcSession &remote) {
     // 设置远端dtls签名  [AUTO-TRANSLATED:746d5f9c]
     // Set remote dtls signature
-    auto &media = (type == SdpType::answer) ? _answer_sdp->media[0] : _offer_sdp->media[0];
-    RTC::DtlsTransport::Fingerprint remote_fingerprint;
-    remote_fingerprint.algorithm = RTC::DtlsTransport::GetFingerprintAlgorithm(media.fingerprint.algorithm);
-    remote_fingerprint.value = media.fingerprint.hash;
-    _dtls_transport->SetRemoteFingerprint(remote_fingerprint);
+    (void)type;
+    if (!_dtls_transport) {
+        throw std::runtime_error("dtls transport not initialized");
+    }
+    if (remote.media.empty()) {
+        throw std::invalid_argument("remote sdp has no media descriptions");
+    }
+
+    bool found = false;
+    RTC::DtlsTransport::Fingerprint selected_fingerprint;
+    for (size_t i = 0; i < remote.media.size(); ++i) {
+        const auto &media = remote.media[i];
+        if (!media.isActive()) {
+            continue;
+        }
+        RTC::DtlsTransport::Fingerprint candidate;
+        candidate.algorithm = RTC::DtlsTransport::GetFingerprintAlgorithm(media.fingerprint.algorithm);
+        candidate.value = media.fingerprint.hash;
+        if (!RTC::DtlsTransport::IsValidFingerprint(candidate)) {
+            throw std::invalid_argument("invalid or missing remote dtls fingerprint");
+        }
+        for (size_t j = 0; j < candidate.value.size(); ++j) {
+            candidate.value[j] = static_cast<char>(std::toupper(static_cast<unsigned char>(candidate.value[j])));
+        }
+        if (!found) {
+            selected_fingerprint = candidate;
+            found = true;
+        } else if (candidate.algorithm != selected_fingerprint.algorithm
+                   || candidate.value != selected_fingerprint.value) {
+            throw std::invalid_argument("conflicting dtls fingerprints across bundled media sections");
+        }
+    }
+
+    if (!found || !_dtls_transport->SetRemoteFingerprint(selected_fingerprint)) {
+        throw std::invalid_argument("failed to set remote dtls fingerprint");
+    }
 }
 
 void WebRtcTransport::onRtcConfigure(RtcConfigure &configure) const {
     SdpAttrFingerprint fingerprint;
-    fingerprint.algorithm = _offer_sdp ? _offer_sdp->media[0].fingerprint.algorithm : "sha-256";
+    if (_offer_sdp) {
+        if (const auto *active_media = findFirstActiveMedia(*_offer_sdp)) {
+            fingerprint.algorithm = active_media->fingerprint.algorithm;
+        }
+    }
+    if (fingerprint.algorithm.empty()) {
+        fingerprint.algorithm = "sha-256";
+    }
     fingerprint.hash = getFingerprint(fingerprint.algorithm, _dtls_transport);
     configure.setDefaultSetting(_ice_agent->getUfrag(), _ice_agent->getPassword(), RtpDirection::sendrecv, fingerprint);
 
@@ -706,7 +820,7 @@ static void setSdpBitrate(RtcSession &sdp) {
     GET_CONFIG(size_t, start_bitrate, Rtc::kStartBitrate);
 
     auto m = (RtcMedia *)(sdp.getMedia(TrackType::TrackVideo));
-    if (m) {
+    if (m && m->isActive() && !m->plan.empty()) {
         auto &plan = m->plan[0];
         if (max_bitrate) plan.fmtp["x-google-max-bitrate"] = std::to_string(max_bitrate);
         if (min_bitrate) plan.fmtp["x-google-min-bitrate"] = std::to_string(min_bitrate);
@@ -730,11 +844,12 @@ std::string WebRtcTransport::getAnswerSdp(const string &offer) {
     try {
         // // 解析offer sdp ////  [AUTO-TRANSLATED:87c1f337]
         // // Parse offer sdp ////
-        _offer_sdp = std::make_shared<RtcSession>();
-        _offer_sdp->loadFrom(offer);
-        onCheckSdp(SdpType::offer, *_offer_sdp);
-        _offer_sdp->checkValid();
-        setRemoteDtlsFingerprint(SdpType::offer, *_offer_sdp);
+        auto offer_sdp = std::make_shared<RtcSession>();
+        offer_sdp->loadFrom(offer);
+        onCheckSdp(SdpType::offer, *offer_sdp);
+        offer_sdp->checkValid();
+        setRemoteDtlsFingerprint(SdpType::offer, *offer_sdp);
+        _offer_sdp = std::move(offer_sdp);
 
         // // sdp 配置 ////  [AUTO-TRANSLATED:718a72e2]
         // // sdp configuration ////
@@ -743,12 +858,15 @@ std::string WebRtcTransport::getAnswerSdp(const string &offer) {
 
         // // 生成answer sdp ////  [AUTO-TRANSLATED:a139475e]
         // // Generate answer sdp ////
-        _answer_sdp = configure.createAnswer(*_offer_sdp);
-        onCheckSdp(SdpType::answer, *_answer_sdp);
-        setSdpBitrate(*_answer_sdp);
-        _answer_sdp->checkValid();
+        auto answer_sdp = configure.createAnswer(*_offer_sdp);
+        onCheckSdp(SdpType::answer, *answer_sdp);
+        setSdpBitrate(*answer_sdp);
+        answer_sdp->checkValid();
+        _answer_sdp = std::move(answer_sdp);
         return _answer_sdp->toString();
     } catch (exception &ex) {
+        _offer_sdp = nullptr;
+        _answer_sdp = nullptr;
         onShutdown(SockException(Err_shutdown, ex.what()));
         throw;
     }
@@ -756,24 +874,25 @@ std::string WebRtcTransport::getAnswerSdp(const string &offer) {
 
 void WebRtcTransport::setAnswerSdp(const std::string &answer) {
     try {
-        _answer_sdp = std::make_shared<RtcSession>();
-        _answer_sdp->loadFrom(answer);
-        onCheckSdp(SdpType::answer, *_answer_sdp);
-        _answer_sdp->checkValid();
-        setRemoteDtlsFingerprint(SdpType::answer, *_answer_sdp);
+        auto answer_sdp = std::make_shared<RtcSession>();
+        answer_sdp->loadFrom(answer);
+        onCheckSdp(SdpType::answer, *answer_sdp);
+        answer_sdp->checkValid();
+        setRemoteDtlsFingerprint(SdpType::answer, *answer_sdp);
+        _answer_sdp = std::move(answer_sdp);
     } catch (exception &ex) {
+        _answer_sdp = nullptr;
         onShutdown(SockException(Err_shutdown, ex.what()));
         throw;
     }
 }
 
-bool isDtls(const char *buf) {
-    return ((*buf > 19) && (*buf < 64));
-}
-
 void WebRtcTransport::inputSockData(const char *buf, int len, const SocketHelper::Ptr& socket, struct sockaddr *addr, int addr_len) {
     if (_ex) {
         throw _ex;
+    }
+    if (!buf || len <= 0) {
+        return;
     }
     IceTransport::Pair::Ptr pair;
     if (addr != nullptr) {
@@ -788,17 +907,22 @@ void WebRtcTransport::inputSockData(const char *buf, int len, const SocketHelper
 
 void WebRtcTransport::inputSockData(const char *buf, int len, const IceTransport::Pair::Ptr& pair) {
     // DebugL;
-    _recv_ticker.resetTime();
-    if (_ice_agent->processSocketData((const uint8_t *)buf, len, pair)) {
+    if (_ex || !buf || len <= 0) {
         return;
     }
-    if (isDtls(buf)) {
-        _dtls_transport->ProcessDtlsData((uint8_t *)buf, len);
+    _recv_ticker.resetTime();
+    if (_ice_agent && _ice_agent->processSocketData((const uint8_t *)buf, len, pair)) {
+        return;
+    }
+    if (RTC::DtlsTransport::IsDtls(reinterpret_cast<const uint8_t *>(buf), static_cast<size_t>(len))) {
+        if (_dtls_transport) {
+            _dtls_transport->ProcessDtlsData((const uint8_t *)buf, static_cast<size_t>(len));
+        }
         return;
     }
     if (isRtp(buf, len)) {
         if (!_srtp_session_recv) {
-            WarnL << "received rtp packet when dtls not completed from:" << pair->get_peer_ip();
+            WarnL << "received rtp packet when dtls not completed from:" << (pair ? pair->get_peer_ip() : "");
             return;
         }
         if (_srtp_session_recv->DecryptSrtp((uint8_t *)buf, &len)) {
@@ -808,7 +932,7 @@ void WebRtcTransport::inputSockData(const char *buf, int len, const IceTransport
     }
     if (isRtcp(buf, len)) {
         if (!_srtp_session_recv) {
-            WarnL << "received rtcp packet when dtls not completed from:" << pair->get_peer_ip();
+            WarnL << "received rtcp packet when dtls not completed from:" << (pair ? pair->get_peer_ip() : "");
             return;
         }
         if (_srtp_session_recv->DecryptSrtcp((uint8_t *)buf, &len)) {
@@ -874,9 +998,12 @@ void WebRtcTransportImp::onCreate() {
 }
 
 void WebRtcTransportImp::OnDtlsTransportApplicationDataReceived(const RTC::DtlsTransport *dtlsTransport, const uint8_t *data, size_t len) {
+    if (isShutdown() || !dtlsTransport || dtlsTransport->GetState() != RTC::DtlsTransport::DtlsState::CONNECTED || !data || len == 0) {
+        return;
+    }
     WebRtcTransport::OnDtlsTransportApplicationDataReceived(dtlsTransport, data, len);
 #ifdef ENABLE_SCTP
-    if (_answer_sdp->isOnlyDatachannel()) {
+    if (hasSctp() && _answer_sdp && _answer_sdp->isOnlyDatachannel()) {
         _alive_ticker.resetTime();
     }
 #endif
@@ -901,18 +1028,27 @@ void WebRtcTransportImp::onSendSockData(Buffer::Ptr buf, bool flush, const IceTr
 
 ///////////////////////////////////////////////////////////////////
 bool WebRtcTransportImp::canSendRtp(const RtcMedia& m) const {
+    if (!m.isActive() || m.type == TrackApplication) {
+        return false;
+    }
     return (getRole() == WebRtcTransport::Role::PEER && m.direction == RtpDirection::sendonly)
             || (getRole() == WebRtcTransport::Role::CLIENT && m.direction == RtpDirection::recvonly)
             || (m.direction == RtpDirection::sendrecv);
 }
 
 bool WebRtcTransportImp::canRecvRtp(const RtcMedia& m) const {
+    if (!m.isActive() || m.type == TrackApplication) {
+        return false;
+    }
     return (getRole() == WebRtcTransport::Role::PEER && m.direction == RtpDirection::recvonly)
             || (getRole() == WebRtcTransport::Role::CLIENT && m.direction == RtpDirection::sendonly)
             || (m.direction == RtpDirection::sendrecv);
 }
 
 bool WebRtcTransportImp::canSendRtp() const {
+    if (!_answer_sdp) {
+        return false;
+    }
     for (auto &m : _answer_sdp->media) {
         if (canSendRtp(m)) {
             return true;
@@ -922,6 +1058,9 @@ bool WebRtcTransportImp::canSendRtp() const {
 }
 
 bool WebRtcTransportImp::canRecvRtp() const {
+    if (!_answer_sdp) {
+        return false;
+    }
     for (auto &m : _answer_sdp->media) {
         if (canRecvRtp(m)) {
             return true;
@@ -934,9 +1073,10 @@ void WebRtcTransportImp::onStartWebRTC() {
     // 获取ssrc和pt相关信息,届时收到rtp和rtcp时分别可以根据pt和ssrc找到相关的信息  [AUTO-TRANSLATED:39828247]
     // Get ssrc and pt related information, so that when receiving rtp and rtcp, you can find the relevant information according to pt and ssrc respectively
     for (auto &m_answer : _answer_sdp->media) {
-        if (m_answer.type == TrackApplication) {
+        if (m_answer.type == TrackApplication || !m_answer.isActive()) {
             continue;
         }
+        CHECK(_offer_sdp, "offer sdp not ready");
         // 多mline场景按mid精确匹配offer/answer mline，匹配失败时回退按类型匹配(单mline兼容)
         auto m_offer = _offer_sdp->getMediaByMid(m_answer.mid);
         CHECK(m_offer, "got mline from offer sdp failed");
@@ -1051,7 +1191,14 @@ void WebRtcTransportImp::onCheckAnswer(RtcSession &sdp) {
         sdp.origin.address = m.addr.address;
     }
 
-    if (!canSendRtp()) {
+    bool can_send = false;
+    for (auto &m : sdp.media) {
+        if (canSendRtp(m)) {
+            can_send = true;
+            break;
+        }
+    }
+    if (!can_send) {
         // 设置我们发送的rtp的ssrc  [AUTO-TRANSLATED:3704484a]
         // Set the ssrc of the rtp we send
         return;
@@ -1059,7 +1206,7 @@ void WebRtcTransportImp::onCheckAnswer(RtcSession &sdp) {
 
     uint32_t mline_index = 0;
     for (auto &m : sdp.media) {
-        if (m.type == TrackApplication) {
+        if (m.type == TrackApplication || !m.isActive() || m.plan.empty()) {
             continue;
         }
         if (!m.rtp_rtx_ssrc.empty()) {
@@ -1172,6 +1319,8 @@ void WebRtcTransportImp::setOriginRtpSdp(const std::string &origin_sdp) {
         if (mline.type == TrackApplication) {
             continue;
         }
+        // RTSP 源 SDP（如 DefaultSdp）中 port == 0 是正常占位符，不能按 WebRTC 拒绝段跳过，
+        // 否则会丢失源端 extmap 映射导致发送 RTP 时扩展头被清空。
         // 记录rtp ext类型与id的关系
         origin_rtp_ext_ctx->addExtMap(mline);
     }

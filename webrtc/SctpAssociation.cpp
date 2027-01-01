@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <cstdlib> // std::malloc(), std::free()
 #include <cstring> // std::memset(), std::memcpy()
+#include <mutex>
 #include <string>
 #include <memory>
 #include <Util/util.h>
@@ -136,6 +137,123 @@ namespace RTC
 
     ////////////////////////////////////////////////////////////////////////////////////
 
+    static void defaultUsrSctpRegisterAddress(void* addr)
+    {
+        usrsctp_register_address(addr);
+    }
+
+    static void defaultUsrSctpDeregisterAddress(void* addr)
+    {
+        usrsctp_deregister_address(addr);
+    }
+
+    static struct socket* defaultUsrSctpSocket(
+      int domain,
+      int type,
+      int protocol,
+      SctpAssociation::UsrSctpOps::ReceiveCb receive_cb,
+      SctpAssociation::UsrSctpOps::SendCb send_cb,
+      uint32_t sb_threshold,
+      void* ulp_info)
+    {
+        return usrsctp_socket(domain, type, protocol, receive_cb, send_cb, sb_threshold, ulp_info);
+    }
+
+    static int defaultUsrSctpSetUlpInfo(struct socket* sock, void* ulp_info)
+    {
+        return usrsctp_set_ulpinfo(sock, ulp_info);
+    }
+
+    static int defaultUsrSctpSetNonBlocking(struct socket* sock, int onoff)
+    {
+        return usrsctp_set_non_blocking(sock, onoff);
+    }
+
+    static int defaultUsrSctpSetsockopt(
+      struct socket* sock, int level, int option_name, const void* option_value, socklen_t option_len)
+    {
+        return usrsctp_setsockopt(sock, level, option_name, option_value, option_len);
+    }
+
+    static int defaultUsrSctpBind(struct socket* sock, struct sockaddr* name, socklen_t namelen)
+    {
+        return usrsctp_bind(sock, name, namelen);
+    }
+
+    static void defaultUsrSctpClose(struct socket* sock)
+    {
+        usrsctp_close(sock);
+    }
+
+    static std::mutex& usrsctpOpsMutex()
+    {
+        static std::mutex s_mtx;
+        return s_mtx;
+    }
+
+    static bool& hasCustomUsrSctpOps()
+    {
+        static bool s_has_custom = false;
+        return s_has_custom;
+    }
+
+    static SctpAssociation::UsrSctpOps& customUsrSctpOps()
+    {
+        static SctpAssociation::UsrSctpOps s_ops;
+        return s_ops;
+    }
+
+    static SctpAssociation::UsrSctpOps getCurrentUsrSctpOps()
+    {
+        std::lock_guard<std::mutex> lock(usrsctpOpsMutex());
+        if (hasCustomUsrSctpOps())
+            return customUsrSctpOps();
+        return SctpAssociation::GetDefaultUsrSctpOps();
+    }
+
+    SctpAssociation::UsrSctpOps SctpAssociation::GetDefaultUsrSctpOps()
+    {
+        UsrSctpOps ops;
+        ops.register_address   = defaultUsrSctpRegisterAddress;
+        ops.deregister_address = defaultUsrSctpDeregisterAddress;
+        ops.socket             = defaultUsrSctpSocket;
+        ops.set_ulpinfo        = defaultUsrSctpSetUlpInfo;
+        ops.set_non_blocking   = defaultUsrSctpSetNonBlocking;
+        ops.setsockopt         = defaultUsrSctpSetsockopt;
+        ops.bind               = defaultUsrSctpBind;
+        ops.close              = defaultUsrSctpClose;
+        return ops;
+    }
+
+    void SctpAssociation::SetUsrSctpOpsForTest(const UsrSctpOps* ops)
+    {
+        std::lock_guard<std::mutex> lock(usrsctpOpsMutex());
+        if (ops == nullptr)
+        {
+            hasCustomUsrSctpOps() = false;
+            return;
+        }
+        UsrSctpOps merged = GetDefaultUsrSctpOps();
+        if (ops->register_address)
+            merged.register_address = ops->register_address;
+        if (ops->deregister_address)
+            merged.deregister_address = ops->deregister_address;
+        if (ops->socket)
+            merged.socket = ops->socket;
+        if (ops->set_ulpinfo)
+            merged.set_ulpinfo = ops->set_ulpinfo;
+        if (ops->set_non_blocking)
+            merged.set_non_blocking = ops->set_non_blocking;
+        if (ops->setsockopt)
+            merged.setsockopt = ops->setsockopt;
+        if (ops->bind)
+            merged.bind = ops->bind;
+        if (ops->close)
+            merged.close = ops->close;
+        customUsrSctpOps()    = merged;
+        hasCustomUsrSctpOps() = true;
+    }
+
     /* Instance methods. */
 
     SctpAssociation::SctpAssociation(
@@ -145,115 +263,141 @@ namespace RTC
     {
         MS_TRACE();
         _env = SctpEnv::Instance().shared_from_this();
+        _ops = getCurrentUsrSctpOps();
 
-        // Register ourselves in usrsctp.
-        usrsctp_register_address(static_cast<void*>(this));
-
-        int ret;
-
-        this->socket = usrsctp_socket(
-          AF_CONN, SOCK_STREAM, IPPROTO_SCTP, onRecvSctpData, nullptr, 0, static_cast<void*>(this));
-
-        if (this->socket == nullptr)
-            MS_THROW_ERROR("usrsctp_socket() failed: %s", std::strerror(errno));
-
-        usrsctp_set_ulpinfo(this->socket, static_cast<void*>(this));
-
-        // Make the socket non-blocking.
-        ret = usrsctp_set_non_blocking(this->socket, 1);
-
-        if (ret < 0)
-            MS_THROW_ERROR("usrsctp_set_non_blocking() failed: %s", std::strerror(errno));
-
-        // Set SO_LINGER.
-        // This ensures that the usrsctp close call deletes the association. This
-        // prevents usrsctp from calling the global send callback with references to
-        // this class as the address.
-        struct linger lingerOpt; // NOLINT(cppcoreguidelines-pro-type-member-init)
-
-        lingerOpt.l_onoff  = 1;
-        lingerOpt.l_linger = 0;
-
-        ret = usrsctp_setsockopt(this->socket, SOL_SOCKET, SO_LINGER, &lingerOpt, sizeof(lingerOpt));
-
-        if (ret < 0)
-            MS_THROW_ERROR("usrsctp_setsockopt(SO_LINGER) failed: %s", std::strerror(errno));
-
-        // Set SCTP_ENABLE_STREAM_RESET.
-        struct sctp_assoc_value av; // NOLINT(cppcoreguidelines-pro-type-member-init)
-
-        av.assoc_value =
-          SCTP_ENABLE_RESET_STREAM_REQ | SCTP_ENABLE_RESET_ASSOC_REQ | SCTP_ENABLE_CHANGE_ASSOC_REQ;
-
-        ret = usrsctp_setsockopt(this->socket, IPPROTO_SCTP, SCTP_ENABLE_STREAM_RESET, &av, sizeof(av));
-
-        if (ret < 0)
+        bool registered_address = false;
+        try
         {
-            MS_THROW_ERROR("usrsctp_setsockopt(SCTP_ENABLE_STREAM_RESET) failed: %s", std::strerror(errno));
-        }
+            // Register ourselves in usrsctp.
+            _ops.register_address(static_cast<void*>(this));
+            registered_address = true;
 
-        // Set SCTP_NODELAY.
-        uint32_t noDelay = 1;
+            int ret;
 
-        ret = usrsctp_setsockopt(this->socket, IPPROTO_SCTP, SCTP_NODELAY, &noDelay, sizeof(noDelay));
+            this->socket = _ops.socket(
+              AF_CONN, SOCK_STREAM, IPPROTO_SCTP, onRecvSctpData, nullptr, 0, static_cast<void*>(this));
 
-        if (ret < 0)
-            MS_THROW_ERROR("usrsctp_setsockopt(SCTP_NODELAY) failed: %s", std::strerror(errno));
+            if (this->socket == nullptr)
+                MS_THROW_ERROR("usrsctp_socket() failed: %s", std::strerror(errno));
 
-        // Enable events.
-        struct sctp_event event; // NOLINT(cppcoreguidelines-pro-type-member-init)
+            _ops.set_ulpinfo(this->socket, static_cast<void*>(this));
 
-        std::memset(&event, 0, sizeof(event));
-        event.se_on = 1;
-
-        for (size_t i{ 0 }; i < sizeof(EventTypes) / sizeof(uint16_t); ++i)
-        {
-            event.se_type = EventTypes[i];
-
-            ret = usrsctp_setsockopt(this->socket, IPPROTO_SCTP, SCTP_EVENT, &event, sizeof(event));
+            // Make the socket non-blocking.
+            ret = _ops.set_non_blocking(this->socket, 1);
 
             if (ret < 0)
-                MS_THROW_ERROR("usrsctp_setsockopt(SCTP_EVENT) failed: %s", std::strerror(errno));
-        }
+                MS_THROW_ERROR("usrsctp_set_non_blocking() failed: %s", std::strerror(errno));
 
-        // Init message.
-        struct sctp_initmsg initmsg; // NOLINT(cppcoreguidelines-pro-type-member-init)
+            // Set SO_LINGER.
+            // This ensures that the usrsctp close call deletes the association. This
+            // prevents usrsctp from calling the global send callback with references to
+            // this class as the address.
+            struct linger lingerOpt; // NOLINT(cppcoreguidelines-pro-type-member-init)
 
-        std::memset(&initmsg, 0, sizeof(initmsg));
-        initmsg.sinit_num_ostreams  = this->os;
-        initmsg.sinit_max_instreams = this->mis;
+            lingerOpt.l_onoff  = 1;
+            lingerOpt.l_linger = 0;
 
-        ret = usrsctp_setsockopt(this->socket, IPPROTO_SCTP, SCTP_INITMSG, &initmsg, sizeof(initmsg));
+            ret = _ops.setsockopt(this->socket, SOL_SOCKET, SO_LINGER, &lingerOpt, sizeof(lingerOpt));
 
-        if (ret < 0)
-            MS_THROW_ERROR("usrsctp_setsockopt(SCTP_INITMSG) failed: %s", std::strerror(errno));
+            if (ret < 0)
+                MS_THROW_ERROR("usrsctp_setsockopt(SO_LINGER) failed: %s", std::strerror(errno));
 
-        // Server side.
-        struct sockaddr_conn sconn; // NOLINT(cppcoreguidelines-pro-type-member-init)
+            // Set SCTP_ENABLE_STREAM_RESET.
+            struct sctp_assoc_value av; // NOLINT(cppcoreguidelines-pro-type-member-init)
 
-        std::memset(&sconn, 0, sizeof(sconn));
-        sconn.sconn_family = AF_CONN;
-        sconn.sconn_port   = htons(5000);
-        sconn.sconn_addr   = static_cast<void*>(this);
+            av.assoc_value =
+              SCTP_ENABLE_RESET_STREAM_REQ | SCTP_ENABLE_RESET_ASSOC_REQ | SCTP_ENABLE_CHANGE_ASSOC_REQ;
+
+            ret = _ops.setsockopt(this->socket, IPPROTO_SCTP, SCTP_ENABLE_STREAM_RESET, &av, sizeof(av));
+
+            if (ret < 0)
+            {
+                MS_THROW_ERROR("usrsctp_setsockopt(SCTP_ENABLE_STREAM_RESET) failed: %s", std::strerror(errno));
+            }
+
+            // Set SCTP_NODELAY.
+            uint32_t noDelay = 1;
+
+            ret = _ops.setsockopt(this->socket, IPPROTO_SCTP, SCTP_NODELAY, &noDelay, sizeof(noDelay));
+
+            if (ret < 0)
+                MS_THROW_ERROR("usrsctp_setsockopt(SCTP_NODELAY) failed: %s", std::strerror(errno));
+
+            // Enable events.
+            struct sctp_event event; // NOLINT(cppcoreguidelines-pro-type-member-init)
+
+            std::memset(&event, 0, sizeof(event));
+            event.se_on = 1;
+
+            for (size_t i{ 0 }; i < sizeof(EventTypes) / sizeof(uint16_t); ++i)
+            {
+                event.se_type = EventTypes[i];
+
+                ret = _ops.setsockopt(this->socket, IPPROTO_SCTP, SCTP_EVENT, &event, sizeof(event));
+
+                if (ret < 0)
+                    MS_THROW_ERROR("usrsctp_setsockopt(SCTP_EVENT) failed: %s", std::strerror(errno));
+            }
+
+            // Init message.
+            struct sctp_initmsg initmsg; // NOLINT(cppcoreguidelines-pro-type-member-init)
+
+            std::memset(&initmsg, 0, sizeof(initmsg));
+            initmsg.sinit_num_ostreams  = this->os;
+            initmsg.sinit_max_instreams = this->mis;
+
+            ret = _ops.setsockopt(this->socket, IPPROTO_SCTP, SCTP_INITMSG, &initmsg, sizeof(initmsg));
+
+            if (ret < 0)
+                MS_THROW_ERROR("usrsctp_setsockopt(SCTP_INITMSG) failed: %s", std::strerror(errno));
+
+            // Server side.
+            struct sockaddr_conn sconn; // NOLINT(cppcoreguidelines-pro-type-member-init)
+
+            std::memset(&sconn, 0, sizeof(sconn));
+            sconn.sconn_family = AF_CONN;
+            sconn.sconn_port   = htons(5000);
+            sconn.sconn_addr   = static_cast<void*>(this);
 #ifdef HAVE_SCONN_LEN
-        sconn.sconn_len = sizeof(sconn);
+            sconn.sconn_len = sizeof(sconn);
 #endif
 
-        ret = usrsctp_bind(this->socket, reinterpret_cast<struct sockaddr*>(&sconn), sizeof(sconn));
+            ret = _ops.bind(this->socket, reinterpret_cast<struct sockaddr*>(&sconn), sizeof(sconn));
 
-        if (ret < 0)
-            MS_THROW_ERROR("usrsctp_bind() failed: %s", std::strerror(errno));
+            if (ret < 0)
+                MS_THROW_ERROR("usrsctp_bind() failed: %s", std::strerror(errno));
+        }
+        catch (...)
+        {
+            if (this->socket != nullptr)
+            {
+                _ops.set_ulpinfo(this->socket, nullptr);
+                _ops.close(this->socket);
+                this->socket = nullptr;
+            }
+
+            if (registered_address)
+            {
+                _ops.deregister_address(static_cast<void*>(this));
+            }
+
+            throw;
+        }
     }
 
     SctpAssociation::~SctpAssociation()
     {
         MS_TRACE();
 
-        usrsctp_set_ulpinfo(this->socket, nullptr);
-        usrsctp_close(this->socket);
+        if (this->socket != nullptr)
+        {
+            _ops.set_ulpinfo(this->socket, nullptr);
+            _ops.close(this->socket);
+            this->socket = nullptr;
+        }
 
         // Deregister ourselves from usrsctp.
-        usrsctp_deregister_address(static_cast<void*>(this));
+        _ops.deregister_address(static_cast<void*>(this));
 
         delete[] this->messageBuffer;
     }

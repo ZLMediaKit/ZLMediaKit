@@ -229,6 +229,28 @@ protected:
 protected:
     void sendRtcpRemb(uint32_t ssrc, size_t bit_rate);
     void sendRtcpPli(uint32_t ssrc);
+    bool hasSctp() const {
+#ifdef ENABLE_SCTP
+        return _sctp != nullptr;
+#else
+        return false;
+#endif
+    }
+    bool hasSrtpSend() const {
+        return _srtp_session_send != nullptr;
+    }
+    bool hasSrtpRecv() const {
+        return _srtp_session_recv != nullptr;
+    }
+    bool isShutdown() const {
+        return static_cast<bool>(_ex);
+    }
+    RTC::DtlsTransport::DtlsState getDtlsState() const {
+        return _dtls_transport ? _dtls_transport->GetState() : RTC::DtlsTransport::DtlsState::NEW;
+    }
+    RTC::DtlsTransport::Role getDtlsLocalRole() const {
+        return _dtls_transport ? _dtls_transport->GetLocalRole() : RTC::DtlsTransport::Role::NONE;
+    }
 
 private:
     void sendSockData(const char *buf, size_t len, const IceTransport::Pair::Ptr& pair = nullptr);
@@ -478,6 +500,15 @@ protected:
     void onShutdown(const toolkit::SockException &ex) override;
     virtual void onRecvRtp(MediaTrack &track, const std::string &rid, RtpPacket::Ptr rtp) {}
     void updateTicker();
+    uint64_t getAliveElapsedTime() const {
+        return _alive_ticker.elapsedTime();
+    }
+    bool hasRecvTrackForMid(const std::string &mid) const {
+        return _mid_to_track_recv.find(mid) != _mid_to_track_recv.end();
+    }
+    size_t sendTrackCount() const {
+        return _ssrc_to_track_send.size();
+    }
     float getLossRate(TrackType type);
     void onRtcpBye() override;
 

@@ -77,6 +77,7 @@ set(GATING_TESTS
   test_sdp_parser
   test_stun_attribute_bounds
   test_ice_agent_response
+  test_webrtc_dtls_sctp_bounds
   test_webrtc_regression
   test_webrtc_username_bounds)
 
@@ -92,7 +93,7 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
 
   if(NOT TARGET ZLMediaKit::WebRTC)
     # 暂时过滤掉依赖 WebRTC 的测试模块
-    if("${TEST_EXE_NAME}" MATCHES "test_rtcp_nack|test_webrtc_regression|test_turn_allocation|test_stun_attribute_bounds|test_webrtc_username_bounds|test_ice_agent_response")
+    if("${TEST_EXE_NAME}" MATCHES "test_rtcp_nack|test_webrtc_regression|test_turn_allocation|test_stun_attribute_bounds|test_webrtc_username_bounds|test_ice_agent_response|test_webrtc_dtls_sctp_bounds")
       continue()
     endif()
   endif()

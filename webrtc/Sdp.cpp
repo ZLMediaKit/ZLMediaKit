@@ -1032,7 +1032,7 @@ string RtcSession::toRtspSdp() const {
         switch (m.type) {
             case TrackAudio:
             case TrackVideo: {
-                if (m.direction != RtpDirection::inactive) {
+                if (m.isActive() && m.direction != RtpDirection::inactive && !m.plan.empty()) {
                     copy.media.emplace_back(m);
                     copy.media.back().plan.resize(1);
                 }
@@ -1160,14 +1160,16 @@ RtcSessionSdp::Ptr RtcSession::toRtcSessionSdp() const {
 
         if (m.type != TrackApplication) {
             for (auto &p : m.plan) {
-                auto rtp_map = std::make_shared<SdpAttrRtpMap>();
-                rtp_map->pt = p.pt;
-                rtp_map->codec = p.codec;
-                rtp_map->sample_rate = p.sample_rate;
-                rtp_map->channel = p.channel;
-                // 添加a=rtpmap  [AUTO-TRANSLATED:8bef5d64]
-                // Add a=rtpmap
-                sdp_media.addAttr(std::move(rtp_map));
+                if (!p.codec.empty()) {
+                    auto rtp_map = std::make_shared<SdpAttrRtpMap>();
+                    rtp_map->pt = p.pt;
+                    rtp_map->codec = p.codec;
+                    rtp_map->sample_rate = p.sample_rate;
+                    rtp_map->channel = p.channel;
+                    // 添加a=rtpmap  [AUTO-TRANSLATED:8bef5d64]
+                    // Add a=rtpmap
+                    sdp_media.addAttr(std::move(rtp_map));
+                }
 
                 for (auto &fb : p.rtcp_fb) {
                     auto rtcp_fb = std::make_shared<SdpAttrRtcpFb>();
@@ -1341,6 +1343,11 @@ void RtcMedia::checkValid() const {
     CHECK(type != TrackInvalid);
     CHECK(!mid.empty());
     CHECK(!proto.empty());
+    if (!isActive()) {
+        // RFC 3264: rejected media sections (port == 0 without bundle-only) may omit
+        // direction, rtcp-mux, payload plans, and SSRC attributes.
+        return;
+    }
     CHECK(direction != RtpDirection::invalid || type == TrackApplication);
     CHECK(!plan.empty() || type == TrackApplication);
     CHECK(type == TrackApplication || rtcp_mux, "只支持rtcp-mux模式");
@@ -1380,6 +1387,9 @@ void RtcSession::checkValid() const {
     for (auto &item : media) {
         item.checkValid();
 
+        if (!item.isActive()) {
+            continue;
+        }
         if (TrackApplication == item.type) {
             have_active_media = true;
         }
@@ -1394,12 +1404,18 @@ void RtcSession::checkValid() const {
 }
 
 const RtcMedia *RtcSession::getMedia(TrackType type) const {
+    const RtcMedia *fallback = nullptr;
     for (auto &m : media) {
         if (m.type == type) {
-            return &m;
+            if (m.isActive()) {
+                return &m;
+            }
+            if (!fallback) {
+                fallback = &m;
+            }
         }
     }
-    return nullptr;
+    return fallback;
 }
 
 const RtcMedia *RtcSession::getMediaByMid(const string &mid) const {
@@ -1413,7 +1429,7 @@ const RtcMedia *RtcSession::getMediaByMid(const string &mid) const {
 
 bool RtcSession::supportRtcpFb(const string &name, TrackType type) const {
     auto media = getMedia(type);
-    if (!media) {
+    if (!media || !media->isActive() || media->plan.empty()) {
         return false;
     }
     auto &ref = media->plan[0].rtcp_fb;
@@ -1422,7 +1438,7 @@ bool RtcSession::supportRtcpFb(const string &name, TrackType type) const {
 
 bool RtcSession::supportSimulcast() const {
     for (auto &m : media) {
-        if (m.supportSimulcast()) {
+        if (m.isActive() && m.supportSimulcast()) {
             return true;
         }
     }
@@ -1430,7 +1446,17 @@ bool RtcSession::supportSimulcast() const {
 }
 
 bool RtcSession::isOnlyDatachannel() const {
-    return 1 == media.size() && TrackApplication == media[0].type;
+    bool has_active_datachannel = false;
+    for (const auto &m : media) {
+        if (!m.isActive()) {
+            continue;
+        }
+        if (m.type != TrackApplication) {
+            return false;
+        }
+        has_active_datachannel = true;
+    }
+    return has_active_datachannel;
 }
 
 string const SdpConst::kTWCCRtcpFb = "transport-cc";
@@ -1688,6 +1714,14 @@ static DtlsRole mathDtlsRole(DtlsRole role) {
     }
 }
 
+static DtlsRole matchAnswerDtlsRole(const RtcMedia &offer_media) {
+    // RFC 3264 / RFC 8843: rejected m-lines (port=0 without bundle-only) may omit a=setup:.
+    if (!offer_media.isActive() && offer_media.role == DtlsRole::invalid) {
+        return DtlsRole::passive;
+    }
+    return mathDtlsRole(offer_media.role);
+}
+
 static uint16_t getAnswerMediaPort(const RtcMedia &offer_media) {
     // RFC 8843: bundle-only m-lines may use port=0 in the offer but still need a
     // real port placeholder in the accepted answer.
@@ -1874,19 +1908,48 @@ RETRY:
 
     if (offer_media.type == TrackApplication) {
         RtcMedia answer_media = offer_media;
+        answer_media.bundle_only = false;
         answer_media.port = getAnswerMediaPort(offer_media);
-        answer_media.role = mathDtlsRole(offer_media.role);
+        answer_media.role = matchAnswerDtlsRole(offer_media);
         answer_media.ice_ufrag = configure.ice_ufrag;
         answer_media.ice_pwd = configure.ice_pwd;
         answer_media.fingerprint = configure.fingerprint;
         answer_media.ice_lite = configure.ice_lite;
 #ifdef ENABLE_SCTP
-        answer_media.candidate = configure.candidate;
+        if (offer_media.isActive()) {
+            answer_media.candidate = configure.candidate;
+        } else {
+            answer_media.port = 0;
+            answer_media.candidate.clear();
+        }
 #else
         answer_media.port = 0;
+        answer_media.candidate.clear();
         WarnL << "answer sdp忽略application mline, 请安装usrsctp后再测试datachannel功能";
 #endif
         ret->media.emplace_back(answer_media);
+        return;
+    }
+
+    if (!offer_media.isActive()) {
+        // RFC 3264: preserve rejected RTP media sections in-order with port=0 and without active attributes.
+        RtcMedia answer_media;
+        answer_media.type = offer_media.type;
+        answer_media.mid = offer_media.mid;
+        answer_media.proto = offer_media.proto;
+        answer_media.port = 0;
+        answer_media.addr = offer_media.addr;
+        answer_media.rtcp_mux = offer_media.rtcp_mux && configure.rtcp_mux;
+        answer_media.ice_ufrag = configure.ice_ufrag;
+        answer_media.ice_pwd = configure.ice_pwd;
+        answer_media.fingerprint = configure.fingerprint;
+        answer_media.ice_lite = configure.ice_lite;
+        answer_media.role = matchAnswerDtlsRole(offer_media);
+        answer_media.direction = RtpDirection::inactive;
+        if (!offer_media.plan.empty()) {
+            answer_media.plan.emplace_back(offer_media.plan[0]);
+        }
+        ret->media.emplace_back(std::move(answer_media));
         return;
     }
     for (auto &codec : configure.preferred_codec) {
@@ -1937,7 +2000,7 @@ RETRY:
         answer_media.rtp_rids = offer_media.rtp_rids;
         answer_media.rtp_ssrc_sim = offer_media.rtp_ssrc_sim;
 
-        answer_media.role = mathDtlsRole(offer_media.role);
+        answer_media.role = matchAnswerDtlsRole(offer_media);
 
         // 如果codec匹配失败，那么禁用该track  [AUTO-TRANSLATED:037de9a8]
         // If the codec matching fails, then disable the track
