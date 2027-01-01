@@ -355,6 +355,7 @@ void testRtspPublishMulticast(const EventPoller::Ptr &poller) {
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     EventPollerPool::setPoolSize(1);
     auto poller = EventPollerPool::Instance().getPoller();
     DevChannel::Ptr dev_a, dev_b;

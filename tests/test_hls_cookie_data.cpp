@@ -105,6 +105,7 @@ bool testPlayerInfoPreservesSession() {
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     EventPollerPool::setPoolSize(1);
     bool passed = false;
     EventPollerPool::Instance().getPoller()->sync([&]() {

@@ -283,6 +283,7 @@ void test_rand(){
 // 该测试程序用于检验rtp排序算法的正确性  [AUTO-TRANSLATED:251b9c45]
 // This test program is used to verify the correctness of the rtp sorting algorithm
 int main(int argc, char *argv[]) {
+    toolkit::Logger::Instance().setWriter(std::make_shared<toolkit::AsyncLogWriter>());
     // 测试真实的rtp seq  [AUTO-TRANSLATED:d87b1d7a]
     // Test real rtp seq
     cout << "###### 真实的rtp seq #####" << endl;

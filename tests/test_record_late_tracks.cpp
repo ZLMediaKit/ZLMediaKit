@@ -502,6 +502,7 @@ void testSendRtp() {}
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     auto dir = exeDir() + "test_record_late_tracks_files/";
     // 防止hls文件被延时删除
     // Prevent the hls files from being deleted later

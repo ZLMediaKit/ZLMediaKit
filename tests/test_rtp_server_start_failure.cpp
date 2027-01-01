@@ -142,6 +142,7 @@ void test() {
 #endif // defined(ENABLE_RTPPROXY) && !defined(_WIN32)
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
 #if defined(ENABLE_RTPPROXY) && !defined(_WIN32)
     try {
         test();
