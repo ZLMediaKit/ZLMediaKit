@@ -62,7 +62,13 @@ static int s_stale_count = 0;
 // 大于0时，第一次等待直到子进程退出，且从开始截图起经过了该时间(毫秒)
 // If it is greater than 0, the first sleep lasts until the child process exits, and this time (ms) has passed since the snapshot is started
 static uint64_t s_sleep_until = 0;
-static Ticker s_ticker;
+// 创建Ticker时会用到Logger，所以不能是全局变量，否则Logger先于它使用的全局字符串创建，退出时会访问已释放的字符串
+// Creating a Ticker uses the Logger, so it must not be a global variable. Otherwise the Logger is created before a global string it uses, and
+// accesses that string after it is freed at exit
+static Ticker &getTicker() {
+    static Ticker ticker;
+    return ticker;
+}
 // 模拟启动子进程失败
 // Simulate that a child process can not be started
 static bool s_fork_fail = false;
@@ -95,7 +101,7 @@ static void hookUsleep(int us) {
     if (s_sleep_until) {
         siginfo_t info;
         waitid(P_ALL, 0, &info, WEXITED | WNOWAIT);
-        while (s_ticker.elapsedTime() <= s_sleep_until) {
+        while (getTicker().elapsedTime() <= s_sleep_until) {
             usleep(1000);
         }
         s_sleep_until = 0;
@@ -153,7 +159,7 @@ static Result makeSnap(const string &script, const string &path, float timeout_s
     // The result is available after the callback is released, so it is found out if the callback is not called or called again
     auto promise = make_shared<std::promise<Result>>();
     auto future = promise->get_future();
-    s_ticker.resetTime();
+    getTicker().resetTime();
     {
         shared_ptr<Result> result(new Result, [promise](Result *ptr) {
             promise->set_value(*ptr);
@@ -164,7 +170,7 @@ static Result makeSnap(const string &script, const string &path, float timeout_s
             result->success = success;
             result->message = message;
             result->reaped = waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD;
-            result->elapsed_ms = s_ticker.elapsedTime();
+            result->elapsed_ms = getTicker().elapsedTime();
         });
     }
     auto ret = future.get();
