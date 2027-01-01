@@ -1,0 +1,6 @@
+# 排除 swagger-ui 压缩产物，避免 minified JS 污染代码图谱
+www/swagger/swagger-ui-bundle.js
+www/swagger/swagger-ui-es-bundle.js
+www/swagger/swagger-ui-es-bundle-core.js
+www/swagger/swagger-ui-standalone-preset.js
+www/swagger/swagger-ui.js

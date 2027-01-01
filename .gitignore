@@ -50,3 +50,6 @@
 /ios/
 /cmake-build-*
 /3rdpart/ZLToolKit/cmake-build-mq/
+
+# Engram 代码图谱产物（本地生成，不随仓库提交）
+/.engram/
