@@ -10,4 +10,4 @@ Please read the [contributing guide](https://docs.zlmediakit.com/contributing) f
 
 - 使用问题请到 [Discussions](https://github.com/ZLMediaKit/ZLMediaKit/discussions)。/ Ask questions about usage in Discussions.
 - 安全漏洞请[私下提交](https://github.com/ZLMediaKit/ZLMediaKit/security/advisories/new)。/ Report security problems privately.
-- AI 编程工具请先读 [AGENTS.md](../AGENTS.md)。/ AI coding tools must read `AGENTS.md` first.
+- AI 编程工具请先读 [AGENTS.md](../AGENTS.md)。/ AI coding tools: please read `AGENTS.md` first.

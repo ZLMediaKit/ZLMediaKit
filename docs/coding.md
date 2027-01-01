@@ -49,6 +49,7 @@
 
 - Code that runs for every packet or every frame must not add memory allocations, copies, locks, logs or loops without a measured reason.
 - Measure both before and after the change, including the worst case and many streams arriving at once. Looking only at averages misses problems.
+- If it is slower and there is no other approach, give the user the numbers and the options, and let the user decide.
 
 ## Do not over-design
 
@@ -58,7 +59,7 @@
 ## Compatibility
 
 - Use only C++11. The code must compile with GCC 4.8, MSVC and Apple Clang, on x86 and ARM64.
-- The code must also compile, and the tests must also pass, with feature switches off, such as `ENABLE_HLS`, `ENABLE_MP4`, `ENABLE_RTPPROXY`, `ENABLE_WEBRTC` and `ENABLE_OPENSSL`.
+- With a feature switch off, such as `ENABLE_HLS`, `ENABLE_MP4`, `ENABLE_RTPPROXY`, `ENABLE_WEBRTC` or `ENABLE_OPENSSL`, your change must not add build errors or failing tests. CI does not check this. `master` itself does not pass with every switch off, so compare with it.
 - Write `::bind()` to call the system `bind()`, or on macOS it may be taken as `std::bind`.
 - The API, settings and public C++ methods must keep working as before. If one has to change, tell the user first.
 - When you make a check stricter, reject only clearly harmful input, and do not block legitimate use. If it may affect other people's services, make it optional and off by default.
@@ -69,6 +70,6 @@
 - Save `.c`, `.cc`, `.cpp` and `.h` files as UTF-8 with BOM, or CI fails.
 - Give new files the same license header as the other files.
 - Names: `ClassName`, `methodName`, `_member`, `local_variable`, `kConstant`.
-- Comments explain why; they do not repeat the code. Write Chinese first and English on the next line.
-- If you decide not to fix a risk, write it in a comment next to the code, not only in the pull request.
+- Comments explain why; they do not repeat the code. Write the whole comment in Chinese first and the whole English translation below it, not line by line.
+- Explain a risk that is left unfixed in a comment next to the code, not only in the pull request.
 - Write log messages in English: what happened, then `key=value`. Do not log passwords, secrets or full authentication parameters.

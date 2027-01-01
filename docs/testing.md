@@ -21,8 +21,8 @@ With several pull requests open at once, build and test each branch on its own.
 - Every bug fix needs a test. Run it on the code without your change. It must fail there.
 - Every new branch and guard also needs a test. Take them out one at a time, and the test must fail. If a test really cannot cover one, write down why and how you verified it.
 - Create `tests/test_<name>.cpp` and run `cmake ..` again. Return 0 from `main` on success and another value on failure.
-- Add the name to `GATING_TESTS` in `tests/CMakeLists.txt`, or CI does not run it. If the test needs WebRTC or SRT, also add it to the matching filter in the same file.
-- Set the log writer on the first line of `main`:
+- Add the name to `GATING_TESTS` in `tests/CMakeLists.txt`, or CI does not run it. If the test needs WebRTC or SRT, also add it to the matching filter in the same file. If it calls the C API, link `mk_api` there as `test_rtp_server_c_api` does.
+- Set the log writer on the first line of `main`, except in a test that starts child processes (see below):
 
   ```cpp
   Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
@@ -31,10 +31,10 @@ With several pull requests open at once, build and test each branch on its own.
   Without it, log lines from several threads can crash the test or be reported as leaks. Do not set it in a static object, which crashes at exit.
 - Do not use a global `Ticker`. It creates the log object too early, which causes errors at exit.
 - If only another thread uses OpenSSL, call `SSL_Initor::Instance();` in `main` first. Otherwise a leak is wrongly reported.
-- No internet access, command line arguments or external files.
+- A test must not need internet access, command line arguments or external files.
 - Let the system assign the ports. When you pick a free port yourself, turn port reuse off (pass `false` for `enable_reuse`).
 - Wait for the event, with a time limit; do not wait for a result with a fixed `sleep`. Judge the time limit by a clock, not by counting `sleep` calls: on Windows, a `sleep` of 1 millisecond may actually sleep 15 milliseconds.
-- For a test that starts child processes, do not start extra threads before starting them.
+- For a test that starts child processes, do not start extra threads before starting them. The log writer starts a thread too.
 - A test usually finishes within seconds. It fails after 120 seconds.
 - If a test sometimes passes and sometimes fails, find the reason. Do not get it to pass by lengthening a `sleep`, rerunning CI or skipping a platform.
 

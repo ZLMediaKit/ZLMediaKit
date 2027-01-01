@@ -21,7 +21,7 @@
 - The commit to be pushed must already have passed the [independent review](review.md). When you ask the user for approval, state the reviewed commit hash and the conclusion.
 - If the work is not finished, open it as a draft; do not open a ready pull request and then comment that it should not be merged yet.
 - When the fix for one root cause is too large and has to be split into several pull requests, each one must be correct when merged alone, and you must state the order and what is still missing. If that cannot be done, do not split.
-- Do not write about a vulnerability that is not yet fixed in a public issue, pull request or commit; [report it privately](https://github.com/ZLMediaKit/ZLMediaKit/security/advisories/new). Titles, commit messages and branch names must not reveal how to attack it either.
+- [Report a vulnerability privately](https://github.com/ZLMediaKit/ZLMediaKit/security/advisories/new) first, and do not open a public issue for it. When you submit the fix, do not reveal how to attack it in the title, description, commit messages or branch name.
 
 ## After the maintainers review
 
