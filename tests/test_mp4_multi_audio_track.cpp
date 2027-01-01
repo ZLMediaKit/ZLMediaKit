@@ -345,6 +345,10 @@ void testMuxerLimit() {
     expect(video_first.find("0 1 2 ") == 0 && video_first.find(" 63 ") == string::npos, "unexpected ts tracks: " + video_first);
     auto video_last = muxAll(string(63, 'a') + string(1, kVideo));
     expect(video_last.find("0 1 ") == 0 && video_last.find(" 62 ") == string::npos && end_with(video_last, " 63 "), "unexpected ts tracks: " + video_last);
+    // 已有视频时，放不下的第二个视频直接忽略，不影响已添加的track
+    // If there is already a video, the second one that does not fit is ignored and the tracks already added are not affected
+    auto two_videos = muxAll(string(1, kVideo) + string(63, 'a') + string(1, kVideo));
+    expect(two_videos == video_first, "unexpected ts tracks with two videos: " + two_videos);
 }
 #else
 void testMuxerLimit() {}
