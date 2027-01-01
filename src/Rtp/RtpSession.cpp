@@ -89,14 +89,6 @@ void RtpSession::onRtpPacket(const char *data, size_t len) {
         WarnP(this) << "Not rtp packet";
         return;
     }
-    if (!_is_udp) {
-        GET_CONFIG(uint32_t, rtpMaxSize, Rtp::kRtpMaxSize);
-        if (len > 1024 * rtpMaxSize) {
-            _search_rtp = true;
-            WarnL << "rtp包长度异常(" << len << ")，发送端可能缓存溢出并覆盖，开始搜索ssrc以便恢复上下文";
-            return;
-        }
-    }
 
     // 未设置ssrc时，尝试获取ssrc  [AUTO-TRANSLATED:30f31a81]
     // Try to get ssrc when ssrc is not set
@@ -139,40 +131,13 @@ void RtpSession::onRtpPacket(const char *data, size_t len) {
     _ticker.resetTime();
 }
 
-const char *RtpSession::findSSRC(const char *data, ssize_t len, uint32_t ssrc, ssize_t min_offset) {
-    // 搜索起点必须保证匹配点前有 min_offset 字节可回退，否则回退后会读到 data 之前  [AUTO-TRANSLATED:2af4e647]
-    // The scan must start at min_offset so rewinding from the match never reads before data
-    for (ssize_t i = min_offset; i <= len - 4; ++i) {
-        auto ptr = (const uint8_t *)data + i;
-        if (ptr[0] == (ssrc >> 24) && ptr[1] == ((ssrc >> 16) & 0xFF) && ptr[2] == ((ssrc >> 8) & 0xFF)
-            && ptr[3] == (ssrc & 0xFF)) {
-            return (const char *)ptr;
-        }
-    }
-    return nullptr;
+const char *RtpSession::onRtpTooLarge(const char *data, size_t len) {
+    WarnL << "rtp包长度异常(" << len << ")，发送端可能缓存溢出并覆盖，开始搜索ssrc以便恢复上下文";
+    _search_rtp = true;
+    // 只丢弃一个字节，其后的数据可能都是正常的包
+    // Only one byte is discarded, the data after it may be normal packets
+    return data + 1;
 }
-
-const char *RtpSession::findPsHeaderFlag(const char *data, ssize_t len, ssize_t min_offset) {
-    for (ssize_t i = min_offset; i <= len - 4; ++i) {
-        auto ptr = (const uint8_t *)data + i;
-        // PsHeader 0x000001ba、PsSystemHeader0x000001bb（关键帧标识）  [AUTO-TRANSLATED:f8146534]
-        // PsHeader 0x000001ba, PsSystemHeader 0x000001bb (keyframe identifier)
-        if (ptr[0] == (0x00) && ptr[1] == (0x00) && ptr[2] == (0x01) && ptr[3] == (0xbb)) {
-            return (const char *)ptr;
-        }
-    }
-
-    return nullptr;
-}
-
-// rtp长度到ssrc间的长度固定为10  [AUTO-TRANSLATED:7428bd59]
-// The length between rtp length and ssrc is fixed to 10
-static size_t constexpr kSSRCOffset = 2 + 4 + 4;
-// rtp长度到ps header间的长度固定为14 （暂时不采用找ps header,采用找system header代替）  [AUTO-TRANSLATED:cf6b289c]
-// The length between rtp length and ps header is fixed to 14 (temporarily not using ps header, using system header instead)
-// rtp长度到ps system header间的长度固定为20 (关键帧标识)  [AUTO-TRANSLATED:abe8bb8e]
-// The length between rtp length and ps system header is fixed to 20 (keyframe identifier)
-static size_t constexpr kPSHeaderOffset = 2 + 4 + 4 + 4 + 20;
 
 ssize_t RtpSession::onRecvHeader(const char *data, size_t len) {
     if (!_search_rtp) {
@@ -180,132 +145,129 @@ ssize_t RtpSession::onRecvHeader(const char *data, size_t len) {
     }
     // 搜索上下文期间，这一段是待丢弃的残余数据，不是完整的rtp包，不能按包解析
     // While searching for the context, this segment is residual data to be discarded, not a complete rtp packet
-    if (_search_rtp_finished) {
-        // 下个包开始就是正确的rtp包了  [AUTO-TRANSLATED:a73a3a61]
-        // The next packet is the correct rtp packet
-        _search_rtp_finished = false;
-        _search_rtp = false;
-    }
     return 0;
 }
 
 const char *RtpSession::onSearchPacketTail(const char *data, size_t len) {
-    if (!_search_rtp) {
-        // tcp上下文正常，不用搜索ssrc  [AUTO-TRANSLATED:cab86669]
-        // Tcp context is normal, no need to search ssrc
-        return RtpSplitter::onSearchPacketTail(data, len);
-    }
-    // 每轮搜索都重新判定，避免沿用上一次恢复的结果
-    // Re-evaluate on every search so that the result of the previous recovery is never reused
-    _search_rtp_finished = false;
-    const char *rtp_ptr = nullptr;
-    if (!_process) {
-        InfoL << "ssrc未获取到，无法通过ssrc恢复tcp上下文；尝试搜索PsSystemHeader恢复tcp上下文。";
-        rtp_ptr = searchByPsHeaderFlag(data, len, _ssrc, _search_rtp_finished, _search_rtp);
-    } else {
-        rtp_ptr = searchBySSRC(data, len, _ssrc, _search_rtp_finished, _search_rtp);
-        if (!rtp_ptr) {
-            // ssrc搜索失败继续尝试搜索ps header flag  [AUTO-TRANSLATED:e8f65bd2]
-            // Continue to search for ps header flag if ssrc search fails
-            rtp_ptr = searchByPsHeaderFlag(data, len, _ssrc, _search_rtp_finished, _search_rtp);
+    if (_search_rtp) {
+        bool found = false, interleaved = false;
+        auto rtp_ptr = searchRtp(data, len, _ssrc, found, interleaved);
+        if (!found || rtp_ptr != data) {
+            // 返回位置之前的数据会被丢弃，然后从该位置再次搜索
+            // The data before the returned position will be discarded, then the search goes on from this position
+            return rtp_ptr;
         }
+        InfoP(this) << "tcp上下文恢复成功, ssrc:" << _ssrc;
+        _search_rtp = false;
+        resetHeaderFormat(interleaved);
     }
-    // 纵深防御：搜索结果必须落在本次缓冲区内  [AUTO-TRANSLATED:cab86669]
-    // Defense in depth: the search result must point inside this buffer
-    if (rtp_ptr && (rtp_ptr < data || rtp_ptr > data + (ssize_t)len)) {
-        WarnL << "rtp搜索结果指针越界，丢弃本次搜索结果";
-        return nullptr;
-    }
-    return rtp_ptr;
+    return RtpSplitter::onSearchPacketTail(data, len);
 }
 
-const char *RtpSession::searchBySSRC(const char *data, size_t len, uint32_t ssrc,
-                                     bool &search_rtp_finished, bool &search_rtp) {
-    InfoL << "尝试rtp搜索ssrc..._ssrc=" << ssrc;
-    // 第一个ssrc至少要在 kSSRCOffset 之后，否则回退读取长度字段时会越过 data 起始处  [AUTO-TRANSLATED:6b010df0]
-    // The first ssrc must be at least kSSRCOffset bytes in, otherwise rewinding to read the length field reads before data
-    auto ssrc_ptr0 = findSSRC(data, (ssize_t)len, ssrc, (ssize_t)kSSRCOffset);
-    if (!ssrc_ptr0) {
-        // 未搜索到任意rtp，返回数据不够  [AUTO-TRANSLATED:50db17ed]
-        // Return insufficient data if no rtp is found
-        InfoL << "rtp搜索ssrc失败（第一个数据不够），丢弃rtp数据为：" << len;
-        return nullptr;
-    }
-    // 这两个字节是第一个rtp的长度字段  [AUTO-TRANSLATED:75816ba4]
-    // These two bytes are the length field of the first rtp
-    auto rtp_len_ptr = (ssrc_ptr0 - kSSRCOffset);
-    auto rtp_len = ((uint8_t *)rtp_len_ptr)[0] << 8 | ((uint8_t *)rtp_len_ptr)[1];
+const char *RtpSession::searchRtp(const char *data, size_t len, uint32_t ssrc, bool &found, bool &interleaved) {
+    GET_CONFIG(uint32_t, rtpMaxSize, Rtp::kRtpMaxSize);
+    // rtp长度字段，4字节的rtp头中它之前是'$'和通道号
+    // The length field of the rtp, it follows '$' and the channel in the 4-byte rtp header
+    static constexpr size_t kLengthSize = 2;
+    static constexpr size_t kInterleavedSize = 2;
+    static constexpr size_t kHeaderSize = RtpPacket::kRtpHeaderSize;
+    // 首个rtp之后必须以相同格式的包头相接的包数。只检查一个包不能确定包头格式：
+    // 首个rtp的末尾被截断时，它的长度可能恰好落在后面某个包之前，看似另一种格式；而再下一个包的位置由后者自身的长度决定，与格式不符
+    // The number of packets which must follow the first rtp with the same header format. The format can not be determined from a single one: if the end of the
+    // first rtp is cut off, its length may happen to end before one of the later packets, which looks like another format. The position of the packet after that
+    // one is given by its own length, and does not match this format
+    static constexpr int kFollowingCount = 2;
+    // 首个rtp之后最多检查的帧数。流中可能夹有私有数据或空帧，正常接收时只是忽略，因此搜索时也跳过，但不计入上面的包数；每个rtp之后有两个这样的帧时，需要检查6个
+    // The maximum number of frames which are checked after the first rtp. There may be private data or empty frames in the stream. They are just ignored while
+    // receiving normally, so the search skips them as well, but does not count them as the packets above; if two of them follow each rtp, 6 frames have to be
+    // checked
+    static constexpr int kMaxFrames = 3 * kFollowingCount;
 
-    // 长度字段必须落在本缓冲区内，否则后续 findSSRC 的起点无效  [AUTO-TRANSLATED:238eaa43]
-    // The length field must stay inside the buffer, otherwise the next findSSRC start is invalid
-    auto remaining = data + (ssize_t)len - ssrc_ptr0;
-    if (rtp_len > remaining) {
-        InfoL << "rtp搜索ssrc失败(长度字段越界)，丢弃rtp数据为：" << len;
-        return nullptr;
-    }
-    // 搜索第二个rtp的ssrc，此处起点为下一帧长度字段前8字节，offset 2 正好对应ssrc
-    // Search for the second rtp's ssrc; the start here is 8 bytes before the next frame length field, so offset 2 is the ssrc
-    auto ssrc_ptr1 = findSSRC(ssrc_ptr0 + rtp_len, remaining - rtp_len, ssrc);
-    if (!ssrc_ptr1) {
-        // 未搜索到第二个rtp，返回数据不够  [AUTO-TRANSLATED:3a78a586]
-        // Return insufficient data if the second rtp is not found
-        InfoL << "rtp搜索ssrc失败(第二个数据不够)，丢弃rtp数据为：" << len;
-        return nullptr;
-    }
-
-    // 两个ssrc的间隔正好等于rtp的长度(外加rtp长度字段)，那么说明找到rtp  [AUTO-TRANSLATED:b1517bfd]
-    // The interval between the two ssrcs is exactly equal to the length of the rtp (plus the rtp length field), which means that the rtp is found
-    auto ssrc_offset = ssrc_ptr1 - ssrc_ptr0;
-    if (ssrc_offset == rtp_len + 2 || ssrc_offset == rtp_len + 4) {
-        InfoL << "rtp搜索ssrc成功，tcp上下文恢复成功，丢弃的rtp残余数据为：" << rtp_len_ptr - data;
-        search_rtp_finished = true;
-        if (rtp_len_ptr == data) {
-            // 停止搜索rtp，否则会进入死循环  [AUTO-TRANSLATED:319eefa7]
-            // Stop searching for rtp, otherwise it will enter an infinite loop
-            search_rtp = false;
+    found = false;
+    // 首个因数据不够而无法判断的位置
+    // The first position that can not be judged yet, because there is not enough data
+    size_t pending = len;
+    size_t pos = 0;
+    for (; pos + kLengthSize + kHeaderSize <= len; ++pos) {
+        auto rtp = data + pos + kLengthSize;
+        uint32_t rtp_ssrc = 0;
+        if (!isRtp(rtp, kHeaderSize) || !getSSRC(rtp, kHeaderSize, rtp_ssrc) || (ssrc && rtp_ssrc != ssrc)) {
+            continue;
         }
-        // 前面的数据都需要丢弃，这个是rtp的起始  [AUTO-TRANSLATED:129082d2]
-        // All previous data needs to be discarded, this is the start of rtp
-        return rtp_len_ptr;
+        // 长度字段之前的数据：没有，或'$'和通道号，后者之前可能还有ehome私有头
+        // The data before the length field: nothing, or '$' and the channel, which may follow the ehome private header
+        const bool has_dollar = pos >= kInterleavedSize && data[pos - kInterleavedSize] == '$';
+        for (size_t prefix_size : { (size_t)0, kInterleavedSize, kEhomeHeaderSize + kInterleavedSize }) {
+            interleaved = prefix_size != 0;
+            if (interleaved && !has_dollar) {
+                break;
+            }
+            // 4字节的rtp头可能是ehome，它的rtp头之后多一个'\r'，不计入rtp的长度
+            // The 4-byte rtp header may be ehome, which has another byte '\r' after the rtp header, it does not count as the length of the rtp
+            const size_t max_len = 1024 * rtpMaxSize + (interleaved ? 1 : 0);
+            auto cur = pos;
+            int following = 0;
+            bool same_ssrc = false, confirmed = false;
+            for (int i = 0; i < kMaxFrames && !confirmed; ++i) {
+                size_t rtp_len = (uint8_t)data[cur] << 8 | (uint8_t)data[cur + 1];
+                if (rtp_len > max_len) {
+                    // 恢复后读到超长的长度时会重新搜索，因此不必再检查其后的数据；如果首个rtp之后已有相同ssrc的rtp，它就是流中真实的包，不能丢弃
+                    // The search starts again when a length that is too large is read after the recovery, so the data after it is not checked. If there is already an
+                    // rtp with the same ssrc after the first one, the first one is a real packet of the stream and must not be discarded
+                    confirmed = same_ssrc;
+                    break;
+                }
+                // 首个必须是rtp，其后的可能是更短的rtcp或其他数据
+                // The first one must be rtp, the later ones may be rtcp or other data, which can be shorter
+                if (i == 0 && rtp_len < kHeaderSize) {
+                    break;
+                }
+                cur += kLengthSize + rtp_len + prefix_size;
+                if (cur + kLengthSize + kHeaderSize > len) {
+                    pending = (std::min)(pending, pos);
+                    break;
+                }
+                if ((interleaved && data[cur - kInterleavedSize] != '$')
+                    || (prefix_size > kInterleavedSize && !isEhome(data + cur - prefix_size, prefix_size))) {
+                    break;
+                }
+                auto next_rtp = data + cur + kLengthSize;
+                // 也可能是rtcp，两者的版本号位置相同
+                // It may be rtcp as well, the version is at the same position in both of them
+                if ((uint8_t)next_rtp[0] >> 6 != RtpPacket::kRtpVersion) {
+                    // 以4字节的rtp头或ehome私有头开头时，说明实际上不是2字节的rtp头。私有数据的长度字段也可能恰好像它们，因此还要检查真正的包头一定有的'$'：
+                    // 首个rtp的长度字段之前，或ehome私有头之后
+                    // If it begins with the 4-byte rtp header or the ehome private header, it is not the 2-byte rtp header in fact. The length field of private data may
+                    // happen to look like them as well, so the '$' which the real headers always have is also checked: before the length field of the first rtp, or
+                    // after the ehome private header
+                    bool is_interleaved = has_dollar && data[cur] == '$';
+                    bool is_ehome = isEhome(data + cur, len - cur) && cur + kEhomeHeaderSize < len && data[cur + kEhomeHeaderSize] == '$';
+                    if (!interleaved && (is_interleaved || is_ehome)) {
+                        break;
+                    }
+                    continue;
+                }
+                uint32_t next_ssrc = 0;
+                getSSRC(next_rtp, kHeaderSize, next_ssrc);
+                // ssrc未知时，两个ssrc都来自待检查的数据，不足以确认，因此序号也必须相接，中间可能有其他包
+                // If the ssrc is unknown, both of them come from the data being checked, which is not enough to confirm it, so the sequence numbers must follow
+                // each other as well, there may be another packet between them
+                uint16_t seq_diff = ((uint8_t)next_rtp[2] << 8 | (uint8_t)next_rtp[3]) - ((uint8_t)rtp[2] << 8 | (uint8_t)rtp[3]);
+                same_ssrc = same_ssrc || (next_ssrc == rtp_ssrc && (ssrc || (seq_diff && seq_diff <= kFollowingCount)));
+                // 其他的可以是rtcp或其他ssrc的rtp
+                // The others may be rtcp or rtp with another ssrc
+                confirmed = ++following >= kFollowingCount && same_ssrc;
+            }
+            if (confirmed) {
+                found = true;
+                return data + pos - (interleaved ? kInterleavedSize : 0);
+            }
+        }
     }
-    // 第一个rtp长度不匹配，说明第一个找到的ssrc不是rtp，丢弃之，我们从第二个ssrc所在rtp开始搜索  [AUTO-TRANSLATED:ec35b2ba]
-    // The length of the first rtp does not match, which means that the first ssrc found is not rtp, discard it, we start searching from the second ssrc rtp
-    return ssrc_ptr1 - kSSRCOffset;
-}
-
-const char *RtpSession::searchByPsHeaderFlag(const char *data, size_t len, uint32_t &ssrc,
-                                             bool &search_rtp_finished, bool &search_rtp) {
-    InfoL << "尝试rtp搜索PsSystemHeaderFlag..._ssrc=" << ssrc;
-    // flag至少要在 kPSHeaderOffset 之后，否则回退得到的 rtp_ptr 会落在 data 之前  [AUTO-TRANSLATED:77a18970]
-    // The flag must be at least kPSHeaderOffset bytes in, otherwise the rewound rtp_ptr falls before data
-    auto ps_header_flag_ptr = findPsHeaderFlag(data, (ssize_t)len, (ssize_t)kPSHeaderOffset);
-    if (!ps_header_flag_ptr) {
-        InfoL << "rtp搜索flag失败，丢弃rtp数据为：" << len;
-        return nullptr;
-    }
-
-    auto rtp_ptr = ps_header_flag_ptr - kPSHeaderOffset;
-    search_rtp_finished = true;
-    if (rtp_ptr == data) {
-        // 停止搜索rtp，否则会进入死循环  [AUTO-TRANSLATED:319eefa7]
-        // Stop searching for rtp, otherwise it will enter an infinite loop
-        search_rtp = false;
-    }
-    InfoL << "rtp搜索flag成功，tcp上下文恢复成功，丢弃的rtp残余数据为：" << rtp_ptr - data;
-
-    // TODO or Not ? 更新设置ssrc  [AUTO-TRANSLATED:9c21db0a]
-    // TODO or Not ? Update setting ssrc
-    uint32_t rtp_ssrc = 0;
-    auto rtp_data_ptr = rtp_ptr + 2;
-    auto rtp_data_len = data + (ssize_t)len - rtp_data_ptr;
-    if (getSSRC(rtp_data_ptr, rtp_data_len, rtp_ssrc)) {
-        ssrc = rtp_ssrc;
-        InfoL << "设置ssrc为：" << ssrc;
-    } else {
-        WarnL << "从搜索结果获取ssrc失败，保持原ssrc=" << ssrc;
-    }
-    // RtpServer::updateSSRC(uint32_t ssrc)
-    return rtp_ptr;
+    // 之前的位置都已排除，不必保留，避免重复扫描；'$'和通道号可能在其之前，需要保留
+    // All the positions before are excluded, so they are not kept and not scanned again; '$' and the channel may be before it and have to be kept
+    pos = (std::min)(pos, pending);
+    return data + (pos > kInterleavedSize ? pos - kInterleavedSize : 0);
 }
 
 }//namespace mediakit
