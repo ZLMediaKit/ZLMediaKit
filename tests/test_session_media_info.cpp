@@ -1486,6 +1486,7 @@ void testRtspCSeq(const EventPoller::Ptr &poller) {
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     // 不限流量大小，都上报流量统计
     // The traffic is always reported regardless of its size
     mINI::Instance()[General::kFlowThreshold] = 0;

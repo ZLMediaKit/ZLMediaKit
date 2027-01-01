@@ -12,6 +12,7 @@
 #define MK_EVENT_OBJECTS_H
 #include "mk_common.h"
 #include "mk_tcp.h"
+#include "mk_thread.h"
 #include "mk_track.h"
 #include "mk_util.h"
 #ifdef __cplusplus
@@ -195,6 +196,12 @@ API_EXPORT int API_CALL mk_media_source_close(const mk_media_source ctx,int forc
 API_EXPORT int API_CALL mk_media_source_seek_to(const mk_media_source ctx,uint32_t stamp);
 // MediaSource::setSpeed()
 API_EXPORT void API_CALL mk_media_source_set_speed(const mk_media_source ctx, float speed);
+// 获取MediaSource归属的事件线程。事件线程之外的调用者（应用线程、脚本宿主、语言绑定等）
+// 可用它把后续变更操作派发到归属线程后再执行，与C++ API的线程纪律一致
+// Get the owner EventPoller thread of the MediaSource. Callers outside the event threads
+// (application threads, script hosts, language bindings, ...) can use it to dispatch further
+// mutating operations onto that thread, matching the C++ API's thread discipline
+API_EXPORT mk_thread API_CALL mk_media_source_get_owner_thread(const mk_media_source ctx);
 
 /**
  * rtp推流成功与否的回调(第一次成功后，后面将一直重试)

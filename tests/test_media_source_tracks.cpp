@@ -78,6 +78,7 @@ bool testThrowingListener() {
 } // namespace
 
 int main() {
+    toolkit::Logger::Instance().setWriter(std::make_shared<toolkit::AsyncLogWriter>());
     try {
         if (!testNoListener()) {
             return 1;

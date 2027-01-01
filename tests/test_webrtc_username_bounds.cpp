@@ -111,6 +111,7 @@ void testQueryPollerRegisteredUser() {
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     try {
         testQueryPollerDelimiterOnly();
         testQueryPollerUnknownUser();

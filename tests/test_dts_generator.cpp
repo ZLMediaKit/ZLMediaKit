@@ -181,6 +181,7 @@ void testNoBFrame() {
 } // namespace
 
 int main() {
+    toolkit::Logger::Instance().setWriter(std::make_shared<toolkit::AsyncLogWriter>());
     try {
         testChange();
         testGlitch();
