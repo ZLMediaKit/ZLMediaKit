@@ -355,6 +355,7 @@ void testMetadataFps() {
 } // namespace
 
 int main() {
+    toolkit::Logger::Instance().setWriter(std::make_shared<toolkit::AsyncLogWriter>());
     testDiscovery();
     testConfiguration();
     testConfigurationWithoutSequenceHeader();

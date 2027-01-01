@@ -49,11 +49,22 @@ void MP4Reader::setup(const MediaTuple &tuple, const std::string &file_path, con
     // 明确指定文件路径时(api加载)不限制目录
     string root_dir;
     if (_file_path.empty()) {
+        // 先校验媒体源标识，避免非法 vhost/app/stream 在打开文件阶段触发路径穿越或目录扫描
+        // Validate the media tuple before touching the filesystem to prevent path traversal or directory scans during openMP4
+        tuple.check();
         GET_CONFIG(string, recordPath, Protocol::kMP4SavePath);
         GET_CONFIG(bool, enableVhost, General::kEnableVhost);
         // 流名来自播放端，可能含分号从而被拆分成多个文件，每个文件都只能位于该应用的点播目录内
         root_dir = File::absolutePath(enableVhost ? tuple.vhost + "/" + tuple.app : tuple.app, recordPath);
         _file_path = File::absolutePath(tuple.stream, root_dir);
+    } else if (!tuple.stream.empty()) {
+        // 明确指定文件路径且需要创建 MediaSource 时，同样先校验媒体源标识
+        // Also validate the media tuple before opening files when creating a MediaSource from an explicit path
+        auto checked_tuple = tuple;
+        if (!option.stream_replace.empty()) {
+            checked_tuple.stream = option.stream_replace;
+        }
+        checked_tuple.check();
     }
 
     _demuxer = std::make_shared<MultiMP4Demuxer>();

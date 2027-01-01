@@ -206,7 +206,12 @@ API_EXPORT int API_CALL mk_media_source_get_reader_count(const mk_media_source c
 API_EXPORT int API_CALL mk_media_source_get_total_reader_count(const mk_media_source ctx){
     assert(ctx);
     MediaSource *src = (MediaSource *)ctx;
-    return src->totalReaderCount();
+    try {
+        return src->totalReaderCount();
+    } catch (std::exception &ex) {
+        WarnL << "totalReaderCount failed: " << ex.what();
+        return -1;
+    }
 }
 
 API_EXPORT int API_CALL mk_media_source_get_track_count(const mk_media_source ctx) {
@@ -280,7 +285,12 @@ API_EXPORT uint64_t API_CALL mk_media_source_get_create_stamp(const mk_media_sou
 API_EXPORT int API_CALL mk_media_source_is_recording(const mk_media_source ctx,int type) {
     assert(ctx);
     MediaSource *src = (MediaSource *)ctx;
-    return src->isRecording((Recorder::type)type);
+    try {
+        return src->isRecording((Recorder::type)type);
+    } catch (std::exception &ex) {
+        WarnL << "isRecording failed: " << ex.what();
+        return -1;
+    }
 }
 
 API_EXPORT int API_CALL mk_media_source_get_bytes_speed(const mk_media_source ctx) {
@@ -311,6 +321,17 @@ API_EXPORT void API_CALL mk_media_source_set_speed(const mk_media_source ctx, fl
     assert(ctx);
     MediaSource *src = (MediaSource *)ctx;
     src->getOwnerPoller()->async([=]() mutable {  src->speed(speed); });
+}
+
+API_EXPORT mk_thread API_CALL mk_media_source_get_owner_thread(const mk_media_source ctx) {
+    assert(ctx);
+    MediaSource *src = (MediaSource *)ctx;
+    try {
+        return (mk_thread)src->getOwnerPoller().get();
+    } catch (std::exception &ex) {
+        WarnL << "getOwnerPoller failed: " << ex.what();
+        return nullptr;
+    }
 }
 
 API_EXPORT void API_CALL mk_media_source_start_send_rtp(const mk_media_source ctx, const char *dst_url, uint16_t dst_port, const char *ssrc, int con_type, on_mk_media_source_send_rtp_result cb, void *user_data) {
