@@ -28,8 +28,11 @@ MP4Demuxer::~MP4Demuxer() {
 void MP4Demuxer::openMP4(const string &file) {
     closeMP4();
 
+    if (File::is_dir(file)) {
+        throw std::runtime_error(string("打开文件失败(目标为目录):") + file);
+    }
     _mp4_file = std::make_shared<MP4FileDisk>();
-    _mp4_file->openFile(file.data(), "rb+");
+    _mp4_file->openFile(file.data(), "rb");
     _mov_reader = _mp4_file->createReader();
     getAllTracks();
     _duration_ms = mov_reader_getduration(_mov_reader.get());
@@ -212,19 +215,46 @@ uint64_t MP4Demuxer::getDurationMS() const {
 
 /////////////////////////////////////////////////////////////////////////////////
 
-// 把文件路径限制在root_dir目录内
-static string limitToRootDir(const string &file, string root_dir) {
-    if (root_dir.back() != '/') {
-        root_dir.push_back('/');
+static string normalizePathSeparators(string path) {
+    std::replace(path.begin(), path.end(), '\\', '/');
+    return path;
+}
+
+static string ensureTrailingSlash(string path) {
+    if (!path.empty() && path.back() != '/') {
+        path.push_back('/');
     }
+    return path;
+}
+
+// 把文件路径限制在root_dir目录内（词法层，统一处理 '/' 与 '\' 分隔符，拒绝 NUL 与任何 '..' 段，且结果必须位于 root_dir 内）
+// Restrict a file path within root_dir at the lexical level (normalizing '/' and '\', rejecting NUL and any '..' segment,
+// and requiring the resolved path to remain strictly inside root_dir).
+static string limitToRootDir(const string &file, string root_dir) {
+    if (file.find('\0') != string::npos) {
+        throw std::invalid_argument("invalid mp4 path containing NUL");
+    }
+    root_dir = ensureTrailingSlash(File::absolutePath("", normalizePathSeparators(std::move(root_dir))));
+    string normalized = normalizePathSeparators(file);
     // 已经是root_dir内的完整路径时先去掉该前缀，其他路径一律视为相对root_dir的路径
-    return File::absolutePath(start_with(file, root_dir) ? file.substr(root_dir.size()) : file, root_dir);
+    string relative = start_with(normalized, root_dir) ? normalized.substr(root_dir.size()) : normalized;
+    for (const auto &seg : split(relative, "/")) {
+        if (seg == "..") {
+            throw std::invalid_argument(string("mp4 path escapes root directory: ") + file);
+        }
+    }
+    auto resolved = File::absolutePath(relative, root_dir);
+    if (!start_with(resolved, root_dir) || resolved.size() <= root_dir.size()) {
+        throw std::invalid_argument(string("mp4 path escapes root directory: ") + file);
+    }
+    return resolved;
 }
 
 void MultiMP4Demuxer::openMP4(const string &files_string, const string &root_dir) {
     std::vector<std::string> files;
-    if (File::is_dir(files_string)) {
-        File::scanDir(files_string, [&](const string &path, bool is_dir) {
+    const string dir_candidate = root_dir.empty() ? files_string : limitToRootDir(files_string, root_dir);
+    if (File::is_dir(dir_candidate)) {
+        File::scanDir(dir_candidate, [&](const string &path, bool is_dir) {
             if (!is_dir && end_with(path, ".mp4")) {
                 files.emplace_back(path);
             }

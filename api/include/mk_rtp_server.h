@@ -21,13 +21,14 @@ typedef struct mk_rtp_server_t *mk_rtp_server;
  * @param port 监听端口，0则为随机
  * @param tcp_mode tcp模式(0: 不监听端口 1: 监听端口 2: 主动连接到服务端)
  * @param stream_id 该端口绑定的流id
- * @param multiple 多路复用RTP服务器 1: 开启 0: 不开启
- * @return
+ * @param multiplex 多路复用RTP服务器 1: 开启，一个端口接收多个流，udp以ssrc(8位16进制)为流id，不使用stream_id，也不会触发on_mk_rtp_server_detach 0: 不开启，一个端口一个流
+ * @return 服务器对象，启动失败(例如端口被占用)返回NULL
  * Create GB28181 RTP server
  * @param port Listening port, 0 for random
  * @param tcp_mode tcp mode (0: not listening to port 1: listening to port 2: actively connect to the server)
  * @param stream_id Stream id bound to this port
- * @return
+ * @param multiplex Multiplexed RTP server 1: enabled, one port receives multiple streams, for udp the stream id is the ssrc (8 hexadecimal digits) and stream_id is not used, and on_mk_rtp_server_detach is not triggered 0: disabled, one stream per port
+ * @return Server object, NULL if the start fails (for example, the port is in use)
  
  * [AUTO-TRANSLATED:0c5fd548]
  */
@@ -97,11 +98,11 @@ API_EXPORT uint16_t API_CALL mk_rtp_server_port(mk_rtp_server ctx);
 typedef void(API_CALL *on_mk_rtp_server_detach)(void *user_data);
 
 /**
- * 监听B28181 RTP 服务器接收流超时事件
+ * 监听B28181 RTP 服务器接收流超时事件，开启多路复用(multiplex为1)时不会触发
  * @param ctx 服务器对象
  * @param cb 回调函数
  * @param user_data 回调函数用户数据指针
- * Listen for B28181 RTP server receiving stream timeout events
+ * Listen for B28181 RTP server receiving stream timeout events, not triggered if multiplexing is enabled (multiplex is 1)
  * @param ctx Server object
  * @param cb Callback function
  * @param user_data Callback function user data pointer

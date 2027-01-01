@@ -26,9 +26,13 @@ SrtTransportImp::~SrtTransportImp() {
 
 
 SrtTransport::Ptr querySrtTransport(uint8_t *data, size_t size, const EventPoller::Ptr& poller) {
+    if (!data || size < ControlPacket::HEADER_SIZE) {
+        return nullptr;
+    }
+
     if (DataPacket::isDataPacket(data, size)) {
         uint32_t socket_id = DataPacket::getSocketID(data, size);
-        return SrtTransportManager::Instance().getItem(socket_id);
+        return socket_id ? SrtTransportManager::Instance().getItem(socket_id) : nullptr;
     }
 
     if (HandshakePacket::isHandshakePacket(data, size)) {
@@ -41,12 +45,16 @@ SrtTransport::Ptr querySrtTransport(uint8_t *data, size_t size, const EventPolle
         if (type == HandshakePacket::HS_TYPE_CONCLUSION) {
             // 握手第二阶段
             uint32_t sync_cookie = HandshakePacket::getSynCookie(data, size);
-            return SrtTransportManager::Instance().getHandshakeItem(sync_cookie);
+            return sync_cookie ? SrtTransportManager::Instance().getHandshakeItem(sync_cookie) : nullptr;
         }
     }
 
+    if (!ControlPacket::isControlPacket(data, size)) {
+        return nullptr;
+    }
+
     uint32_t socket_id = ControlPacket::getSocketID(data, size);
-    return SrtTransportManager::Instance().getItem(socket_id);
+    return socket_id ? SrtTransportManager::Instance().getItem(socket_id) : nullptr;
 }
 
 

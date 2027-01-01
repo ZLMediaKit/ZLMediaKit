@@ -40,7 +40,9 @@ find_package(PCAP QUIET)
 # candidates: test_vp9_rtp currently fails and will be added once fixed; test_rtcp_nack is built
 # only with WebRTC enabled and is not verified yet.
 set(GATING_TESTS
+  test_api_secret
   test_av1_rtmp
+  test_dts_generator
   test_amf
   test_h26x_short_frame
   test_rtp_sei_dts
@@ -56,18 +58,22 @@ set(GATING_TESTS
   test_muxer_duplicate_track
   test_rtcp_xr_bounds
   test_player_proxy_multi_track
+  test_process_exit_code
   test_rtcp_sdes_bounds
   test_rtmp_audio_bounds
   test_rtp_encoder_safety
   test_rtmp_play_stream_index
   test_mp4_send_rtp_tail
+  test_rtp_server_start_failure
   test_rtp_session_bounds
   test_rtp_reassembly_bounds
   test_mp4_vod_concurrent
   test_rtsp_play_track
   test_session_media_info
+  test_rtp_server_c_api
   test_srt_caller_port
   test_srt_crypto_bounds
+  test_srt_packet_bounds
   test_sortor
   test_sdp_parser
   test_stun_attribute_bounds
@@ -85,6 +91,13 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
     endif()
   endif()
 
+  if(NOT TARGET mk_api)
+    # C API 未开启时跳过调用 C API 的用例
+    if("${TEST_EXE_NAME}" MATCHES "test_rtp_server_c_api")
+      continue()
+    endif()
+  endif()
+
   if(NOT TARGET ZLMediaKit::WebRTC)
     # 暂时过滤掉依赖 WebRTC 的测试模块
     if("${TEST_EXE_NAME}" MATCHES "test_rtcp_nack|test_webrtc_regression|test_turn_allocation|test_stun_attribute_bounds|test_webrtc_username_bounds|test_ice_agent_response")
@@ -94,7 +107,15 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
 
   if(NOT TARGET ZLMediaKit::SRT)
     # SRT 未开启时跳过依赖 srt 头的用例
-    if("${TEST_EXE_NAME}" MATCHES "test_srt_caller_port|test_srt_crypto_bounds")
+    if("${TEST_EXE_NAME}" MATCHES "test_srt_caller_port|test_srt_crypto_bounds|test_srt_packet_bounds")
+      continue()
+    endif()
+  endif()
+
+  if(WIN32)
+    # 该用例依赖/bin/sh与信号
+    # This test depends on /bin/sh and signals
+    if("${TEST_EXE_NAME}" MATCHES "test_process_exit_code")
       continue()
     endif()
   endif()
@@ -111,7 +132,9 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
     SET_PROPERTY(TARGET ${TEST_EXE_NAME} PROPERTY FOLDER "test")
   endif()
 
-  if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+  if("${TEST_EXE_NAME}" MATCHES "test_rtp_server_c_api")
+    target_link_libraries(${TEST_EXE_NAME} mk_api)
+  elseif(CMAKE_SYSTEM_NAME MATCHES "Linux")
 
     target_link_libraries(${TEST_EXE_NAME} -Wl,--start-group ${MK_LINK_LIBRARIES} -Wl,--end-group)
   else()
@@ -125,6 +148,10 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
     set_tests_properties(${TEST_EXE_NAME} PROPERTIES TIMEOUT 120)
   endif()
 endforeach()
+
+if(TARGET test_process_exit_code)
+  target_sources(test_process_exit_code PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../server/Process.cpp)
+endif()
 
 if(TARGET test_rtp_pcap)
   target_include_directories(test_rtp_pcap SYSTEM PRIVATE ${PCAP_INCLUDE_DIRS})

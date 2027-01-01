@@ -373,8 +373,14 @@ if(ENABLE_MEM_DEBUG)
 endif()
 
 if(ENABLE_ASAN)
-  list(APPEND COMPILE_OPTIONS_DEFAULT
-    "-fsanitize=address;-fno-omit-frame-pointer")
+  # ZLToolKit 等子模块不读取 COMPILE_OPTIONS_DEFAULT，所以对整个工程生效
+  # Submodules such as ZLToolKit do not read COMPILE_OPTIONS_DEFAULT, so apply it to the whole project
+  add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+  # 子模块编译成动态库时，链接也要带上，否则 macOS 会找不到 asan 的符号
+  # Submodules built as shared libraries need it for linking too, or macOS cannot find the asan symbols
+  if(NOT MSVC)
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fsanitize=address")
+  endif()
   # https://github.com/google/sanitizers/wiki/AddressSanitizer#using-addresssanitizer
   # > In order to use AddressSanitizer you will need to
   # > compile and link your program using clang with the -fsanitize=address switch.

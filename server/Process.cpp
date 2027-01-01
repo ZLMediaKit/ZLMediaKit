@@ -119,6 +119,7 @@ static int cloneFunc(void *ptr) {
 
 void Process::run(const string &cmd, string log_file) {
     kill(2000);
+    _exit_code = -1;
 #ifdef _WIN32
     STARTUPINFO si = { 0 };
     PROCESS_INFORMATION pi = { 0 };
@@ -243,8 +244,10 @@ static bool s_wait(pid_t pid, void *handle, int *exit_code_ptr, bool block) {
 #else
     int status = 0;
     pid_t p = waitpid(pid, &status, block ? 0 : WNOHANG);
-    int exit_code = (status & 0xFF00) >> 8;
-    if (exit_code_ptr) {
+    // 被信号杀死时不能当作正常退出，与shell一致返回128+信号值
+    // It is not a normal exit if the process is killed by a signal, return 128 + signal number as shell does
+    int exit_code = WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+    if (exit_code_ptr && p > 0) {
         *exit_code_ptr = exit_code;
     }
     if (p < 0) {
@@ -306,7 +309,9 @@ static void s_kill(pid_t pid, void *handle, int max_delay, bool force) {
     if (force) {
         // 强制关闭子进程  [AUTO-TRANSLATED:f3c712f6]
         // Force close the child process.
-        TerminateProcess(handle, 0);
+        // 退出代码不能为0，否则会被当作正常退出
+        // The exit code must not be 0, otherwise it is regarded as a normal exit
+        TerminateProcess(handle, 1);
     } else {
         // 非强制关闭，发送Ctr+C信号  [AUTO-TRANSLATED:fe9bf53f]
         // Non-forced closure, send Ctrl+C signal.
