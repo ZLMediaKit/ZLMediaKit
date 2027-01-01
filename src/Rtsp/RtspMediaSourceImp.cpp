@@ -80,10 +80,19 @@ void RtspMediaSourceImp::setProtocolOption(const ProtocolOption &option)
     // When direct proxy mode is enabled, rtsp is directly proxied and not duplicated; however, some rtsp push stream ends, because there are already sps pps in the sdp, rtp no longer includes sps pps,
     // 导致rtc无法播放，所以在rtsp推流rtc播放时，建议关闭直接代理模式  [AUTO-TRANSLATED:2c705dec]
     // This leads to the inability of rtc to play, so it is recommended to turn off direct proxy mode when rtsp pushes the stream and rtc plays
+    auto listener = getListener();
+    if (_muxer) {
+        for (auto &track : _demuxer->getTracks(false)) {
+            track->delDelegate(_muxer.get());
+        }
+        if (listener.lock().get() == _muxer.get()) {
+            listener.reset();
+        }
+    }
     _option = option;
     _option.enable_rtsp = !direct_proxy;
     _muxer = std::make_shared<MultiMediaSourceMuxer>(_tuple, _demuxer->getDuration(), _option);
-    _muxer->setMediaListener(getListener());
+    _muxer->setMediaListener(listener);
     _muxer->setTrackListener(std::static_pointer_cast<RtspMediaSourceImp>(shared_from_this()));
     // 让_muxer对象拦截一部分事件(比如说录像相关事件)  [AUTO-TRANSLATED:32320477]
     // Let the _muxer object intercept some events (such as recording related events)
@@ -95,12 +104,51 @@ void RtspMediaSourceImp::setProtocolOption(const ProtocolOption &option)
     }
 }
 
+static bool isSafeClonedSimulcastStream(const std::string &base_stream, const std::string &cloned_stream) {
+    if (base_stream.empty() || cloned_stream.size() <= base_stream.size() + 1) {
+        return false;
+    }
+    if (cloned_stream.compare(0, base_stream.size(), base_stream) != 0
+        || cloned_stream[base_stream.size()] != '_') {
+        return false;
+    }
+    const std::string rid = cloned_stream.substr(base_stream.size() + 1);
+    if (rid.empty() || rid.size() > 32) {
+        return false;
+    }
+    for (size_t i = 0; i < rid.size(); ++i) {
+        const char ch = rid[i];
+        const bool ok = (ch >= 'a' && ch <= 'z')
+                        || (ch >= 'A' && ch <= 'Z')
+                        || (ch >= '0' && ch <= '9')
+                        || ch == '-' || ch == '_';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 RtspMediaSource::Ptr RtspMediaSourceImp::clone(const std::string &stream) {
+    return clone(stream, getProtocolOption());
+}
+
+RtspMediaSource::Ptr RtspMediaSourceImp::clone(const std::string &stream, const ProtocolOption &option) {
+    if (!isSafeClonedSimulcastStream(_tuple.stream, stream)) {
+        WarnL << "Reject cloning invalid simulcast stream id: " << stream << " (base: " << _tuple.stream << ")";
+        return nullptr;
+    }
+    if (MediaSource::find(_tuple.vhost, _tuple.app, stream)) {
+        WarnL << "Reject cloning already active stream: " << _tuple.vhost << "/" << _tuple.app << "/" << stream;
+        return nullptr;
+    }
     auto tuple = _tuple;
     tuple.stream = stream;
     auto src_imp = std::make_shared<RtspMediaSourceImp>(tuple);
     src_imp->setSdp(getSdp());
-    src_imp->setProtocolOption(getProtocolOption());
+    ProtocolOption sim_option = option;
+    sim_option.stream_replace.clear();
+    src_imp->setProtocolOption(sim_option);
     return src_imp;
 }
 

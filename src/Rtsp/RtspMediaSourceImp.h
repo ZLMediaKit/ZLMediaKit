@@ -140,6 +140,7 @@ public:
     }
 
     RtspMediaSource::Ptr clone(const std::string& stream) override;
+    RtspMediaSource::Ptr clone(const std::string& stream, const ProtocolOption &option);
 private:
     bool _all_track_ready = false;
     ProtocolOption _option;

@@ -13,6 +13,7 @@
 
 #include <stdint.h>
 #include <map>
+#include <set>
 #include <string>
 #include "Common/macros.h"
 #include "Rtsp/Rtsp.h"
@@ -116,14 +117,23 @@ private:
 class RtpExtContext {
 public:
     using Ptr = std::shared_ptr<RtpExtContext>;
+    static constexpr size_t kMaxRidSize = 32;
+    static constexpr size_t kMaxSimulcastRids = 8;
+    static constexpr size_t kMaxSsrcRidMapSize = 32;
+
+    static bool isValidRid(const std::string &rid);
 
     RtpExtContext() = default;
-    void addExtMap(const RtcMedia &media);
+    void addExtMap(const RtcMedia &media, bool is_remote_sdp = false);
 
     void setRid(uint32_t ssrc, const std::string &rid);
     const std::string &getRid() const;
+    bool hasInvalidRid() const;
+    bool isRidAllowed(const std::string &rid) const;
+    size_t getSsrcRidMapSize() const;
+    const std::set<std::string> &getAllowedRids() const;
 
-    void parseRtpExt(const RtpHeader *header, size_t len);
+    void parseRtpExt(const RtpHeader *header, size_t len, bool commit_ssrc_map = true);
     void changeRtpExt(const RtpExtContext &to);
     const RtpExt& getRtpExt(RtpExtType type) const;
     bool needTwoBytesExt() const;
@@ -138,6 +148,9 @@ private:
     // Modify the rtp ext id when receiving rtp
     std::map<uint8_t, RtpExtType> _rtp_ext_id_to_type;
     bool _need_two_bytes_ext = false;
+    bool _has_media_config = false;
+    bool _has_invalid_rid = false;
+    std::set<std::string> _allowed_rids;
     //ssrc --> rid
     std::map<uint32_t/*simulcast ssrc*/, std::string/*rid*/> _ssrc_to_rid;
 

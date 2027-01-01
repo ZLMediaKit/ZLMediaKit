@@ -646,6 +646,13 @@ public:
     //////// simulcast ////////
     std::vector<RtcSSRC> rtp_ssrc_sim;
     std::vector<std::string> rtp_rids;
+    // Original encoding slot index (into a=simulcast / rtp_ssrc_sim) for each surviving entry in rtp_rids.
+    std::vector<size_t> rtp_rid_slots;
+    bool has_simulcast_attr { false };
+    // RFC 8851 standalone a=rid declarations negotiated without a=simulcast,
+    // separated by SDP direction ("send" vs "recv").
+    std::vector<std::string> standalone_rids_send;
+    std::vector<std::string> standalone_rids_recv;
 
     ////////  rtcp  ////////
     bool rtcp_mux { false };

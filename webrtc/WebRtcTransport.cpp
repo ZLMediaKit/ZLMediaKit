@@ -930,7 +930,35 @@ bool WebRtcTransportImp::canRecvRtp() const {
     return false;
 }
 
+static constexpr size_t kMaxRecvSsrcTrackMapSize = 64;
+static constexpr size_t kMaxTrackRtpChannels = RtpExtContext::kMaxSimulcastRids;
+
 void WebRtcTransportImp::onStartWebRTC() {
+    auto bindRecvSsrc = [&](uint32_t ssrc, const MediaTrack::Ptr &owner_track, const string *rid) -> bool {
+        if (!ssrc || !owner_track) {
+            return false;
+        }
+        auto it = _ssrc_to_track_recv.find(ssrc);
+        if (it != _ssrc_to_track_recv.end() && it->second) {
+            if (it->second != owner_track) {
+                WarnL << "Reject conflicting SDP recv ssrc: " << ssrc
+                      << " already owned by mid: " << (it->second->media ? it->second->media->mid : "")
+                      << ", refusing mid: " << (owner_track->media ? owner_track->media->mid : "");
+                return false;
+            }
+        } else {
+            if (_ssrc_to_track_recv.size() >= kMaxRecvSsrcTrackMapSize) {
+                WarnL << "Reject SDP recv ssrc due to recv ssrc table limit: " << ssrc;
+                return false;
+            }
+            _ssrc_to_track_recv.emplace(ssrc, owner_track);
+        }
+        if (rid && !rid->empty()) {
+            _rtp_ext_ctx.setRid(ssrc, *rid);
+        }
+        return true;
+    };
+
     // 获取ssrc和pt相关信息,届时收到rtp和rtcp时分别可以根据pt和ssrc找到相关的信息  [AUTO-TRANSLATED:39828247]
     // Get ssrc and pt related information, so that when receiving rtp and rtcp, you can find the relevant information according to pt and ssrc respectively
     for (auto &m_answer : _answer_sdp->media) {
@@ -981,47 +1009,72 @@ void WebRtcTransportImp::onStartWebRTC() {
             }
 
             // recv ssrc --> MediaTrack
-            if (track->offer_ssrc_rtp) {
-                _ssrc_to_track_recv[track->offer_ssrc_rtp] = track;
-                InfoL << "register incoming rtp stream: " << track->offer_ssrc_rtp << ", pt: " << (int)track->plan_rtp->pt << ", mid: " << track->media->mid << ", codec: " << track->plan_rtp->codec;
+            // 独立于 simulcast RID 过滤，对所有 SDP 声明的主/RTX SSRC 建立 track 归属（冲突仍拒绝）
+            auto bindOfferTrackSsrc = [&](const RtcSSRC &ssrc) {
+                if (ssrc.ssrc && _ssrc_to_track_recv.find(ssrc.ssrc) == _ssrc_to_track_recv.end()) {
+                    if (bindRecvSsrc(ssrc.ssrc, track, nullptr)) {
+                        InfoL << "register incoming rtp stream: " << ssrc.ssrc
+                              << ", pt: " << (int)track->plan_rtp->pt << ", mid: " << track->media->mid
+                              << ", codec: " << track->plan_rtp->codec;
+                    }
+                } else if (ssrc.ssrc) {
+                    bindRecvSsrc(ssrc.ssrc, track, nullptr);
+                }
+                if (track->plan_rtx && ssrc.rtx_ssrc) {
+                    const bool is_new = (_ssrc_to_track_recv.find(ssrc.rtx_ssrc) == _ssrc_to_track_recv.end());
+                    if (bindRecvSsrc(ssrc.rtx_ssrc, track, nullptr) && is_new) {
+                        InfoL << "register incoming rtx stream: " << ssrc.rtx_ssrc
+                              << ", pt: " << (int)track->plan_rtx->pt << ", mid: " << track->media->mid
+                              << ", codec: " << track->plan_rtx->codec;
+                    }
+                }
+            };
+            for (const auto &ssrc : m_offer->rtp_rtx_ssrc) {
+                bindOfferTrackSsrc(ssrc);
             }
-            if (track->plan_rtx && track->offer_ssrc_rtx) {
-                _ssrc_to_track_recv[track->offer_ssrc_rtx] = track;
-                InfoL << "register incoming rtp stream: " << track->offer_ssrc_rtx << ", pt: " << (int)track->plan_rtx->pt << ", mid: " << track->media->mid << ", codec: " << track->plan_rtx->codec;
+            for (const auto &ssrc : m_offer->rtp_ssrc_sim) {
+                bindOfferTrackSsrc(ssrc);
             }
 
             // simulcast 收流ssrc到track/rid映射相关设置
-            size_t index = 0;
-            for (auto &ssrc : m_offer->rtp_ssrc_sim) {
-                // 记录ssrc对应的MediaTrack  [AUTO-TRANSLATED:8e344bc1]
-                // Record the MediaTrack corresponding to ssrc
-                if (ssrc.ssrc) {
-                    _ssrc_to_track_recv[ssrc.ssrc] = track;
-                    InfoL << "register incoming rtp simulcast stream: " << ssrc.ssrc << ", pt: " << (int)track->plan_rtp->pt << ", mid: " << track->media->mid << ", codec: " << track->plan_rtp->codec;
+            if (m_offer->rtp_rids.empty() && !m_offer->has_simulcast_attr && !m_offer->rtp_ssrc_sim.empty()) {
+                // SDP munging没有rid, 它通过group-ssrc:SIM给出ssrc列表;
+                // 严格限制手工生成rid的数量上限，再写入m_answer.rtp_rids白名单
+                const size_t sim_limit = (std::min)(m_offer->rtp_ssrc_sim.size(), RtpExtContext::kMaxSimulcastRids);
+                for (size_t i = 0; i < sim_limit; ++i) {
+                    m_answer.rtp_rids.emplace_back("r" + std::to_string(i));
+                    m_answer.rtp_rid_slots.emplace_back(i);
                 }
-                if (m_offer->rtp_rids.size() > index) {
-                    // 支持firefox的simulcast, 提前映射好ssrc和rid的关系  [AUTO-TRANSLATED:86f3e5bf]
-                    // Support firefox's simulcast, map the relationship between ssrc and rid in advance
-                    _rtp_ext_ctx.setRid(ssrc.ssrc, m_offer->rtp_rids[index]);
-                } else {
-                    // SDP munging没有rid, 它通过group-ssrc:SIM给出ssrc列表;  [AUTO-TRANSLATED:d6cd0b5b]
-                    // SDP munging does not have rid, it gives the ssrc list through group-ssrc:SIM;
-                    // 系统又要有rid，这里手工生成rid，并为其绑定ssrc  [AUTO-TRANSLATED:f4988139]
-                    // The system also needs a rid, so we manually generate a rid and bind it to the ssrc
-                    std::string rid = "r" + std::to_string(index);
-                    _rtp_ext_ctx.setRid(ssrc.ssrc, rid);
-                    m_answer.rtp_rids.emplace_back(rid);
-                    if (ssrc.rtx_ssrc) {
-                        _rtp_ext_ctx.setRid(ssrc.rtx_ssrc, rid);
-                    }
-                }
-                ++index;
             }
         }
 
-        // 记录rtp ext类型与id的关系，方便接收或发送rtp时修改rtp ext id  [AUTO-TRANSLATED:5736bd34]
-        // Record the relationship between rtp ext type and id, which is convenient for modifying rtp ext id when receiving or sending rtp
-        _rtp_ext_ctx.addExtMap(m_answer);
+        // 记录rtp ext类型与id的关系及协商的rtp_rids白名单，方便接收或发送rtp时校验rid并修改rtp ext id
+        _rtp_ext_ctx.addExtMap(m_answer, getRole() == WebRtcTransport::Role::CLIENT);
+
+        if (canRecvRtp(m_answer)) {
+            // 仅对存活的合法 simulcast encoding 按原始槽位写入 SSRC -> RID 映射，
+            // 避免靠前未声明/方向不匹配的 RID 被过滤后发生位置错位。
+            const size_t rid_count = (std::min)(m_answer.rtp_rids.size(), RtpExtContext::kMaxSimulcastRids);
+            const bool has_slot_map = (m_answer.rtp_rid_slots.size() == m_answer.rtp_rids.size());
+            for (size_t i = 0; i < rid_count; ++i) {
+                const size_t slot = has_slot_map ? m_answer.rtp_rid_slots[i] : i;
+                if (slot >= m_offer->rtp_ssrc_sim.size()) {
+                    continue;
+                }
+                const auto &ssrc = m_offer->rtp_ssrc_sim[slot];
+                const auto &rid = m_answer.rtp_rids[i];
+                if (ssrc.ssrc && bindRecvSsrc(ssrc.ssrc, track, &rid)) {
+                    InfoL << "register incoming rtp simulcast stream: " << ssrc.ssrc
+                          << ", pt: " << (int)track->plan_rtp->pt << ", mid: " << track->media->mid
+                          << ", rid: " << rid << ", codec: " << track->plan_rtp->codec;
+                }
+                if (track->plan_rtx && ssrc.rtx_ssrc && bindRecvSsrc(ssrc.rtx_ssrc, track, &rid)) {
+                    InfoL << "register incoming rtx simulcast stream: " << ssrc.rtx_ssrc
+                          << ", pt: " << (int)track->plan_rtx->pt << ", mid: " << track->media->mid
+                          << ", rid: " << rid << ", codec: " << track->plan_rtx->codec;
+                }
+            }
+        }
     }
 }
 
@@ -1418,18 +1471,69 @@ void WebRtcTransportImp::onRtcp(const char *buf, size_t len) {
 
 ///////////////////////////////////////////////////////////////////
 
+static bool isTrackRidAllowed(const MediaTrack &track, const string &rid, bool is_client_role) {
+    if (!track.media) {
+        return false;
+    }
+    if (!track.media->supportSimulcast()) {
+        if (rid.empty()) {
+            return true;
+        }
+        if (!RtpExtContext::isValidRid(rid)) {
+            return false;
+        }
+        const auto &standalone = is_client_role
+            ? track.media->standalone_rids_send
+            : track.media->standalone_rids_recv;
+        return std::find(standalone.begin(), standalone.end(), rid) != standalone.end();
+    }
+    if (rid.empty() || !RtpExtContext::isValidRid(rid)) {
+        return false;
+    }
+    const auto &rids = track.media->rtp_rids;
+    return std::find(rids.begin(), rids.end(), rid) != rids.end();
+}
+
+static const string &getEffectiveChannelRid(const MediaTrack &track, const string &rid) {
+    static const string kEmptyRid;
+    if (!track.media || !track.media->supportSimulcast()) {
+        return kEmptyRid;
+    }
+    return rid;
+}
+
 void WebRtcTransportImp::createRtpChannel(const string &rid, uint32_t ssrc, const MediaTrack::Ptr &track) {
+    if (!track || !isTrackRidAllowed(*track, rid, getRole() == WebRtcTransport::Role::CLIENT)) {
+        WarnL << "Reject creating RtpChannel for unauthorized rid: " << rid << ", ssrc: " << ssrc;
+        return;
+    }
+    const string &channel_rid = getEffectiveChannelRid(*track, rid);
+    const size_t max_channels = track->media->supportSimulcast()
+        ? (std::min)(track->media->rtp_rids.size(), kMaxTrackRtpChannels)
+        : 1;
+    auto it_chn = track->rtp_channel.find(channel_rid);
+    if (it_chn == track->rtp_channel.end() && track->rtp_channel.size() >= max_channels) {
+        WarnL << "Reject creating RtpChannel beyond track limit: " << max_channels
+              << ", mid: " << track->media->mid << ", rid: " << channel_rid;
+        return;
+    }
+    if (track->rtp_channel_ssrc.find(ssrc) == track->rtp_channel_ssrc.end()
+        && track->rtp_channel_ssrc.size() >= kMaxTrackRtpChannels * 2) {
+        WarnL << "Reject mapping RtpChannel ssrc beyond track limit, mid: " << track->media->mid << ", ssrc: " << ssrc;
+        return;
+    }
+
     // rid --> RtpReceiverImp
-    auto &ref = track->rtp_channel[rid];
+    auto &ref = track->rtp_channel[channel_rid];
     weak_ptr<WebRtcTransportImp> weak_self = static_pointer_cast<WebRtcTransportImp>(shared_from_this());
     // 使用 weak_ptr 捕获 track，打破 MediaTrack <-> RtpChannel 的循环引用：
     // MediaTrack 通过 rtp_channel/rtp_channel_ssrc 强引用 RtpChannel，
     // 若回调再强引用 track，则两者引用计数永不归零，导致内存泄漏。
     weak_ptr<MediaTrack> weak_track = track;
     ref = std::make_shared<RtpChannel>(track->media->type,
-        getPoller(), [weak_track, this, rid](RtpPacket::Ptr rtp) mutable {
+        getPoller(), [weak_track, this, channel_rid](RtpPacket::Ptr rtp) mutable {
             if (auto track = weak_track.lock()) {
-                onSortedRtp(*track, rid, std::move(rtp));
+                onSortedRtp(*track, channel_rid, std::move(rtp));
             }
         },
         [weak_track, weak_self, ssrc](const FCI_NACK &nack) mutable {
@@ -1449,13 +1553,20 @@ void WebRtcTransportImp::updateTicker() {
 }
 
 void WebRtcTransportImp::onRtp(const char *buf, size_t len, uint64_t stamp_ms) {
+    if (!buf || len < RtpPacket::kRtpHeaderSize) {
+        return;
+    }
     _bytes_usage += len;
     _alive_ticker.resetTime();
 
     string mid;
     RtpHeader *rtp = (RtpHeader *)buf;
     auto ssrc = ntohl(rtp->ssrc);
-    _rtp_ext_ctx.parseRtpExt(rtp, len);
+    _rtp_ext_ctx.parseRtpExt(rtp, len, false);
+    if (_rtp_ext_ctx.hasInvalidRid()) {
+        WarnL << "Drop RTP with invalid or unnegotiated rid, ssrc: " << ssrc;
+        return;
+    }
 
     auto &ext_mid = _rtp_ext_ctx.getRtpExt(RtpExtType::sdes_mid);
     auto &ext_twcc = _rtp_ext_ctx.getRtpExt(RtpExtType::transport_cc);
@@ -1500,14 +1611,34 @@ void WebRtcTransportImp::onRtp(const char *buf, size_t len, uint64_t stamp_ms) {
         return;
     }
     auto &track = it_track->second;
-    auto &m_track = _ssrc_to_track_recv[ssrc];
-    if (!m_track) {
-        // 建立ssrc到MediaTrack的映射
+    const auto &rid = _rtp_ext_ctx.getRid();
+    if (!track->track || !isTrackRidAllowed(*track->track, rid, getRole() == WebRtcTransport::Role::CLIENT)) {
+        WarnL << "Drop RTP with unauthorized rid for mid: " << mid << ", rid: " << rid << ", ssrc: " << ssrc;
+        return;
+    }
+
+    MediaTrack::Ptr m_track;
+    auto it_recv = _ssrc_to_track_recv.find(ssrc);
+    if (it_recv != _ssrc_to_track_recv.end() && it_recv->second) {
+        if (it_recv->second != track->track) {
+            WarnL << "Drop RTP with ssrc bound to different track, ssrc: " << ssrc << ", mid: " << mid;
+            return;
+        }
+        m_track = it_recv->second;
+    } else {
+        if (_ssrc_to_track_recv.size() >= kMaxRecvSsrcTrackMapSize) {
+            WarnL << "Drop RTP from unknown ssrc due to recv ssrc table limit: " << ssrc;
+            return;
+        }
         m_track = track->track;
-        InfoL << "register incoming rtp stream: " << ssrc << ", pt: " << (int)rtp->pt << ", mid: " << mid << ", rid: " << _rtp_ext_ctx.getRid() << ", codec: " << m_track->plan_rtp->codec;
+        _ssrc_to_track_recv[ssrc] = m_track;
+        InfoL << "register incoming rtp stream: " << ssrc << ", pt: " << (int)rtp->pt << ", mid: " << mid << ", rid: " << rid << ", codec: " << m_track->plan_rtp->codec;
+    }
+    if (!rid.empty() && m_track->media && m_track->media->supportSimulcast()) {
+        _rtp_ext_ctx.setRid(ssrc, rid);
     }
     // 如果是rtx包，会移动rtp payload
-    track->inputRtp(buf, len, stamp_ms, rtp, _rtp_ext_ctx.getRid());
+    track->inputRtp(buf, len, stamp_ms, rtp, rid);
 
     if (m_track->rtcp_rr_send_ticker.elapsedTime() > 5000) {
         m_track->rtcp_rr_send_ticker.resetTime();
@@ -1530,21 +1661,33 @@ void WrappedRtpTrack::inputRtp(const char *buf, size_t len, uint64_t stamp_ms, R
     }
 #endif
 
+    if (!track || !isTrackRidAllowed(*track, rid, _transport.getRole() == WebRtcTransport::Role::CLIENT)) {
+        WarnL << "Drop RTP with unauthorized rid: " << rid;
+        return;
+    }
+    const string &channel_rid = getEffectiveChannelRid(*track, rid);
     auto ssrc = ntohl(rtp->ssrc);
-    auto &ref = track->rtp_channel[rid];
-    if (!ref) {
-        _transport.createRtpChannel(rid, ssrc, track);
+    auto it = track->rtp_channel.find(channel_rid);
+    if (it == track->rtp_channel.end() || !it->second) {
+        _transport.createRtpChannel(channel_rid, ssrc, track);
+        it = track->rtp_channel.find(channel_rid);
+        if (it == track->rtp_channel.end() || !it->second) {
+            return;
+        }
     }
     // 解析并排序rtp  [AUTO-TRANSLATED:d382b65d]
     // Parse and sort rtp
-    ref->inputRtp(track->media->type, track->plan_rtp->sample_rate, (uint8_t *)buf, len, false);
+    it->second->inputRtp(track->media->type, track->plan_rtp->sample_rate, (uint8_t *)buf, len, false);
 }
 
 void WrappedRtxTrack::inputRtp(const char *buf, size_t len, uint64_t stamp_ms, RtpHeader *rtp, const std::string &rid) {
-    auto &ref = track->rtp_channel[rid];
-    if (!ref) {
-        // 再接收到对应的rtp前，丢弃rtx包  [AUTO-TRANSLATED:d4ca6d69]
-        // Discard rtx packets before receiving the corresponding rtp
+    if (!track || !isTrackRidAllowed(*track, rid, _transport.getRole() == WebRtcTransport::Role::CLIENT)) {
+        return;
+    }
+    const string &channel_rid = getEffectiveChannelRid(*track, rid);
+    auto it = track->rtp_channel.find(channel_rid);
+    if (it == track->rtp_channel.end() || !it->second) {
+        // 再接收到对应的rtp前，丢弃rtx包（不向rtp_channel默认插空项）
         if (waring) {
             waring = false;
             WarnL << "unknown rtx rtp, rid:" << rid << ", codec:" << track->plan_rtp->codec
@@ -1552,6 +1695,7 @@ void WrappedRtxTrack::inputRtp(const char *buf, size_t len, uint64_t stamp_ms, R
         }
         return;
     }
+    auto &ref = it->second;
 
     // 这里是rtx重传包  [AUTO-TRANSLATED:6efd3766]
     // This is the rtx retransmission packet
@@ -1587,10 +1731,20 @@ void WrappedRtxTrack::inputRtp(const char *buf, size_t len, uint64_t stamp_ms, R
 // last block header (1 byte):
 // |0|   block PT  |
 void WrappedRedTrack::inputRtp(const char *buf, size_t len, uint64_t stamp_ms, RtpHeader *rtp, const std::string &rid) {
-    auto &ref = track->rtp_channel[rid];
-    if (!ref) {
-        _transport.createRtpChannel(rid, ntohl(rtp->ssrc), track);
+    if (!track || !isTrackRidAllowed(*track, rid, _transport.getRole() == WebRtcTransport::Role::CLIENT)) {
+        WarnL << "Drop RED RTP with unauthorized rid: " << rid;
+        return;
     }
+    const string &channel_rid = getEffectiveChannelRid(*track, rid);
+    auto it = track->rtp_channel.find(channel_rid);
+    if (it == track->rtp_channel.end() || !it->second) {
+        _transport.createRtpChannel(channel_rid, ntohl(rtp->ssrc), track);
+        it = track->rtp_channel.find(channel_rid);
+        if (it == track->rtp_channel.end() || !it->second) {
+            return;
+        }
+    }
+    auto &ref = it->second;
 
     // 解析RED块头，提取主块和冗余块
     // RFC 2198: payload = [RED headers...] [block data...]

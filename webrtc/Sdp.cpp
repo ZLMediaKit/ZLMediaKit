@@ -12,6 +12,8 @@
 #include "Rtsp/Rtsp.h"
 #include "Common/config.h"
 #include <cinttypes>
+#include <unordered_map>
+#include <unordered_set>
 
 using namespace std;
 using namespace toolkit;
@@ -748,7 +750,14 @@ void SdpAttrSimulcast::parse(const string &str) {
     auto vec = split(str, " ");
     CHECK_SDP(vec.size() == 2);
     direction = vec[0];
+    CHECK_SDP(direction == "send" || direction == "recv");
     rids = split(vec[1], ";");
+    CHECK_SDP(!rids.empty() && rids.size() <= RtpExtContext::kMaxSimulcastRids);
+    std::set<std::string> unique_rids;
+    for (size_t i = 0; i < rids.size(); ++i) {
+        CHECK_SDP(RtpExtContext::isValidRid(rids[i]));
+        CHECK_SDP(unique_rids.emplace(rids[i]).second);
+    }
 }
 
 string SdpAttrSimulcast::toString() const {
@@ -769,9 +778,11 @@ string SdpAttrSimulcast::toString() const {
 
 void SdpAttrRid::parse(const string &str) {
     auto vec = split(str, " ");
-    CHECK(vec.size() >= 2);
+    CHECK_SDP(vec.size() >= 2);
     rid = vec[0];
     direction = vec[1];
+    CHECK_SDP(RtpExtContext::isValidRid(rid));
+    CHECK_SDP(direction == "send" || direction == "recv");
 }
 
 string SdpAttrRid::toString() const {
@@ -828,9 +839,14 @@ void RtcSession::loadFrom(const string &str) {
         rtc_media.rtcp_rsize = media.getItem('a', "rtcp-rsize").operator bool();
 
         map<uint32_t, RtcSSRC> rtc_ssrc_map;
+        vector<uint32_t> ssrc_order;
         auto ssrc_attr = media.getAllItem<SdpAttrSSRC>('a', "ssrc");
         for (auto &ssrc : ssrc_attr) {
-            auto &rtc_ssrc = rtc_ssrc_map[ssrc.ssrc];
+            auto ret = rtc_ssrc_map.emplace(ssrc.ssrc, RtcSSRC());
+            if (ret.second) {
+                ssrc_order.emplace_back(ssrc.ssrc);
+            }
+            auto &rtc_ssrc = ret.first->second;
             rtc_ssrc.ssrc = ssrc.ssrc;
             if (!strcasecmp(ssrc.attribute.data(), "cname")) {
                 rtc_ssrc.cname = ssrc.attribute_value;
@@ -851,11 +867,12 @@ void RtcSession::loadFrom(const string &str) {
         }
 
         auto ssrc_groups = media.getAllItem<SdpAttrSSRCGroup>('a', "ssrc-group");
-        bool have_rtx_ssrc = false;
+        vector<uint32_t> fid_order;
+        unordered_set<uint32_t> fid_primary_ssrcs;
+        unordered_set<uint32_t> fid_rtx_ssrcs;
         SdpAttrSSRCGroup *ssrc_group_sim = nullptr;
         for (auto &group : ssrc_groups) {
             if (group.isFID()) {
-                have_rtx_ssrc = true;
                 // ssrc-group:FID字段必须包含rtp/rtx的ssrc  [AUTO-TRANSLATED:3da97d7d]
                 // The ssrc-group:FID field must contain the SSRCs of rtp/rtx
                 CHECK(group.ssrcs.size() == 2);
@@ -866,48 +883,110 @@ void RtcSession::loadFrom(const string &str) {
                 // 设置rtx ssrc  [AUTO-TRANSLATED:422e2a55]
                 // Set the RTX SSRC
                 it->second.rtx_ssrc = group.ssrcs[1];
-                rtc_media.rtp_rtx_ssrc.emplace_back(it->second);
+                if (fid_primary_ssrcs.emplace(group.ssrcs[0]).second) {
+                    fid_order.emplace_back(group.ssrcs[0]);
+                }
+                fid_rtx_ssrcs.emplace(group.ssrcs[1]);
             } else if (group.isSIM()) {
                 CHECK(!ssrc_group_sim);
                 ssrc_group_sim = &group;
             }
         }
 
-        if (!have_rtx_ssrc) {
-            // 按照sdp顺序依次添加ssrc  [AUTO-TRANSLATED:0996ba7e]
-            // Add SSRCs in the order of SDP
-            for (auto &attr : ssrc_attr) {
-                if (attr.attribute == "cname") {
-                    rtc_media.rtp_rtx_ssrc.emplace_back(rtc_ssrc_map[attr.ssrc]);
-                }
+        bool has_unpaired_primary = false;
+        for (auto ssrc : ssrc_order) {
+            if (fid_primary_ssrcs.find(ssrc) == fid_primary_ssrcs.end()
+                && fid_rtx_ssrcs.find(ssrc) == fid_rtx_ssrcs.end()) {
+                has_unpaired_primary = true;
+                break;
             }
+        }
+
+        if (!fid_order.empty() && !has_unpaired_primary) {
+            // 所有主 SSRC 均在 FID 组内时，沿用按 a=ssrc-group:FID 组出现顺序构造 rtp_rtx_ssrc 的原语义。
+            for (auto ssrc : fid_order) {
+                rtc_media.rtp_rtx_ssrc.emplace_back(rtc_ssrc_map[ssrc]);
+            }
+        } else {
+            // 无 FID 组或存在未出现在任何 FID 组中的无配对主 SSRC 时，按首次声明的 ssrc_order 顺序混合收录，
+            // 避免将已作为 RTX 的 SSRC 重复当作独立主 SSRC，并在无 SIM 组回退时保持原始 encoding 槽位顺序。
+            for (auto ssrc : ssrc_order) {
+                if (fid_rtx_ssrcs.find(ssrc) != fid_rtx_ssrcs.end()
+                    && fid_primary_ssrcs.find(ssrc) == fid_primary_ssrcs.end()) {
+                    continue;
+                }
+                rtc_media.rtp_rtx_ssrc.emplace_back(rtc_ssrc_map[ssrc]);
+            }
+        }
+
+        auto attr_rids = media.getAllItem<SdpAttrRid>('a', "rid");
+        CHECK(attr_rids.size() <= RtpExtContext::kMaxSimulcastRids, "too many a=rid attributes");
+        unordered_map<string, string> declared_rids;
+        for (auto &attr_rid : attr_rids) {
+            CHECK(RtpExtContext::isValidRid(attr_rid.rid), "invalid a=rid identifier: ", attr_rid.rid);
+            CHECK(declared_rids.emplace(attr_rid.rid, attr_rid.direction).second,
+                  "duplicate a=rid attribute: ", attr_rid.rid);
         }
 
         auto simulcast = media.getItemClass<SdpAttrSimulcast>('a', "simulcast");
         if (!simulcast.empty()) {
+            rtc_media.has_simulcast_attr = true;
             // a=rid:h send
             // a=rid:m send
             // a=rid:l send
             // a=simulcast:send h;m;l
             // 风格的simulcast  [AUTO-TRANSLATED:94ac2d55]
             // Style of simulcast
+            // RFC 8853 §5.2: simulcast 中出现的每个 rid 必须具备合法的 a=rid 声明且方向匹配，
+            // 未声明或方向不匹配的 rid 不得进入接收白名单。
+            CHECK(!simulcast.rids.empty() && simulcast.rids.size() <= RtpExtContext::kMaxSimulcastRids);
             unordered_set<string> rid_map;
             for (auto &rid : simulcast.rids) {
-                rid_map.emplace(rid);
+                CHECK(RtpExtContext::isValidRid(rid), "invalid simulcast rid: ", rid);
+                CHECK(rid_map.emplace(rid).second, "duplicate simulcast rid: ", rid);
             }
-            for (auto &rid : media.getAllItem<SdpAttrRid>('a', "rid")) {
-                CHECK(rid.direction == simulcast.direction);
-                CHECK(rid_map.find(rid.rid) != rid_map.end());
+            const bool simulcast_dir_ok =
+                (simulcast.direction == "send"
+                    && (rtc_media.direction == RtpDirection::sendonly
+                        || rtc_media.direction == RtpDirection::sendrecv))
+                || (simulcast.direction == "recv"
+                    && (rtc_media.direction == RtpDirection::recvonly
+                        || rtc_media.direction == RtpDirection::sendrecv));
+            for (size_t slot = 0; slot < simulcast.rids.size(); ++slot) {
+                const auto &rid = simulcast.rids[slot];
+                auto it = declared_rids.find(rid);
+                if (!simulcast_dir_ok || it == declared_rids.end() || it->second != simulcast.direction) {
+                    WarnL << "Ignore undeclared or direction-mismatched simulcast rid: " << rid;
+                    continue;
+                }
+                rtc_media.rtp_rids.emplace_back(rid);
+                rtc_media.rtp_rid_slots.emplace_back(slot);
             }
-            // simulcast最少要求2种方案  [AUTO-TRANSLATED:31732a7a]
-            // Simulcast requires at least 2 schemes
-            CHECK(simulcast.rids.size() >= 2);
-            rtc_media.rtp_rids = simulcast.rids;
+        } else if (!attr_rids.empty()) {
+            // RFC 8851 §4: 无 a=simulcast 时按方向独立保留与媒体段方向兼容的单流 a=rid 声明
+            for (auto &attr_rid : attr_rids) {
+                if (attr_rid.direction == "send") {
+                    if (rtc_media.direction == RtpDirection::sendonly
+                        || rtc_media.direction == RtpDirection::sendrecv) {
+                        rtc_media.standalone_rids_send.emplace_back(attr_rid.rid);
+                    } else {
+                        WarnL << "Ignore standalone send a=rid with mismatched media direction: " << attr_rid.rid;
+                    }
+                } else if (attr_rid.direction == "recv") {
+                    if (rtc_media.direction == RtpDirection::recvonly
+                        || rtc_media.direction == RtpDirection::sendrecv) {
+                        rtc_media.standalone_rids_recv.emplace_back(attr_rid.rid);
+                    } else {
+                        WarnL << "Ignore standalone recv a=rid with mismatched media direction: " << attr_rid.rid;
+                    }
+                }
+            }
         }
 
         if (ssrc_group_sim) {
             // 指定了a=ssrc-group:SIM  [AUTO-TRANSLATED:5732661e]
             // a=ssrc-group:SIM is specified
+            CHECK(ssrc_group_sim->ssrcs.size() >= 2 && ssrc_group_sim->ssrcs.size() <= RtpExtContext::kMaxSimulcastRids);
             for (auto ssrc : ssrc_group_sim->ssrcs) {
                 auto it = rtc_ssrc_map.find(ssrc);
                 CHECK(it != rtc_ssrc_map.end());
@@ -916,6 +995,7 @@ void RtcSession::loadFrom(const string &str) {
         } else if (!rtc_media.rtp_rids.empty()) {
             // 未指定a=ssrc-group:SIM, 但是指定了a=simulcast, 那么只能根据ssrc顺序来对应rid顺序  [AUTO-TRANSLATED:b198a817]
             // a=ssrc-group:SIM is not specified, but a=simulcast is specified, so the RID order can only be matched according to the SSRC order
+            CHECK(rtc_media.rtp_rtx_ssrc.size() <= RtpExtContext::kMaxSimulcastRids);
             rtc_media.rtp_ssrc_sim = rtc_media.rtp_rtx_ssrc;
         }
 
@@ -1236,17 +1316,35 @@ RtcSessionSdp::Ptr RtcSession::toRtcSessionSdp() const {
                     sdp_media.addAttr(std::move(group));
                 }
 
-                if (m.rtp_rids.size() >= 2) {
+                if (!m.rtp_rids.empty()) {
+                    const string rid_dir = (m.direction == RtpDirection::sendonly) ? "send" : "recv";
                     auto simulcast = std::make_shared<SdpAttrSimulcast>();
-                    simulcast->direction = "recv";
+                    simulcast->direction = rid_dir;
                     simulcast->rids = m.rtp_rids;
                     sdp_media.addAttr(std::move(simulcast));
 
                     for (auto &rid : m.rtp_rids) {
                         auto attr_rid = std::make_shared<SdpAttrRid>();
                         attr_rid->rid = rid;
-                        attr_rid->direction = "recv";
+                        attr_rid->direction = rid_dir;
                         sdp_media.addAttr(std::move(attr_rid));
+                    }
+                } else if (!m.standalone_rids_recv.empty() || !m.standalone_rids_send.empty()) {
+                    if (m.direction == RtpDirection::recvonly || m.direction == RtpDirection::sendrecv) {
+                        for (auto &rid : m.standalone_rids_recv) {
+                            auto attr_rid = std::make_shared<SdpAttrRid>();
+                            attr_rid->rid = rid;
+                            attr_rid->direction = "recv";
+                            sdp_media.addAttr(std::move(attr_rid));
+                        }
+                    }
+                    if (m.direction == RtpDirection::sendonly || m.direction == RtpDirection::sendrecv) {
+                        for (auto &rid : m.standalone_rids_send) {
+                            auto attr_rid = std::make_shared<SdpAttrRid>();
+                            attr_rid->rid = rid;
+                            attr_rid->direction = "send";
+                            sdp_media.addAttr(std::move(attr_rid));
+                        }
                     }
                 }
             }
@@ -1346,9 +1444,9 @@ void RtcMedia::checkValid() const {
     CHECK(type == TrackApplication || rtcp_mux, "只支持rtcp-mux模式");
 
     bool send_rtp = (direction == RtpDirection::sendonly || direction == RtpDirection::sendrecv);
-    if (!supportSimulcast()) {
-        // 非simulcast时，检查有没有指定rtp ssrc  [AUTO-TRANSLATED:e2d53f8a]
-        // When not simulcast, check if the RTP SSRC is specified
+    if (!supportSimulcast() && standalone_rids_send.empty() && standalone_rids_recv.empty()) {
+        // 非simulcast且未声明独立a=rid时，检查有没有指定rtp ssrc  [AUTO-TRANSLATED:e2d53f8a]
+        // When not simulcast and no standalone a=rid is declared, check if the RTP SSRC is specified
         CHECK(!rtp_rtx_ssrc.empty() || !send_rtp);
 
         for (auto ssrc : rtp_rtx_ssrc) {
@@ -1933,9 +2031,6 @@ RETRY:
         answer_media.fingerprint = configure.fingerprint;
         answer_media.ice_lite = configure.ice_lite;
         answer_media.candidate = configure.candidate;
-        // copy simulicast setting
-        answer_media.rtp_rids = offer_media.rtp_rids;
-        answer_media.rtp_ssrc_sim = offer_media.rtp_ssrc_sim;
 
         answer_media.role = mathDtlsRole(offer_media.role);
 
@@ -1944,6 +2039,21 @@ RETRY:
         answer_media.direction = check_codec ? matchDirection(offer_media.direction, configure.direction) : RtpDirection::inactive;
         if (answer_media.direction == RtpDirection::invalid) {
             continue;
+        }
+        if (answer_media.direction != RtpDirection::inactive) {
+            // copy simulcast / standalone rid settings (RFC 8851 §4 direction reversal)
+            answer_media.rtp_rids = offer_media.rtp_rids;
+            answer_media.rtp_rid_slots = offer_media.rtp_rid_slots;
+            answer_media.has_simulcast_attr = offer_media.has_simulcast_attr;
+            answer_media.rtp_ssrc_sim = offer_media.rtp_ssrc_sim;
+            if (answer_media.direction == RtpDirection::recvonly
+                || answer_media.direction == RtpDirection::sendrecv) {
+                answer_media.standalone_rids_recv = offer_media.standalone_rids_send;
+            }
+            if (answer_media.direction == RtpDirection::sendonly
+                || answer_media.direction == RtpDirection::sendrecv) {
+                answer_media.standalone_rids_send = offer_media.standalone_rids_recv;
+            }
         }
         if (answer_media.direction == RtpDirection::sendrecv) {
             // 如果是收发双向，那么我们拷贝offer sdp的ssrc，确保ssrc一致  [AUTO-TRANSLATED:d4a621f2]
