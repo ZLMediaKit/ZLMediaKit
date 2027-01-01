@@ -119,6 +119,7 @@ void testSplit(const string &path, Source source, const string &name) {
 #endif // ENABLE_MP4
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
 #ifdef ENABLE_MP4
     auto path = exeDir() + "test_mp4_record_split_files/";
     int ret = 0;

@@ -250,6 +250,7 @@ static bool testLastFd(const EventPoller::Ptr &poller) {
 #endif
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     auto poller = EventPollerPool::Instance().getPoller();
     // 只接收握手包，用于获取对方端口
     // Only receives the handshake packet to get the peer port

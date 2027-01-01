@@ -181,7 +181,12 @@ API_EXPORT void API_CALL mk_media_set_on_regist2(mk_media ctx, on_mk_media_sourc
 API_EXPORT int API_CALL mk_media_total_reader_count(mk_media ctx) {
     assert(ctx);
     MediaHelper::Ptr *obj = (MediaHelper::Ptr *) ctx;
-    return (*obj)->getChannel()->totalReaderCount();
+    try {
+        return (*obj)->getChannel()->totalReaderCount();
+    } catch (std::exception &ex) {
+        WarnL << "totalReaderCount failed: " << ex.what();
+        return -1;
+    }
 }
 
 API_EXPORT mk_media API_CALL mk_media_create(const char *vhost, const char *app, const char *stream,
@@ -371,5 +376,10 @@ API_EXPORT void API_CALL mk_media_stop_send_rtp(mk_media ctx, const char *ssrc) 
 
 API_EXPORT mk_thread API_CALL mk_media_get_owner_thread(mk_media ctx) {
     MediaHelper::Ptr *obj = (MediaHelper::Ptr *)ctx;
-    return (mk_thread)(*obj)->getChannel()->getOwnerPoller(MediaSource::NullMediaSource()).get();
+    try {
+        return (mk_thread)(*obj)->getChannel()->getOwnerPoller(MediaSource::NullMediaSource()).get();
+    } catch (std::exception &ex) {
+        WarnL << "getOwnerPoller failed: " << ex.what();
+        return nullptr;
+    }
 }

@@ -29,9 +29,11 @@ public:
     void run(const std::string &cmd, std::string log_file);
     void kill(int max_delay,bool force = false);
     bool wait(bool block = true);
+    // 未能获取到退出代码时返回-1
+    // Returns -1 if the exit code is not available
     int exit_code();
 private:
-    int _exit_code = 0;
+    int _exit_code = -1;
     pid_t _pid = -1;
     void *_handle = nullptr;
 #if (defined(__linux) || defined(__linux__))

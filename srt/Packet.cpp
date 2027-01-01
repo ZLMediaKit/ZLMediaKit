@@ -11,7 +11,7 @@ const size_t ControlPacket::HEADER_SIZE;
 const size_t HandshakePacket::HS_CONTENT_MIN_SIZE;
 
 bool DataPacket::isDataPacket(uint8_t *buf, size_t len) {
-    if (len < HEADER_SIZE) {
+    if (!buf || len < HEADER_SIZE) {
         WarnL << "data size" << len << " less " << HEADER_SIZE;
         return false;
     }
@@ -22,6 +22,10 @@ bool DataPacket::isDataPacket(uint8_t *buf, size_t len) {
 }
 
 uint32_t DataPacket::getSocketID(uint8_t *buf, size_t len) {
+    if (!buf || len < HEADER_SIZE) {
+        WarnL << "data size " << len << " less than data socket id header";
+        return 0;
+    }
     uint8_t *ptr = buf;
     ptr += 12;
     return loadUint32(ptr);
@@ -153,7 +157,7 @@ size_t DataPacket::payloadSize() {
 }
 
 bool ControlPacket::isControlPacket(uint8_t *buf, size_t len) {
-    if (len < HEADER_SIZE) {
+    if (!buf || len < HEADER_SIZE) {
         WarnL << "data size" << len << " less " << HEADER_SIZE;
         return false;
     }
@@ -164,6 +168,10 @@ bool ControlPacket::isControlPacket(uint8_t *buf, size_t len) {
 }
 
 uint16_t ControlPacket::getControlType(uint8_t *buf, size_t len) {
+    if (!buf || len < 2) {
+        WarnL << "data size " << len << " less than control type header";
+        return 0;
+    }
     uint8_t *ptr = buf;
     uint16_t control_type = (ptr[0] & 0x7f) << 8 | ptr[1];
     return control_type;
@@ -240,6 +248,10 @@ size_t ControlPacket::size() const {
 }
 
 uint32_t ControlPacket::getSocketID(uint8_t *buf, size_t len) {
+    if (!buf || len < HEADER_SIZE) {
+        WarnL << "data size " << len << " less than control socket id header";
+        return 0;
+    }
     return loadUint32(buf + 12);
 }
 
@@ -471,11 +483,19 @@ bool HandshakePacket::isHandshakePacket(uint8_t *buf, size_t len) {
 }
 
 uint32_t HandshakePacket::getHandshakeType(uint8_t *buf, size_t len) {
+    if (!buf || len < HEADER_SIZE + HS_CONTENT_MIN_SIZE) {
+        WarnL << "data size " << len << " less than handshake header";
+        return 0;
+    }
     uint8_t *ptr = buf + HEADER_SIZE + 5 * 4;
     return loadUint32(ptr);
 }
 
 uint32_t HandshakePacket::getSynCookie(uint8_t *buf, size_t len) {
+    if (!buf || len < HEADER_SIZE + HS_CONTENT_MIN_SIZE) {
+        WarnL << "data size " << len << " less than handshake header";
+        return 0;
+    }
     uint8_t *ptr = buf + HEADER_SIZE + 7 * 4;
     return loadUint32(ptr);
 }
