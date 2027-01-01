@@ -10,6 +10,8 @@
 
 #include <ctime>
 #include <iomanip> 
+#include <mutex>
+#include <set>
 #include <sys/stat.h>
 #include "HlsMakerImp.h"
 #include "Util/util.h"
@@ -71,6 +73,23 @@ static void clearHls(const std::list<std::string> &files) {
     File::deleteEmptyDir(File::parentDir(files.back()));
 }
 
+// 等待延时删除的文件；故意不释放，因为进程退出时可能仍有线程访问
+// The files waiting for the delayed deletion; never freed on purpose, because some threads may still access them when the process exits
+using DelayedFiles = std::set<std::shared_ptr<std::list<std::string>>>;
+static auto &s_delayed_mtx = *new mutex;
+static auto &s_delayed_files = *new DelayedFiles;
+
+void HlsMakerImp::deleteDelayedFiles() {
+    DelayedFiles delayed_files;
+    {
+        lock_guard<mutex> lck(s_delayed_mtx);
+        delayed_files.swap(s_delayed_files);
+    }
+    for (auto &files : delayed_files) {
+        clearHls(*files);
+    }
+}
+
 void HlsMakerImp::clearCache(bool immediately, bool eof) {
     // 录制完了  [AUTO-TRANSLATED:5d3bfbeb]
     // Recording finished
@@ -97,8 +116,21 @@ void HlsMakerImp::clearCache(bool immediately, bool eof) {
         if (!delay || immediately) {
             clearHls(lst);
         } else {
-            _poller->doDelayTask(delay * 1000, [lst]() {
-                clearHls(lst);
+            auto files = std::make_shared<std::list<std::string>>(std::move(lst));
+            {
+                lock_guard<mutex> lck(s_delayed_mtx);
+                s_delayed_files.emplace(files);
+            }
+            _poller->doDelayTask(delay * 1000, [files]() {
+                {
+                    lock_guard<mutex> lck(s_delayed_mtx);
+                    if (!s_delayed_files.erase(files)) {
+                        // 已经被deleteDelayedFiles删除
+                        // Already deleted by deleteDelayedFiles
+                        return 0;
+                    }
+                }
+                clearHls(*files);
                 return 0;
             });
         }

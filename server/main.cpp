@@ -24,6 +24,7 @@
 #include "Shell/ShellSession.h"
 #include "Http/WebSocketSession.h"
 #include "Rtp/RtpServer.h"
+#include "Record/HlsMakerImp.h"
 #include "WebApi.h"
 #include "ApiSecret.h"
 #include "WebHook.h"
@@ -231,7 +232,37 @@ string g_ini_file;
 // 加载ssl证书函数对象
 std::function<void()> g_reload_certificates;
 
+// 退出时最多主动等待流关闭与录制完成这么久，单位毫秒；之后进程仍会等待所有线程结束。修改时要同步修改restartServer接口的强制退出时间
+// The max time to wait for the streams to be closed and the records to be finished when exiting, in milliseconds; the process still waits
+// for all threads to end after that. The time to force exiting in the restartServer api must be changed together with it
+static constexpr uint64_t kMaxExitWaitMS = 5 * 1000;
+
+// 等待线程池执行完已提交的任务；轮询而不是用sync阻塞，这样线程卡死时最多等到deadline
+// Wait for the thread pool to finish the tasks already posted; it polls instead of blocking with sync, so that it waits until the
+// deadline at most if a thread is stuck
+static void waitThreadPool(TaskExecutorGetterImp &pool, uint64_t deadline) {
+    auto token = std::make_shared<int>(0);
+    pool.for_each([token](const TaskExecutor::Ptr &executor) { executor->async([token]() {}, false); });
+    while (token.use_count() > 1 && getCurrentMillisecond() < deadline) {
+        usleep(10 * 1000);
+    }
+}
+
+static void closeAllStreams(uint64_t deadline) {
+    MediaSource::for_each_media([](const MediaSource::Ptr &media) {
+        try {
+            media->getOwnerPoller()->async([media]() { media->close(true); });
+        } catch (std::exception &ex) {
+            // 媒体源的事件监听者已销毁，说明该流正在关闭
+            // The event listener of the source is already destroyed, which means the stream is being closed
+            DebugL << ex.what();
+        }
+    });
+    waitThreadPool(EventPollerPool::Instance(), deadline);
+}
+
 int start_main(int argc,char *argv[]) {
+    uint64_t exit_deadline = 0;
     {
         CMD_main cmd_main;
         try {
@@ -521,8 +552,26 @@ int start_main(int argc,char *argv[]) {
         }
 #endif
         sem.wait();
+
+        exit_deadline = getCurrentMillisecond() + kMaxExitWaitMS;
+        // 必须在销毁服务器之前关闭流，否则推流会话视为异常断开，其媒体源会保留以等待重推，录制与切片都不会结束
+        // The streams must be closed before the servers are destroyed, otherwise the pushers are considered as disconnected abnormally,
+        // their sources are retained to wait for the pushers to reconnect, and neither the records nor the segments are finished
+        closeAllStreams(exit_deadline);
     }
+    // 服务器已销毁，等待事件线程处理完手上的数据，这些数据可能使流上线或触发拉流代理
+    // The servers are destroyed, wait for the event threads to process the data in hand, which may bring streams online or trigger
+    // pull stream proxies
+    waitThreadPool(EventPollerPool::Instance(), exit_deadline);
     unInstallWebApi();
+    // 关闭在此期间重新上线的流，并等待mp4录制文件写入完毕；之后才移除hook，以便触发录制完成事件
+    // Close the streams that came back in the meantime, and wait for the mp4 files to be finished; the hooks are removed after that,
+    // so that the record events can be triggered
+    closeAllStreams(exit_deadline);
+    waitThreadPool(WorkThreadPool::Instance(), exit_deadline);
+    // 进程等不到hls切片的延时删除，因此立即删除
+    // The process does not live long enough for the delayed deletion of the hls segments, so delete them now
+    HlsMakerImp::deleteDelayedFiles();
     unInstallWebHook();
     onProcessExited();
 

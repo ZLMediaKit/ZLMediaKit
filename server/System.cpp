@@ -155,17 +155,19 @@ void System::startDaemon(bool &kill_parent_if_failed) {
         // 父进程,监视子进程是否退出  [AUTO-TRANSLATED:0e13a34d]
         // Parent process, monitor whether the child process exits
         DebugL << "启动子进程:" << pid;
-        signal(SIGINT, [](int) {
+        auto on_signal = [](int) {
             WarnL << "收到主动退出信号,关闭父进程与子进程";
             kill(pid, SIGINT);
+            // 等待子进程退出，最多10秒；子进程关闭流之后才释放端口，不等待的话随后立即启动的新进程会监听失败
+            // Wait for the child process to exit, at most 10 seconds; it releases the ports after closing the streams,
+            // a new process started right after this one would fail to listen without waiting
+            for (int i = 0; i < 100 && waitpid(pid, nullptr, WNOHANG) == 0; ++i) {
+                usleep(100 * 1000);
+            }
             exit(0);
-        });
-
-        signal(SIGTERM,[](int) {
-            WarnL << "收到主动退出信号,关闭父进程与子进程";
-            kill(pid, SIGINT);
-            exit(0);
-        });
+        };
+        signal(SIGINT, on_signal);
+        signal(SIGTERM, on_signal);
 
         do {
             int status = 0;

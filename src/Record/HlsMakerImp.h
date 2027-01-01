@@ -58,6 +58,12 @@ public:
       */
      void clearCache();
 
+    /**
+     * 立即删除所有等待延时删除(hls.deleteDelaySec)的文件，在进程退出前调用
+     * Delete all the files waiting for the delayed deletion (hls.deleteDelaySec) immediately, called before the process exits
+     */
+    static void deleteDelayedFiles();
+
 protected:
     std::string onOpenSegment(uint64_t index) override ;
     void onDelSegment(uint64_t index) override;
