@@ -53,6 +53,18 @@ pair<Socket::Ptr, Socket::Ptr> makePair(bool is_udp) {
     return ret;
 }
 
+// Socket在其事件线程中才关闭fd，等待它们都已关闭，否则会影响之后的用例
+// A Socket closes its fd later in its event thread. Wait until all of them are closed, otherwise the following cases are affected
+void waitSocketsClosed() {
+    EventPollerPool::Instance().for_each([](const TaskExecutor::Ptr &executor) {
+        // 一起取出的任务全部执行完才会销毁，而关闭fd的任务可能在销毁时才释放fd(例如libc++)，所以再等待一次
+        // The tasks taken out together are destroyed after all of them are executed, and the task that closes the fd may only release it
+        // when it is destroyed (with libc++ for example), so wait once more
+        executor->sync([]() {});
+        executor->sync([]() {});
+    });
+}
+
 void testAvailableAtOnce() {
     // 占住所有事件线程，此期间它们不能关闭任何fd
     // Occupy all the event threads, so that they can not close any fd
@@ -72,23 +84,24 @@ void testAvailableAtOnce() {
 #endif // defined(ENABLE_RTPPROXY)
 }
 
-void testBusyPort(int offset) {
-    // 每对端口都有一个被tcp占用
-    // One tcp port of each pair is occupied
+void testBusyPort(bool is_udp, int offset) {
+    // 每对端口都有一个被另一种协议占用
+    // One port of each pair is occupied by the other protocol
     vector<SockNum::Ptr> busy;
     for (int port = kMinPort + offset; port < kMaxPort; port += 2) {
-        auto fd = SockUtil::listen(port, kLocalIP);
+        auto fd = is_udp ? SockUtil::listen(port, kLocalIP) : SockUtil::bindUdpSock(port, kLocalIP, false);
         if (fd != -1) {
-            busy.emplace_back(std::make_shared<SockNum>(fd, SockNum::Sock_TCP_Server));
+            busy.emplace_back(std::make_shared<SockNum>(fd, is_udp ? SockNum::Sock_TCP_Server : SockNum::Sock_UDP));
         }
     }
     bool failed = false;
     try {
-        makePair(true);
+        makePair(is_udp);
     } catch (const exception &) {
         failed = true;
     }
-    expect(failed, "a port should not be allocated if its tcp port is in use");
+    waitSocketsClosed();
+    expect(failed, string("a port should not be allocated if its ") + (is_udp ? "tcp" : "udp") + " port is in use");
 }
 
 } // namespace
@@ -101,8 +114,10 @@ int main() {
     Logger::Instance().setWriter(make_shared<AsyncLogWriter>());
     try {
         mINI::Instance()[RtpProxy::kPortRange] = to_string(kMinPort) + "-" + to_string(kMaxPort);
-        testBusyPort(0);
-        testBusyPort(1);
+        for (auto is_udp : { true, false }) {
+            testBusyPort(is_udp, 0);
+            testBusyPort(is_udp, 1);
+        }
         testAvailableAtOnce();
     } catch (const std::exception &ex) {
         cerr << "test_rtp_server_random_port failed: " << ex.what() << endl;
