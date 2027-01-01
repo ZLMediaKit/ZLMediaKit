@@ -16,25 +16,30 @@ using namespace toolkit;
 #include "Rtp/RtpServer.h"
 using namespace mediakit;
 
-API_EXPORT mk_rtp_server API_CALL mk_rtp_server_create(uint16_t port, int tcp_mode, const char *stream_id) {
-    RtpServer::Ptr *server = new RtpServer::Ptr(new RtpServer);
+static mk_rtp_server createRtpServer(uint16_t port, int tcp_mode, const char *vhost, const char *app, const char *stream_id, bool re_use_port, bool multiplex) {
     GET_CONFIG(std::string, local_ip, General::kListenIP)
-    (*server)->start(port, local_ip.c_str(), MediaTuple { DEFAULT_VHOST, kRtpAppName, stream_id, "" }, (RtpServer::TcpMode)tcp_mode);
-    return (mk_rtp_server)server;
+    try {
+        auto server = std::make_shared<RtpServer>();
+        server->start(port, local_ip.c_str(), MediaTuple { vhost, app, stream_id, "" }, (RtpServer::TcpMode)tcp_mode, re_use_port, 0, 0, multiplex);
+        return (mk_rtp_server) new RtpServer::Ptr(std::move(server));
+    } catch (std::exception &ex) {
+        WarnL << ex.what();
+        return nullptr;
+    }
+}
+
+API_EXPORT mk_rtp_server API_CALL mk_rtp_server_create(uint16_t port, int tcp_mode, const char *stream_id) {
+    return createRtpServer(port, tcp_mode, DEFAULT_VHOST, kRtpAppName, stream_id, true, false);
 }
 
 API_EXPORT mk_rtp_server API_CALL mk_rtp_server_create2(uint16_t port, int tcp_mode, const char *vhost, const char *app, const char *stream_id) {
-    RtpServer::Ptr *server = new RtpServer::Ptr(new RtpServer);
-    GET_CONFIG(std::string, local_ip, General::kListenIP)
-    (*server)->start(port, local_ip.c_str(), MediaTuple { vhost, app, stream_id, "" }, (RtpServer::TcpMode)tcp_mode);
-    return (mk_rtp_server)server;
+    return createRtpServer(port, tcp_mode, vhost, app, stream_id, true, false);
 }
 
 API_EXPORT mk_rtp_server API_CALL mk_rtp_server_create3(uint16_t port, int tcp_mode, const char *vhost, const char *app, const char *stream_id, int multiplex) {
-    RtpServer::Ptr *server = new RtpServer::Ptr(new RtpServer);
-    GET_CONFIG(std::string, local_ip, General::kListenIP)
-    (*server)->start(port, local_ip.c_str(), MediaTuple { vhost, app, stream_id, "" }, (RtpServer::TcpMode)tcp_mode,multiplex);
-    return (mk_rtp_server)server;
+    // 多路复用时必须复用端口；一个端口一个流时独占端口，端口冲突才能被发现
+    // The port must be reused if multiplexing is enabled; otherwise it is not shared, so that a port conflict can be found
+    return createRtpServer(port, tcp_mode, vhost, app, stream_id, multiplex != 0, multiplex != 0);
 }
 
 API_EXPORT void API_CALL mk_rtp_server_connect(mk_rtp_server ctx, const char *dst_url, uint16_t dst_port, on_mk_rtp_server_connected cb, void *user_data) {
