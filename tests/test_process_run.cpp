@@ -71,6 +71,9 @@ static bool s_affinity_unavailable = false;
 // 子进程exec之前不能分配内存，否则父进程的其他线程正持有malloc的锁时，fork出来的子进程会死锁
 // The child process must not allocate memory before exec, otherwise, if it is created by fork while another thread of the parent process
 // holds a lock of malloc, it deadlocks
+// 开启ENABLE_MEM_DEBUG时config.cpp已重载了new和delete，不能重复定义，此时不检查
+// It is not checked if ENABLE_MEM_DEBUG is on, because new and delete are replaced by config.cpp and can not be defined again
+#ifndef ENABLE_MEM_DEBUG
 void *operator new(size_t size) {
     if (s_shared && getpid() != s_parent_pid) {
         s_shared->unsafe_call = 1;
@@ -85,6 +88,7 @@ void *operator new(size_t size) {
 void operator delete(void *ptr) noexcept {
     free(ptr);
 }
+#endif
 
 // 子进程设置core文件大小时给自己发信号，此时信号仍被屏蔽，处理函数也还未恢复
 // The child process sends the signal to itself when it sets the size of core files. The signals are still blocked, and the handlers are
@@ -191,7 +195,11 @@ static string cpuList() {
     string ret;
 #if defined(TEST_CPU_AFFINITY)
     cpu_set_t cpus;
-    CHECK(sched_getaffinity(0, sizeof(cpus), &cpus) == 0);
+    if (sched_getaffinity(0, sizeof(cpus), &cpus) != 0) {
+        // cpu数超过cpu_set_t
+        // There are more cpus than cpu_set_t can hold
+        return "unknown";
+    }
     for (int i = 0; i < CPU_SETSIZE; ++i) {
         if (CPU_ISSET(i, &cpus)) {
             ret += to_string(i) + ",";
@@ -422,9 +430,8 @@ static void testCoreSignal(int sig) {
 static void testAffinity(const string &dir) {
 #if defined(TEST_CPU_AFFINITY)
     cpu_set_t cpus, bound;
-    CHECK(sched_getaffinity(0, sizeof(cpus), &cpus) == 0);
-    if (CPU_COUNT(&cpus) < 2) {
-        cout << "the test of cpu affinity is skipped, at least 2 cpus are required" << endl;
+    if (sched_getaffinity(0, sizeof(cpus), &cpus) != 0 || CPU_COUNT(&cpus) < 2) {
+        cout << "the test of cpu affinity is skipped, it requires at least 2 cpus and no more than " << CPU_SETSIZE << endl;
         return;
     }
     // 主线程不使用第一个cpu(模拟taskset)，而调用线程只使用它
