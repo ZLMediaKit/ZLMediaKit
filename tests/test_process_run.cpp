@@ -519,6 +519,7 @@ int main(int argc, char *argv[]) {
         if (getenv(kChildEnv)) {
             return childMain(argc, argv);
         }
+        Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
         runTests();
     } catch (std::exception &ex) {
         cerr << "test_process_run failed, " << ex.what() << endl;
