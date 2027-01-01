@@ -68,6 +68,7 @@ set(GATING_TESTS
   test_rtp_session_bounds
   test_rtp_reassembly_bounds
   test_mp4_vod_concurrent
+  test_paced_sender_reset
   test_rtsp_play_track
   test_session_media_info
   test_rtp_server_c_api

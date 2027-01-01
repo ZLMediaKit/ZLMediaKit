@@ -153,7 +153,21 @@ private:
     toolkit::EventPoller::Ptr getOwnerPoller(MediaSource &sender) override;
 
     void rePlay(int iFailedCnt);
-    void onPlaySuccess();
+    /**
+     * 输出_muxer平滑发送时缓存的帧，在释放、替换_muxer或重置其track之前调用，防止丢失
+     * @return 如果在输出的回调中代理被关闭或重新播放，则返回false，此时不能再继续之前的流程
+     * Output the frames cached by _muxer for paced sending, it is called before _muxer is released or replaced, or its tracks are reset, so that
+     * they are not lost
+     * @return false if the proxy is closed or played again in a callback of the output, the previous procedure must not go on then
+     */
+    bool flushMuxer();
+    /**
+     * 播放成功后转发track
+     * @return 如果代理在此期间被关闭或重新播放，则返回false
+     * Forward the tracks after playing successfully
+     * @return false if the proxy is closed or played again in the meantime
+     */
+    bool onPlaySuccess();
     void setDirectProxy();
     void setTranslationInfo();
     static bool isTrackCompatible(const Track::Ptr &track, const Track::Ptr &last_track);
@@ -177,6 +191,9 @@ private:
     std::function<void(const toolkit::SockException &ex)> _on_play;
     TranslationInfo _transtalion_info;
     MultiMediaSourceMuxer::Ptr _muxer;
+    // 每次播放或关闭时递增，用于判断输出缓存的帧时，是否在回调中被重新播放或关闭
+    // Increased each time it is played or closed, to tell whether it is played again or closed in a callback while the cached frames are output
+    uint64_t _play_id = 0;
 
     toolkit::Ticker _live_ticker;
     // 0 表示正常 1 表示正在尝试拉流  [AUTO-TRANSLATED:2080bedf]
