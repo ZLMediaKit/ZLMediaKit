@@ -84,6 +84,11 @@ public:
         return true;
     }
 
+    void flush() override {
+        std::lock_guard<std::recursive_mutex> lck(_mtx);
+        flushCache(_cache.empty() ? _virtual_pos : _cache.rbegin()->first);
+    }
+
 private:
     /**
      * Compute playback speed multiplier from buffer depth (ms).
@@ -127,24 +132,31 @@ private:
         while (!_cache.empty()) {
             auto front = _cache.begin();
             if (front->first > _virtual_pos) break;
-            _cb(front->second);
-            _cache.erase(front);
+            outputFrame(front);
         }
 
         // Safety flush when buffer grows too deep
         if (buf_ms > kHighMS * 2) {
             WarnL << "Force flush paced sender cache: buf=" << buf_ms << "ms";
-            flushCache(_cache.empty() ? _virtual_pos : _cache.rbegin()->first);
+            flush();
         }
     }
 
     void flushCache(uint64_t dts) {
-        while (!_cache.empty()) {
-            auto front = _cache.begin();
-            _cb(front->second);
-            _cache.erase(front);
-        }
+        // 输出时可能再次输入并更新当前时间，因此先设置
+        // It may be input again and update the current time during the output, so set it first
         setCurrentStamp(dts);
+        while (!_cache.empty()) {
+            outputFrame(_cache.begin());
+        }
+    }
+
+    void outputFrame(std::multimap<uint64_t, Frame::Ptr>::iterator it) {
+        // 输出时可能再次输入或输出，因此先移除
+        // It may be input or output again during the output, so remove it first
+        auto frame = std::move(it->second);
+        _cache.erase(it);
+        _cb(frame);
     }
 
     void setCurrentStamp(uint64_t stamp) {
@@ -896,6 +908,12 @@ bool MultiMediaSourceMuxer::onTrackFrame(const Frame::Ptr &frame_in) {
         frame = std::make_shared<FrameStamp>(frame, _stamps[frame->getIndex()], _option.modify_stamp);
     }
     return _paced_sender ? _paced_sender->inputFrame(frame) : onTrackFrame_l(frame);
+}
+
+void MultiMediaSourceMuxer::flushPacedSender() {
+    if (_paced_sender) {
+        _paced_sender->flush();
+    }
 }
 
 bool MultiMediaSourceMuxer::onTrackFrame_l(const Frame::Ptr &frame_in) {

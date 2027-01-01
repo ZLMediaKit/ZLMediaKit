@@ -225,9 +225,17 @@ void MP4Reader::startReadMP4(uint64_t sample_ms, bool ref_self, bool file_repeat
         // 一直读到所有track就绪为止  [AUTO-TRANSLATED:410f9ecc]
         // Keep reading until all tracks are ready
         while (!_muxer->isAllTrackReady() && readNextSample());
+        // 开启平滑发送时，已读取的帧还在缓存中，将其输出以完成注册，否则返回后会找不到流
+        // The frames read are still cached if the paced sender is enabled, output them to finish the registration, otherwise the stream is not
+        // found after returning
+        _muxer->flushPacedSender();
         // 注册后再切换OwnerPoller  [AUTO-TRANSLATED:4a483e23]
         // Register and then switch OwnerPoller
         _muxer->setMediaListener(strong_self);
+        // 立即切换OwnerPoller，否则没有观看者时不会切换，平滑发送的定时器会一直占用当前线程，而不是读取文件的线程
+        // Switch OwnerPoller at once, otherwise it is not switched until there is a viewer, and the timer of the paced sender keeps using the current
+        // thread rather than the one reading the file
+        _muxer->getOwnerPoller(MediaSource::NullMediaSource());
     }
 
     auto timer_sec = (sample_ms ? sample_ms : sampleMS) / 1000.0f;
@@ -240,9 +248,12 @@ void MP4Reader::startReadMP4(uint64_t sample_ms, bool ref_self, bool file_repeat
             if (strong_self->readSample()) {
                 return true;
             }
-            // 最后读取的帧还在异步分发，等其完成后再销毁，防止通过rtp发送时丢失文件末尾的数据
-            // The last frames read are still being dispatched asynchronously, destroy it after that, to avoid losing the data at the end of the
-            // file when sending by rtp
+            // 最后读取的帧可能缓存在平滑发送中，且还在异步分发，将其输出并等分发完成后再销毁，防止丢失文件末尾的数据
+            // The last frames read may be cached for paced sending and are still being dispatched asynchronously, output them and destroy it after
+            // the dispatching, to avoid losing the data at the end of the file
+            if (strong_self->_muxer) {
+                strong_self->_muxer->flushPacedSender();
+            }
             strong_self->_poller->async([strong_self]() {}, false);
             return false;
         }, _poller);

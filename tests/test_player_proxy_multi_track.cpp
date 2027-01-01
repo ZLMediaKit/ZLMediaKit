@@ -224,8 +224,8 @@ void testAudioOnly(const EventPoller::Ptr &poller) {
     expect(!single_listener.completed, "a single audio should wait for more tracks");
 }
 
-void setWaitAudioTrackData(int ms) {
-    mINI::Instance()[General::kWaitAudioTrackDataMS] = ms;
+void setConfig(const string &key, int value) {
+    mINI::Instance()[key] = value;
     NOTICE_EMIT(BroadcastReloadConfigArgs, Broadcast::kBroadcastReloadConfig);
 }
 
@@ -237,8 +237,8 @@ void testEmptyAudio(const EventPoller::Ptr &poller) {
     // Increase the waiting time to make sure that it is not ready because of the timeout
     int old_ms = mINI::Instance()[General::kWaitAudioTrackDataMS];
     int wait_ms = 60 * 1000;
-    setWaitAudioTrackData(wait_ms);
-    onceToken token(nullptr, [old_ms]() { setWaitAudioTrackData(old_ms); });
+    setConfig(General::kWaitAudioTrackDataMS, wait_ms);
+    onceToken token(nullptr, [old_ms]() { setConfig(General::kWaitAudioTrackDataMS, old_ms); });
 
     auto video = makeTrack(CodecH264, 256);
     auto audio = makeTrack(CodecG711A, 257);
@@ -544,31 +544,44 @@ void testMP4Stamp() {
 }
 #endif // defined(ENABLE_MP4)
 
-// 使用不支持的url，把打开失败当做播放成功处理，从而不需要网络
-// Uses an unsupported url and handles the failure as a success, so that no network is needed
+// 使用不支持的url，把打开失败当做指定的播放结果处理，从而不需要网络
+// Uses an unsupported url and handles the failure as the specified result of playing, so that no network is needed
 class OfflinePlayerProxy : public PlayerProxy {
 public:
     using PlayerProxy::PlayerProxy;
 
-    void play(const string &url, vector<Track::Ptr> tracks) {
+    void play(const string &url, vector<Track::Ptr> tracks, const SockException &result = SockException()) {
         _tracks = std::move(tracks);
+        _result = result;
         PlayerProxy::play(url);
-        if (url.compare(0, 6, "srt://") == 0) {
-            // srt是异步连接的，直接当做播放成功
-            // The srt is connected asynchronously, regard it as a successful playback directly
-            onPlayResult(SockException());
+        if (url.compare(0, 7, "test://") != 0) {
+            // 支持的url是异步连接的，直接返回播放结果
+            // A supported url is connected asynchronously, return the result directly
+            onPlayResult(result);
         }
         for (auto &track : _tracks) {
             track->inputFrame(makeFrame(track, 0));
         }
     }
 
+    // 不支持的url，立即播放失败
+    // Uses an unsupported url, playing it fails at once
+    void playUnsupported() {
+        _result = SockException(Err_other, "unsupported");
+        PlayerProxy::play("test://127.0.0.1/unsupported");
+    }
+
+    void disconnect() {
+        onShutdown(SockException(Err_eof, "disconnected"));
+    }
+
     vector<Track::Ptr> getTracks(bool) const override { return _tracks; }
 
 protected:
-    void onPlayResult(const SockException &) override { PlayerProxy::onPlayResult(SockException()); }
+    void onPlayResult(const SockException &) override { PlayerProxy::onPlayResult(_result); }
 
 private:
+    SockException _result;
     vector<Track::Ptr> _tracks;
 };
 
@@ -649,6 +662,101 @@ void testProxy(const EventPoller::Ptr &poller) {
     (*single)[Client::kSchema] = "ts";
     single->play("test://127.0.0.1/single", makeTracks());
     expect(dump(getSourceTracks("single")) == "v256 a257 a258 a259 ", "unexpected tracks with schema: " + dump(getSourceTracks("single")));
+}
+
+// 释放、替换muxer或重置track之前，应输出平滑发送缓存的帧；如果在其回调中关闭代理或重新播放，之前的流程应立即停止；回调抛出异常则不受影响
+// The frames cached for paced sending should be output before the muxer is released or replaced, or its tracks are reset, and the previous procedure
+// should stop at once if the proxy is closed or played again in the callback; an exception in the callback should not affect them
+void testPacedFrames(const EventPoller::Ptr &poller) {
+    struct Output : public MediaSinkInterface {
+        string frames;
+        // 输出下一帧时执行一次
+        // Executed once when the next frame is output
+        function<void()> on_frame;
+
+        bool addTrack(const Track::Ptr &) override { return true; }
+        bool inputFrame(const Frame::Ptr &frame) override {
+            if (!frame->configFrame()) {
+                frames += to_string(frame->getIndex()) + " ";
+            }
+            auto cb = std::move(on_frame);
+            on_frame = nullptr;
+            if (cb) {
+                cb();
+            }
+            return true;
+        }
+    };
+    struct Result {
+        // 返回之前输出的帧
+        // The frames output before returning
+        string frames;
+        int connected;
+        int closed;
+        int repull;
+    };
+    ProtocolOption option;
+    option.enable_mp4 = option.enable_hls = option.enable_hls_fmp4 = option.enable_ts = option.enable_fmp4 = option.enable_rtmp = false;
+    option.paced_sender_ms = 1000;
+    // 该地址只会异步地连接失败，此时用例已结束
+    // This address only fails asynchronously, the case has ended by then
+    string url = "rtmp://127.0.0.1:1/live/paced";
+    auto tracks = [](CodecId audio) { return vector<Track::Ptr> { makeTrack(CodecH264, 256), makeTrack(audio, 257) }; };
+
+    auto check = [&](const string &name, int reset_when_replay, int retry_count, const function<void(OfflinePlayerProxy &)> &action, const Result &expected) {
+        setConfig(General::kResetWhenRePlay, reset_when_replay);
+        onceToken token(nullptr, []() { setConfig(General::kResetWhenRePlay, 0); });
+        for (string callback : { "", "throw", "close", "play", "play unsupported" }) {
+            if (expected.frames.empty() && !callback.empty()) {
+                break;
+            }
+            auto output = std::make_shared<Output>();
+            NoticeCenter::Instance().addListener(output.get(), Broadcast::kBroadcastCreateMuxer, [&](BroadcastCreateMuxerArgs) { delegate = output; });
+            onceToken token(nullptr, [&]() { NoticeCenter::Instance().delListener(output.get()); });
+
+            auto proxy = std::make_shared<OfflinePlayerProxy>(MediaTuple { DEFAULT_VHOST, "live", "paced", "" }, option, retry_count, poller);
+            int connected = 0, closed = 0;
+            proxy->setOnConnect([&](const TranslationInfo &) { ++connected; });
+            proxy->setOnClose([&](const SockException &) { ++closed; });
+            proxy->play(url, tracks(CodecG711A));
+            expect(connected == 1 && output->frames.empty(), "the frames should be cached at first");
+
+            if (callback == "close") {
+                output->on_frame = [&]() { static_cast<MediaSourceEvent &>(*proxy).close(MediaSource::NullMediaSource()); };
+            } else if (callback == "play") {
+                output->on_frame = [&]() { proxy->PlayerProxy::play(url); };
+            } else if (callback == "play unsupported") {
+                output->on_frame = [&]() { proxy->playUnsupported(); };
+            } else if (callback == "throw") {
+                output->on_frame = []() { throw runtime_error("output failed"); };
+            }
+            action(*proxy);
+            auto dump = [&](const Result &result) {
+                return "frames: " + result.frames + ", connected: " + to_string(result.connected) + ", closed: " + to_string(result.closed)
+                    + ", repull: " + to_string(result.repull);
+            };
+            // 播放失败且不再重试时也会关闭
+            // It is also closed if playing fails and is not retried
+            auto close = callback == "close" || (callback == "play unsupported" && !retry_count);
+            auto want = callback.empty() || callback == "throw" ? expected : Result { expected.frames, 1, close, 0 };
+            auto got = dump({ output->frames, connected, closed, (int)proxy->getRePullCount() });
+            expect(got == dump(want), name + (callback.empty() ? "" : ", " + callback + " in the callback") + ", got " + got + "; expected " + dump(want));
+        }
+    };
+    auto disconnect = [](OfflinePlayerProxy &proxy) { proxy.disconnect(); };
+    auto play = [&](CodecId audio, const SockException &result) {
+        return [=](OfflinePlayerProxy &proxy) { proxy.play(url, tracks(audio), result); };
+    };
+    string all = "256 257 ";
+    check("disconnected", 1, -1, disconnect, { all, 1, 0, 1 });
+    check("disconnected without retrying", 0, 0, disconnect, { all, 1, 1, 0 });
+    check("failed to play again", 0, 0, play(CodecG711A, SockException(Err_refused, "refused")), { all, 1, 1, 0 });
+    check("played again", 1, -1, play(CodecG711A, SockException()), { all, 2, 0, 0 });
+    check("played again with different tracks", 0, -1, play(CodecG711U, SockException()), { all, 2, 0, 0 });
+    // 保留muxer时，缓存的帧仍应平滑发送
+    // The cached frames should still be paced if the muxer is kept
+    check("disconnected with the muxer kept", 0, -1, disconnect, { "", 1, 0, 1 });
+    check("played again with the same tracks", 0, 0, play(CodecG711A, SockException()), { "", 2, 0, 0 });
 }
 
 #if defined(ENABLE_RTPPROXY)
@@ -790,6 +898,7 @@ int main() {
             testAudioOnly(poller);
             testEmptyAudio(poller);
             testMuteTrack(poller);
+            testPacedFrames(poller);
             for (auto ahead : { 0, 660, -660 }) {
                 testStampSync(true, ahead);
                 testStampSync(false, ahead);

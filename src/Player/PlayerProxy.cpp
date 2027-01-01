@@ -171,6 +171,7 @@ static int getMaxTrackSize(const std::string &url, const std::string &schema) {
 }
 
 void PlayerProxy::play(const string &url) {
+    ++_play_id;
     _pull_url = url;
     weak_ptr<PlayerProxy> weakSelf = shared_from_this();
     std::shared_ptr<int> piFailedCnt(new int(0)); // 连续播放失败次数
@@ -198,7 +199,9 @@ void PlayerProxy::play(const string &url) {
             // 播放成功  [AUTO-TRANSLATED:e43f9fb8]
             // Play successfully
             *piFailedCnt = 0; // 连续播放失败次数清0
-            strongSelf->onPlaySuccess();
+            if (!strongSelf->onPlaySuccess()) {
+                return;
+            }
             strongSelf->setTranslationInfo();
             strongSelf->_on_connect(strongSelf->_transtalion_info);
 
@@ -212,6 +215,9 @@ void PlayerProxy::play(const string &url) {
         } else {
             // 达到了最大重试次数，回调关闭  [AUTO-TRANSLATED:610f31f3]
             // Reached the maximum number of retries, callback to close
+            if (!strongSelf->flushMuxer()) {
+                return;
+            }
             strongSelf->_muxer.reset();
             strongSelf->_on_close(err);
         }
@@ -245,6 +251,9 @@ void PlayerProxy::play(const string &url) {
             // 临时断线且允许保留时，只解除旧播放器输入，避免重置输出媒体源和观看连接。
             // On a retryable disconnect, detach the old player input without resetting output media sources or viewers.
             if (reset_when_replay || !can_retry) {
+                if (!strongSelf->flushMuxer()) {
+                    return;
+                }
                 strongSelf->_muxer.reset();
             }
         }
@@ -342,6 +351,7 @@ bool PlayerProxy::close(MediaSource &sender) {
     // Notify it to stop pushing the stream
     // 主动关闭必须同时取消等待中的重连，并阻止teardown回调再次安排重拉。
     // Active close must cancel pending retries and prevent teardown callbacks from scheduling another pull.
+    ++_play_id;
     _timer.reset();
     setOnShutdown(nullptr);
     setOnPlayResult(nullptr);
@@ -385,11 +395,33 @@ TranslationInfo PlayerProxy::getTranslationInfo() {
     return _transtalion_info;
 }
 
-void PlayerProxy::onPlaySuccess() {
+bool PlayerProxy::flushMuxer() {
+    if (!_muxer) {
+        return true;
+    }
+    auto muxer = _muxer;
+    auto play_id = _play_id;
+    while (true) {
+        try {
+            muxer->flushPacedSender();
+            return _play_id == play_id;
+        } catch (std::exception &ex) {
+            // 不能因此中断断线后的重连等流程；出错的帧已从缓存移除，继续输出其余的帧
+            // It must not interrupt the procedure, e.g. reconnecting after a disconnection. The frame that failed has been removed from the cache, go on
+            // to output the remaining ones
+            ErrorL << "Exception occurred when outputting the cached frames: " << ex.what();
+        }
+    }
+}
+
+bool PlayerProxy::onPlaySuccess() {
     // 重连时url与参数可能已被update()修改
     // The url and args may have been changed by update() when reconnecting
     _option.max_track = getMaxTrackSize(_pull_url, (*this)[Client::kSchema]);
     GET_CONFIG(bool, reset_when_replay, General::kResetWhenRePlay);
+    if (reset_when_replay && !flushMuxer()) {
+        return false;
+    }
     bool muxer_created = false;
     if (dynamic_pointer_cast<RtspMediaSource>(_media_src)) {
         // rtsp拉流代理  [AUTO-TRANSLATED:3935cf68]
@@ -426,6 +458,9 @@ void PlayerProxy::onPlaySuccess() {
     if (!muxer_created && shouldResetTracks(tracks, _muxer->getTracks(false))) {
         // 编解码结构变化时必须重建封装状态；兼容重连只替换输入delegate。
         // Rebuild muxing state only when the codec structure changes; compatible reconnects only replace input delegates.
+        if (!flushMuxer()) {
+            return false;
+        }
         _muxer->resetTracks();
         // 上次addTrackCompleted已把上限改为当时的track数，恢复上限以免新增的track被忽略
         // The last addTrackCompleted has changed the limit to the number of tracks at that time, restore it so that new tracks are not ignored
@@ -439,6 +474,7 @@ void PlayerProxy::onPlaySuccess() {
         // Let the _muxer object intercept some events (such as recording related events)
         _media_src->setListener(_muxer);
     }
+    return true;
 }
 
 bool PlayerProxy::isTrackCompatible(const Track::Ptr &track, const Track::Ptr &last_track) {

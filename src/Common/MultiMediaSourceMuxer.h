@@ -197,6 +197,12 @@ public:
 
     void addProbe(uint32_t probe_ms, const std::function<void(const std::list<FrameInfo> &info_list)> &cb);
 
+    /**
+     * 立即输出平滑发送时缓存的所有帧
+     * Output all the frames cached for paced sending immediately
+     */
+    void flushPacedSender();
+
 protected:
     /////////////////////////////////MediaSink override/////////////////////////////////
 
