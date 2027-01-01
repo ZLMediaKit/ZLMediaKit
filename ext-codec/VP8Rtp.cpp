@@ -240,11 +240,13 @@ void VP8RtpDecoder::obtainFrame() {
 
 bool VP8RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto seq = rtp->getSeq();
-    bool ret = decodeRtp(rtp);
-    if (!_gop_dropped && seq != (uint16_t)(_last_seq + 1) && _last_seq) {
+    if (!_gop_dropped && _last_seq >= 0 && seq != (uint16_t)(_last_seq + 1)) {
+        // 必须在解包之前标记，这样只有一个包的关键帧才能结束丢帧
+        // Mark it before the packet is decoded, so that a key frame of only one packet can end the dropping
         _gop_dropped = true;
         WarnL << "start drop vp8 gop, last seq:" << _last_seq << ", rtp:\r\n" << rtp->dumpString();
     }
+    bool ret = decodeRtp(rtp);
     _last_seq = seq;
     return ret;
 }

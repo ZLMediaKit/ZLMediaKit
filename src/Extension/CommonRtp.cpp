@@ -28,8 +28,12 @@ bool CommonRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool){
     if (payload_size <= 0) {
         // 无实际负载  [AUTO-TRANSLATED:305af48f]
         // No actual load
-        // 无实际负载也需要记录序号，否则会误判丢包
-        _last_seq = rtp->getSeq();
+        // 无实际负载也需要记录序号，否则会误判丢包；但它之前已丢包时不能记录，由下一个有负载的包来判断
+        // Record the sequence number of it as well, otherwise it is regarded as lost. But if packets before it are lost, leave it to the next packet with
+        // payload to notice that
+        if (rtp->getSeq() == (uint16_t)(_last_seq + 1)) {
+            _last_seq = rtp->getSeq();
+        }
         return false;
     }
     auto payload = rtp->getPayload();
@@ -51,7 +55,7 @@ bool CommonRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool){
         _frame->_dts = rtp->getStampMS();
         _last_stamp = stamp;
         _drop_flag = false;
-    } else if (_last_seq != 0 && (uint16_t)(_last_seq + 1) != seq) {
+    } else if (_last_seq >= 0 && (uint16_t)(_last_seq + 1) != seq) {
         // 时间戳未发生变化，但是seq却不连续，说明中间rtp丢包了，那么整帧应该废弃  [AUTO-TRANSLATED:577bf835]
         // If the timestamp does not change, but the seq is not continuous, it means that the RTP packet has been lost in the middle, so the entire frame should be discarded
         WarnL << "rtp丢包:" << _last_seq << " -> " << seq;

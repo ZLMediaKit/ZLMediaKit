@@ -60,7 +60,9 @@ private:
     bool _using_donl_field = false;
     bool _gop_dropped = false;
     bool _fu_dropped = true;
-    uint16_t _last_seq = 0;
+    // -1表示尚未收到包，0也是有效的序号
+    // -1 means that no packet is received yet, 0 is a valid sequence number
+    int _last_seq = -1;
     uint32_t _fu_rtp_stamp = 0;
     H265Frame::Ptr _frame;
     DtsGenerator _dts_generator;

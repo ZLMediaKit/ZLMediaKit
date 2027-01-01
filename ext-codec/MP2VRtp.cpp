@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
  *
  * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
@@ -26,11 +26,28 @@ void MP2VRtpDecoder::obtainFrame() {
 bool MP2VRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto seq = rtp->getSeq();
     auto last_gop_dropped = _gop_dropped;
-    bool is_gop_start = decodeRtp(rtp);
-    if (!_gop_dropped && seq != (uint16_t)(_last_seq + 1) && _last_seq) {
-        _gop_dropped = true;
-        WarnL << "start drop mp2v gop, last seq:" << _last_seq << ", rtp:\r\n" << rtp->dumpString();
+    if (_last_seq >= 0 && seq != (uint16_t)(_last_seq + 1)) {
+        if (!_frame->_buffer.empty()) {
+            if (_has_mark || rtp->getStamp() == _frame_rtp_stamp) {
+                // 缓存的帧还没有收到mark，或者丢失的包就在它中间，说明它不完整，丢弃它及其剩余分片
+                // The cached frame has not received its mark, or the lost packets are in the middle of it, so it is incomplete. Drop it and its remaining packets
+                _drop_flag = true;
+                _frame->_buffer.clear();
+            } else {
+                // 没有mark时，时间戳变化才输出上一帧，它可能是完整的。先输出它，否则它是关键帧时会清除下面的标记
+                // Without the mark, the previous frame is only output when the timestamp changes, and it may be complete. Output it first, otherwise it
+                // clears the mark below if it is a key frame
+                outputFrame(rtp);
+            }
+        }
+        if (!_gop_dropped) {
+            // 必须在解包之前标记，这样只有一个包的关键帧才能结束丢帧
+            // Mark it before the packet is decoded, so that a key frame of only one packet can end the dropping
+            _gop_dropped = true;
+            WarnL << "start drop mp2v gop, last seq:" << _last_seq << ", rtp:\r\n" << rtp->dumpString();
+        }
     }
+    bool is_gop_start = decodeRtp(rtp);
     _last_seq = seq;
     return is_gop_start && !last_gop_dropped;
 }
@@ -66,7 +83,6 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     }
     auto payload = rtp->getPayload();
     auto stamp = rtp->getStampMS();
-    auto seq = rtp->getSeq();
 
     // 解析 RFC 2250 MPEG Video-specific header
     bool t_bit = (payload[0] >> 2) & 0x01;
@@ -90,6 +106,7 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     // 检查是否为新帧（原始RTP时间戳变化）
     if (!_frame->_buffer.empty() && stamp_changed) {
         // 时间戳变化，输出上一帧
+        _has_mark = false;
         outputFrame(rtp);
     }
 
@@ -110,13 +127,6 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         return false;
     }
 
-    // 检测 seq 不连续，丢弃当前帧
-    if (!_frame->_buffer.empty() && seq != (uint16_t)(_last_seq + 1) && _last_seq) {
-        _drop_flag = true;
-        _frame->_buffer.clear();
-        return false;
-    }
-
     auto es_size_t = (size_t) es_size;
     if (es_size_t > kMaxRtpReassemblySize || _frame->_buffer.size() > kMaxRtpReassemblySize - es_size_t) {
         // 限制单帧重组大小,防止恶意分片导致内存无限增长
@@ -132,6 +142,7 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
 
     // RTP mark bit 标识帧结束
     if (rtp->getHeader()->mark) {
+        _has_mark = true;
         outputFrame(rtp);
         return _picture_type == 1; // I-Picture
     }
