@@ -42,9 +42,9 @@ private:
 
     void onCmd_play(AMFDecoder &dec);
     void onCmd_play2(AMFDecoder &dec);
-    void doPlay(AMFDecoder &dec);
-    void doPlayResponse(const std::string &err,const std::function<void(bool)> &cb);
-    void sendPlayResponse(const std::string &err,const RtmpMediaSource::Ptr &src);
+    void doPlay(const MediaInfo &media_info);
+    void doPlayResponse(const std::string &err, const MediaInfo &media_info, const std::function<void(bool)> &cb);
+    void sendPlayResponse(const std::string &err, const MediaInfo &media_info, const RtmpMediaSource::Ptr &src);
 
     void onCmd_seek(AMFDecoder &dec);
     void onCmd_pause(AMFDecoder &dec);
@@ -86,7 +86,9 @@ private:
     toolkit::EventPoller::Ptr getOwnerPoller(MediaSource &sender) override;
 
     void setSocketFlags();
-    std::string getStreamId(const std::string &str);
+    std::string getStreamId(const std::string &str) const;
+    MediaInfo makeMediaInfo(const std::string &stream) const;
+    void updateMediaInfo(const MediaInfo &media_info);
     void dumpMetadata(const AMFValue &metadata);
     void sendStatus(const std::initializer_list<std::string> &key_value);
 
@@ -102,7 +104,15 @@ private:
     // 数据接收超时计时器  [AUTO-TRANSLATED:3fba518a]
     // Data reception timeout timer
     toolkit::Ticker _ticker;
+    // connect命令中的信息，play、publish请求的媒体信息由此生成
+    // The info in the connect command, from which the media info of the play and publish requests is made
+    MediaInfo _connect_info;
+    // 正在播放或推流的流，还没有开始时为最近请求的流
+    // The stream being played or published, or the latest requested one if not started yet
     MediaInfo _media_info;
+    // 正在播放的流，或者之后又请求播放的流，用于play2；与_media_info不同，不受推流影响
+    // The stream being played, or the one requested to be played after it, used by play2; unlike _media_info, it is not affected by publishing
+    MediaInfo _play_info;
     std::weak_ptr<RtmpMediaSource> _play_src;
     AMFValue _push_metadata;
     std::map<uint8_t, RtmpPacket::Ptr> _push_config_packets;

@@ -185,6 +185,9 @@ private:
     // 触发url鉴权事件  [AUTO-TRANSLATED:776dc4b5]
     // Trigger URL authentication event
     void emitOnPlay();
+    // 更新_media_info，推流开始后不再更新
+    // Update _media_info, it is not updated any more after publishing is started
+    void updateMediaInfo(const MediaInfo &media_info);
     // 发送rtp给客户端  [AUTO-TRANSLATED:18602be0]
     // Send RTP to the client
     void sendRtpPacket(const RtspMediaSource::RingDataType &pkt);
@@ -208,6 +211,9 @@ private:
     // 是否on_play鉴权进行中  [AUTO-TRANSLATED:49c937cf]
     // Whether the on_play authentication is in progress
     bool _on_play_pending = false;
+    // on_play鉴权结果所回复的请求，即最后一个DESCRIBE的CSeq
+    // The request replied with the result of the on_play authentication, which is the CSeq of the latest DESCRIBE
+    int _on_play_cseq = 0;
     // 同一个连接只能播放或推流，否则推流请求会改变正在播放(鉴权)的流
     // A connection can only be used to play or publish, otherwise the publish request would change the stream being played
     // (authenticated)
@@ -222,6 +228,8 @@ private:
     Rtsp::eRtpType _rtp_type = Rtsp::RTP_Invalid;
     // 收到的seq，回复时一致  [AUTO-TRANSLATED:64544fb4]
     // Received seq, consistent when replying
+    // 等待异步事件期间收到其他请求会改变它，所以异步回复前需要还原
+    // It is changed by other requests received while waiting for an asynchronous event, so restore it before replying asynchronously
     int _cseq = 0;
     // rtsp src duration
     float _duration { 0 };
