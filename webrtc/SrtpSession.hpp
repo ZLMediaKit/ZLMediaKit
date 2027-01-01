@@ -16,6 +16,22 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+/*
+ * 本文件修改自 mediasoup(https://github.com/versatica/mediasoup)，原有代码适用上面的 mediasoup 许可证，
+ * 修改的部分适用以下声明。
+ *
+ * This file is modified from mediasoup (https://github.com/versatica/mediasoup). The original code is
+ * covered by the mediasoup license above, and the modifications are covered by the following notice.
+ *
+ * Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
+ *
+ * This file is part of ZLMediaKit(https://github.com/ZLMediaKit/ZLMediaKit).
+ *
+ * Use of this source code is governed by MIT-like license that can be found in the
+ * LICENSE file in the root of the source tree. All contributing project authors
+ * may be found in the AUTHORS file in the root of the source tree.
+ */
+
 #ifndef MS_RTC_SRTP_SESSION_HPP
 #define MS_RTC_SRTP_SESSION_HPP
 
