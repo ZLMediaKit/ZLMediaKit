@@ -8,6 +8,58 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+/*
+ * 本文件部分代码修改自 WebRTC(https://webrtc.googlesource.com/src)，上游文件及其版权声明如下，
+ * 这些代码适用本注释末尾所附的 WebRTC 许可证。
+ * WebRTC 另外提供了专利授权，见 WebRTC 源码根目录下的 PATENTS 文件。
+ *
+ * Parts of this file are modified from WebRTC (https://webrtc.googlesource.com/src).
+ * The upstream files and their copyright notices are listed below. These parts are
+ * covered by the WebRTC license reproduced at the end of this comment.
+ * WebRTC also provides a patent grant, see the PATENTS file in the root of the WebRTC source tree.
+ *
+ * - modules/video_coding/codecs/interface/common_constants.h
+ *   Copyright (c) 2016 The WebRTC project authors. All Rights Reserved.
+ * - modules/video_coding/codecs/vp8/include/vp8_globals.h
+ *   Copyright (c) 2016 The WebRTC project authors. All Rights Reserved.
+ * - modules/rtp_rtcp/source/rtp_format_vp8.cc
+ *   Copyright (c) 2011 The WebRTC project authors. All Rights Reserved.
+ * - modules/rtp_rtcp/source/video_rtp_depacketizer_vp8.cc
+ *   Copyright (c) 2019 The WebRTC project authors. All Rights Reserved.
+ *
+ * WebRTC license:
+ *
+ * Copyright (c) 2011, The WebRTC project authors. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met:
+ *
+ *   * Redistributions of source code must retain the above copyright
+ *     notice, this list of conditions and the following disclaimer.
+ *
+ *   * Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in
+ *     the documentation and/or other materials provided with the
+ *     distribution.
+ *
+ *   * Neither the name of Google nor the names of its contributors may
+ *     be used to endorse or promote products derived from this software
+ *     without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #include "VP8Rtp.h"
 #include "Extension/Frame.h"
 #include "Common/config.h"
