@@ -62,6 +62,7 @@ set(GATING_TESTS
   test_rtcp_sdes_bounds
   test_rtmp_audio_bounds
   test_rtp_encoder_safety
+  test_rust_parser
   test_rtmp_play_stream_index
   test_mp4_send_rtp_tail
   test_rtp_server_start_failure
@@ -83,6 +84,9 @@ set(GATING_TESTS
 
 foreach(TEST_SRC ${TEST_SRC_LIST})
   get_filename_component(TEST_EXE_NAME ${TEST_SRC} NAME_WE)
+  if(TEST_EXE_NAME STREQUAL "test_rust_parser" AND NOT ENABLE_RUST_PARSER)
+    continue()
+  endif()
 
   if(NOT PCAP_FOUND)
     # message(WARNING "PCAP 未找到")
@@ -141,6 +145,9 @@ foreach(TEST_SRC ${TEST_SRC_LIST})
     target_link_libraries(${TEST_EXE_NAME} ${MK_LINK_LIBRARIES})
   endif()
 
+  if(TEST_EXE_NAME STREQUAL "test_rust_parser")
+    target_link_libraries(test_rust_parser zlm_rust)
+  endif()
   if(${TEST_EXE_NAME} IN_LIST GATING_TESTS)
     add_test(NAME ${TEST_EXE_NAME} COMMAND ${TEST_EXE_NAME})
     # 单个用例正常在秒级内结束，超时即判失败，避免卡住整条流水线

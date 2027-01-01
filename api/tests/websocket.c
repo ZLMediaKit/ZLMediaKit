@@ -194,7 +194,7 @@ void API_CALL on_mk_tcp_client_manager(mk_tcp_client client){
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////
-void test_server(){
+uint16_t test_server(uint16_t port){
     mk_tcp_session_events events_server = {
             .on_mk_tcp_session_create = on_mk_tcp_session_create,
             .on_mk_tcp_session_data = on_mk_tcp_session_data,
@@ -203,10 +203,10 @@ void test_server(){
     };
 
     mk_tcp_server_events_listen(&events_server);
-    mk_tcp_server_start(80, TCP_TYPE);
+    return mk_tcp_server_start(port, TCP_TYPE);
 }
 
-void test_client(){
+void test_client(const char *host, uint16_t port){
     mk_tcp_client_events events_clent = {
             .on_mk_tcp_client_connect = on_mk_tcp_client_connect,
             .on_mk_tcp_client_data = on_mk_tcp_client_data,
@@ -220,10 +220,7 @@ void test_client(){
     user_data->count = 0;
     mk_tcp_client_set_user_data(client,user_data);
 
-    mk_tcp_client_connect(client, "121.40.165.18", 8800, 3);
-    // 你可以连接127.0.0.1 80测试  [AUTO-TRANSLATED:68544f6e]
-    // You can connect to 127.0.0.1 80 to test
-//    mk_tcp_client_connect(client, "127.0.0.1", 80, 3);
+    mk_tcp_client_connect(client, host, port, 3);
 }
 
 int main(int argc, char *argv[]) {
@@ -244,8 +241,12 @@ int main(int argc, char *argv[]) {
     free(ini_path);
     free(ssl_path);
 
-    test_server();
-    test_client();
+    int loopback = argc == 2 && strcmp(argv[1], "--loopback") == 0;
+    uint16_t port = test_server(loopback ? 0 : 80);
+    if (loopback && !port) {
+        return 1;
+    }
+    test_client(loopback ? "127.0.0.1" : "121.40.165.18", loopback ? port : 8800);
 
     log_info("enter any key to exit");
     getchar();

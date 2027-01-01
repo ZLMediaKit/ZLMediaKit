@@ -15,6 +15,7 @@
 
 # Fortran module files
 *.mod
+!golang/go.mod
 *.smod
 
 # Compiled Static libraries
