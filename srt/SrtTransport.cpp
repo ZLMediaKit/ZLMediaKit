@@ -1031,7 +1031,9 @@ void SrtTransportManager::addItem(const uint32_t key, const SrtTransport::Ptr &p
 }
 
 SrtTransport::Ptr SrtTransportManager::getItem(const uint32_t key) {
-    assert(key > 0);
+    if (key == 0) {
+        return nullptr;
+    }
     std::lock_guard<std::mutex> lck(_mtx);
     auto it = _map.find(key);
     if (it == _map.end()) {
@@ -1056,7 +1058,9 @@ void SrtTransportManager::removeHandshakeItem(const uint32_t key) {
 }
 
 SrtTransport::Ptr SrtTransportManager::getHandshakeItem(const uint32_t key) {
-    assert(key > 0);
+    if (key == 0) {
+        return nullptr;
+    }
     std::lock_guard<std::mutex> lck(_handshake_mtx);
     auto it = _handshake_map.find(key);
     if (it == _handshake_map.end()) {

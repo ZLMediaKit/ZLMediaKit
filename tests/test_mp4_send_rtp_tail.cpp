@@ -123,6 +123,7 @@ void test(const string &path) {
 #endif // defined(ENABLE_MP4) && defined(ENABLE_RTPPROXY)
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
 #if defined(ENABLE_MP4) && defined(ENABLE_RTPPROXY)
     auto path = exeDir() + "test_mp4_send_rtp_tail.mp4";
     int ret = 0;

@@ -24,6 +24,7 @@
 
 #include "Network/Socket.h"
 #include "Poller/EventPoller.h"
+#include "Util/SSLBox.h"
 #include "../webrtc/IceTransport.hpp"
 
 using namespace std;
@@ -201,6 +202,7 @@ void testGoodResponse(const EventPoller::Ptr &poller) {
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     int failed = 0;
     auto run = [&](const function<void()> &test) {
         try {
@@ -211,6 +213,10 @@ int main() {
         }
     };
 
+    // 先在主线程初始化 OpenSSL，否则退出时它会先于使用它的线程清理，被误报为内存泄漏
+    // Initialize OpenSSL in the main thread first. Otherwise it is cleaned up before the thread that uses it ends,
+    // and this is reported as a memory leak
+    SSL_Initor::Instance();
     auto poller = EventPollerPool::Instance().getPoller();
     auto no_address = [](const StunPacket::Ptr &request) { return makeResponse(request, false, false); };
     auto no_mapped = [](const StunPacket::Ptr &request) { return makeResponse(request, false, true); };

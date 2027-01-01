@@ -1,0 +1,58 @@
+ZLMediaKit - Supplementary Terms
+
+Copyright (c) 2016-present The ZLMediaKit project authors. All Rights Reserved.
+
+The ZLMediaKit project is licensed under the MIT License, as set out verbatim
+in the LICENSE file. The terms below supplement that license. All rights
+granted by the MIT License are expressly conditioned upon compliance with these
+supplementary terms. Where these terms impose an obligation that is not
+addressed by the MIT License, these terms prevail; in all other respects,
+including the disclaimer of warranty and limitation of liability, the MIT
+License prevails.
+
+Article 1 - Definitions
+
+1.1 "Software" means the ZLMediaKit project and its source code, binary
+    distributions and documentation.
+1.2 "Copyright Identifiers" means the identifying information by which the
+    Software indicates its origin in the services and artifacts it produces,
+    including without limitation the "title" and "Server" fields in HTTP/REST/
+    WebSocket responses, the "Server", "User-Agent" and "agent" fields in
+    RTSP/RTP/RTMP/GB28181 interactions, and the "ZLMediaKit" string appearing
+    in logs, page titles and player interfaces.
+1.3 "You" means the individual or legal entity exercising the rights granted
+    by the MIT License.
+
+Article 2 - Retention of Copyright Identifiers
+
+2.1 You shall retain the copyright notice and permission notice set out in the
+    LICENSE file in all copies, modifications and derivative works.
+2.2 You shall not remove, obscure, alter or otherwise replace the Copyright
+    Identifiers produced by the Software. You may add your own product name or
+    mark in addition to the Copyright Identifiers, but such additions shall not
+    replace the original identifiers.
+2.3 If You provide services using a modified version, the Copyright Identifiers
+    of such service shall retain "ZLMediaKit", and You may additionally state
+    "modified from ZLMediaKit" to distinguish it from the official version.
+
+Article 3 - Breach and Termination
+
+3.1 If You breach any provision of these supplementary terms, all rights
+    granted to You under the MIT License terminate automatically.
+3.2 Upon such termination You shall immediately cease use of the Software and
+    destroy all copies thereof. If You cure the breach within thirty (30) days
+    after receiving written notice from the rights holder, the rights holder
+    may reinstate Your license in writing.
+3.3 Termination does not affect the rights holder's entitlement to pursue
+    remedies for prior breaches under law or the MIT License.
+
+Article 4 - Miscellaneous
+
+4.1 If these supplementary terms are inconsistent with the MIT License, these
+    terms prevail with respect to that obligation; in all other respects the
+    MIT License prevails.
+4.2 If any provision of these supplementary terms is held invalid or
+    unenforceable, the remaining provisions shall remain in full force and
+    effect.
+4.3 These supplementary terms are executed in the English language only, and
+    the English text is the sole authoritative version.

@@ -132,7 +132,7 @@ popd
 install -m 0755 -d %{buildroot}%{_docdir}/%{name}
 install -m 0644 LICENSE %{buildroot}%{_docdir}/%{name}
 install -m 0644 README.md %{buildroot}%{_docdir}/%{name}
-install -m 0644 README_en.md %{buildroot}%{_docdir}/%{name}
+install -m 0644 README_zh.md %{buildroot}%{_docdir}/%{name}
 
 # TODO: service files
 
