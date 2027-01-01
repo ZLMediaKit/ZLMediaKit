@@ -1045,8 +1045,12 @@ void testRtmpPublishOthers(const EventPoller::Ptr &poller) {
                         // The stream can be taken over after the publisher is disconnected
                         client = nullptr;
                         server.reports.check("publish live/" + keep);
-                        auto src = findSource(RTMP_SCHEMA, keep);
-                        expect(src && src->getOwnership(), "the stream can not be taken over");
+                        // 先上报流量，再释放所有权
+                        // The traffic is reported before the ownership is released
+                        expect(waitFor([&]() {
+                            auto src = findSource(RTMP_SCHEMA, keep);
+                            return src && src->getOwnership();
+                        }), "the stream can not be taken over");
                     } else {
                         client->sendStream("deleteStream", 12, "");
                         client->checkAllStatus("[10 10 NetStream.Publish.Start ][11 11 NetStream.Publish.BadName ][12 12 NetStream.Unpublish.Success ]");
@@ -1227,8 +1231,12 @@ void testRtspPublishOthers(const EventPoller::Ptr &poller) {
                         // The stream can be taken over after the publisher is disconnected
                         poller->sync([&]() { client = nullptr; });
                         server.reports.check("publish live/" + keep);
-                        auto src = findSource(RTSP_SCHEMA, keep);
-                        expect(src && src->getOwnership(), "the stream can not be taken over");
+                        // 先上报流量，再释放所有权
+                        // The traffic is reported before the ownership is released
+                        expect(waitFor([&]() {
+                            auto src = findSource(RTSP_SCHEMA, keep);
+                            return src && src->getOwnership();
+                        }), "the stream can not be taken over");
                     } else {
                         sendData(poller, client, makeRequest("TEARDOWN", keep, 6));
                         client->checkRtspResponse(6, "200 OK");
