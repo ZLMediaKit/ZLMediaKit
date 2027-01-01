@@ -50,7 +50,7 @@ int main(int argc, char *argv[]) {
     Context ctx = {.requester = requester, .sem = sem};
 
     mk_http_requester_set_cb(requester, on_requester_complete, &ctx);
-    mk_http_requester_start(requester, "http://www.baidu.com/baidu", 10);
+    mk_http_requester_start(requester, argc > 1 ? argv[1] : "http://www.baidu.com/baidu", 10);
 
     // 等待http请求完毕  [AUTO-TRANSLATED:0c1d7dea]
     // Wait for the HTTP request to complete

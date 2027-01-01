@@ -10,6 +10,9 @@
 
 #include "Common/config.h"
 #include "RtpReceiver.h"
+#ifdef ENABLE_RUST_PARSER
+#include <zlm_ffi.h>
+#endif
 
 namespace mediakit {
 
@@ -43,6 +46,21 @@ RtpPacket::Ptr RtpTrack::inputRtp(TrackType type, int sample_rate, uint8_t *ptr,
         // Unable to convert timestamp to milliseconds
         return nullptr;
     }
+#ifdef ENABLE_RUST_PARSER
+    uint8_t version, pt;
+    uint16_t seq;
+    uint32_t stamp, ssrc;
+    const uint8_t *payload;
+    size_t payload_len;
+    int status = zlm_rtp_parse(ptr, len, &version, &pt, &seq, &stamp, &ssrc, &payload, &payload_len);
+    if (status == ZLM_ERR_BAD_VERSION) {
+        WarnL << "invalid rtp version:" << (ptr[0] >> 6);
+        return nullptr;
+    }
+    if (status != 0) {
+        throw BadRtpException("invalid rtp payload size");
+    }
+#else
     RtpHeader *header = (RtpHeader *) ptr;
     if (header->version != RtpPacket::kRtpVersion) {
         WarnL << "invalid rtp version:" << (int) header->version;
@@ -54,13 +72,15 @@ RtpPacket::Ptr RtpTrack::inputRtp(TrackType type, int sample_rate, uint8_t *ptr,
         throw BadRtpException("invalid rtp payload size");
     }
 
-    // 比对缓存ssrc  [AUTO-TRANSLATED:206cb66f]
-    // Compare cache ssrc
     auto ssrc = ntohl(header->ssrc);
+    auto pt = header->pt;
+    auto seq = ntohs(header->seq);
+    auto stamp = ntohl(header->stamp);
+#endif
 
     if (_pt == 0xFF) {
-        _pt = header->pt;
-    } else if (header->pt != _pt) {
+        _pt = pt;
+    } else if (pt != _pt) {
         //TraceL << "rtp pt mismatch:" << (int) header->pt << " !=" << (int) _pt;
         return nullptr;
     }
@@ -109,14 +129,14 @@ RtpPacket::Ptr RtpTrack::inputRtp(TrackType type, int sample_rate, uint8_t *ptr,
     if (_disable_ntp) {
         // 不支持ntp时间戳，例如国标推流，那么直接使用rtp时间戳  [AUTO-TRANSLATED:20085979]
         // Does not support NTP timestamp, such as national standard streaming, so directly use RTP timestamp
-        rtp->ntp_stamp = rtp->getStamp() * uint64_t(1000) / sample_rate;
+        rtp->ntp_stamp = stamp * uint64_t(1000) / sample_rate;
     } else {
         // 设置ntp时间戳  [AUTO-TRANSLATED:5e60d5cf]
         // Set NTP timestamp
-        rtp->ntp_stamp = _ntp_stamp.getNtpStamp(rtp->getStamp(), sample_rate);
+        rtp->ntp_stamp = _ntp_stamp.getNtpStamp(stamp, sample_rate);
     }
     onBeforeRtpSorted(rtp);
-    sortPacket(rtp->getSeq(), rtp);
+    sortPacket(seq, rtp);
     return rtp;
 }
 

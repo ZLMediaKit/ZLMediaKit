@@ -46,6 +46,10 @@ target_compile_options(zlmediakit
   PRIVATE ${COMPILE_OPTIONS_DEFAULT})
 target_link_libraries(zlmediakit
   PUBLIC ${LINK_LIBRARIES})
+if(ENABLE_RUST_PARSER)
+  target_compile_definitions(zlmediakit PRIVATE ENABLE_RUST_PARSER)
+  target_link_libraries(zlmediakit PRIVATE zlm_rust)
+endif()
 target_include_directories(zlmediakit
   PRIVATE
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"

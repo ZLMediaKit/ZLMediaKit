@@ -52,6 +52,7 @@ option(ENABLE_MYSQL "Enable MySQL" OFF)
 option(ENABLE_OPENSSL "Enable OpenSSL" ON)
 option(ENABLE_PLAYER "Enable Player" ON)
 option(ENABLE_RTPPROXY "Enable RTPPROXY" ON)
+option(ENABLE_RUST_PARSER "Use the ZLMRust parser for incoming RTP" OFF)
 option(ENABLE_SERVER "Enable Server" ON)
 option(ENABLE_SERVER_LIB "Enable server as android static library" OFF)
 option(ENABLE_SRT "Enable SRT" ON)
@@ -557,6 +558,9 @@ include_directories(${CMAKE_CURRENT_BINARY_DIR})
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rdpart)
 
 add_subdirectory(3rdpart)
+if(ENABLE_RUST_PARSER)
+  include(cmake/ZLMRust.cmake)
+endif()
 
 add_subdirectory(src)
 
