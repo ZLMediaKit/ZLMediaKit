@@ -45,11 +45,16 @@ H264Frame::Ptr H264RtpDecoder::obtainFrame() {
 bool H264RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto seq = rtp->getSeq();
     auto last_is_gop = _is_gop;
-    _is_gop = decodeRtp(rtp);
-    if (!_gop_dropped && seq != (uint16_t)(_last_seq + 1) && _last_seq) {
-        _gop_dropped = true;
-        WarnL << "start drop h264 gop, last seq:" << _last_seq << ", rtp:\r\n" << rtp->dumpString();
+    if (_last_seq >= 0 && seq != (uint16_t)(_last_seq + 1)) {
+        // 必须在解包之前标记，这样只有一个包的关键帧才能结束丢帧；尚未收完的FU也不完整了
+        // Mark it before the packet is decoded, so that a key frame of only one packet can end the dropping. An unfinished FU is incomplete now
+        _fu_dropped = true;
+        if (!_gop_dropped) {
+            _gop_dropped = true;
+            WarnL << "start drop h264 gop, last seq:" << _last_seq << ", rtp:\r\n" << rtp->dumpString();
+        }
     }
+    _is_gop = decodeRtp(rtp);
     _last_seq = seq;
     // 确保有sps rtp的时候，gop从sps开始；否则从关键帧开始  [AUTO-TRANSLATED:115ae07c]
     // cpp

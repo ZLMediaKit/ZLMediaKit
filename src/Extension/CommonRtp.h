@@ -55,7 +55,9 @@ private:
 
 private:
     bool _drop_flag = false;
-    uint16_t _last_seq = 0;
+    // -1表示尚未收到包，0也是有效的序号
+    // -1 means that no packet is received yet, 0 is a valid sequence number
+    int _last_seq = -1;
     uint64_t _last_stamp = 0;
     size_t _max_frame_size;
     CodecId _codec;

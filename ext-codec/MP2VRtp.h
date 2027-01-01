@@ -54,7 +54,12 @@ private:
 private:
     bool _gop_dropped = true;
     bool _drop_flag = false;
-    uint16_t _last_seq = 0;
+    // 上一个完整的帧是否以mark结束，用于判断尚未输出的帧是否完整
+    // Whether the last complete frame ended with the mark, to know whether the frame that is not output yet is complete
+    bool _has_mark = false;
+    // -1表示尚未收到包，0也是有效的序号
+    // -1 means that no packet is received yet, 0 is a valid sequence number
+    int _last_seq = -1;
     uint32_t _frame_rtp_stamp = 0;
     uint8_t _picture_type = 0;
     MP2VFrame::Ptr _frame;
