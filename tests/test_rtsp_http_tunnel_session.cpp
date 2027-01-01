@@ -140,6 +140,7 @@ private:
 } // namespace
 
 int main() {
+    Logger::Instance().setWriter(std::make_shared<AsyncLogWriter>());
     EventPollerPool::setPoolSize(2);
     vector<EventPoller::Ptr> pollers;
     EventPollerPool::Instance().for_each([&](const TaskExecutor::Ptr &executor) { pollers.emplace_back(static_pointer_cast<EventPoller>(executor)); });
